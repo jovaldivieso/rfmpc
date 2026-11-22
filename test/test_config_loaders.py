@@ -11,18 +11,19 @@ sys.path.insert(0, PROJECT_ROOT)
 
 from learning.config_loaders import (
     DEFAULT_DAGGER_TRAINING_CONFIG,
-    FlowConfig,
     default_checkpoint_dir,
     default_dataset_root,
     default_repo_id,
     load_dagger_training_config,
+    load_enforce_surface,
     load_execution_horizon,
     load_flow_config,
     load_policy_type,
     load_unet_config,
-    UnetConfig,
     load_prediction_horizon,
 )
+from learning.flow_config import FlowConfig
+from learning.unet_config import UnetConfig
 
 
 def _write_policy_config(training_yaml_lines: list[str]) -> Path:
@@ -162,7 +163,14 @@ class LoadModelSectionTests(unittest.TestCase):
         self.assertEqual(load_policy_type(self._write("unet:", "  dim: 8")), "flow")
 
     def test_policy_type_accepts_flow_and_safeflow_in_any_case(self) -> None:
-        for raw, expected in (("flow", "flow"), ("safeflow", "safeflow"), (' " SafeFlow " ', "safeflow")):
+        for raw, expected in (
+            ("flow", "flow"),
+            ("maniflow", "maniflow"),
+            ("safeflow", "safeflow"),
+            ("safemaniflow", "safemaniflow"),
+            (' " SafeFlow " ', "safeflow"),
+            (' " SafeManiFlow " ', "safemaniflow"),
+        ):
             with self.subTest(raw=raw):
                 self.assertEqual(load_policy_type(self._write(f"policy_type: {raw}")), expected)
 
@@ -200,6 +208,14 @@ class LoadModelSectionTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 load_execution_horizon(self._write(f"execution_horizon: {value}"), 10)
 
+    def test_enforce_surface_defaults_to_true_and_rejects_non_booleans(self) -> None:
+        self.assertTrue(load_enforce_surface(None))
+        self.assertTrue(load_enforce_surface(self._write("policy_type: safemaniflow")))
+        self.assertTrue(load_enforce_surface(self._write("enforce_surface: true")))
+        self.assertFalse(load_enforce_surface(self._write("enforce_surface: false")))
+        for value in ("1", '"false"', "[]"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                load_enforce_surface(self._write(f"enforce_surface: {value}"))
 
 
 class DefaultPathHelperTests(unittest.TestCase):
@@ -217,7 +233,9 @@ class ShippedPolicyConfigTests(unittest.TestCase):
     def test_shipped_policy_configs_load_through_every_loader(self) -> None:
         for file_name, policy_type in (
             ("franka_flow_config.yaml", "flow"),
+            ("franka_maniflow_config.yaml", "maniflow"),
             ("franka_safeflow_config.yaml", "safeflow"),
+            ("franka_safemaniflow_config.yaml", "safemaniflow"),
             ("triple_integrator_flow_config.yaml", "flow"),
             ("triple_integrator_safeflow_config.yaml", "safeflow"),
         ):

@@ -5,9 +5,12 @@ from ompl import base as ob
 from ompl import geometric as og
 from ompl import util as ou
 
-from systems.triple_integrator import TripleIntegratorBase
-from planning.planner import PlannerSolveError, goal_configuration
-from planning.planner_config import ExpertConfig
+from planning.expert_config import ExpertConfig
+from planning.planner import goal_configurations
+from planning.planner_solve_error import PlannerSolveError
+from planning.timing.blended_path import BlendedPath
+from planning.timing.path_geometry import PathGeometry
+from systems.triple_integrator_base import TripleIntegratorBase
 
 def initialize_ompl(seed: int, log_level: ou.LogLevel = ou.LogLevel.LOG_ERROR) -> None:
     """Set OMPL's process-wide random seed and log level.
@@ -22,7 +25,7 @@ def initialize_ompl(seed: int, log_level: ou.LogLevel = ou.LogLevel.LOG_ERROR) -
 
 # Fraction of the largest joint range between two validity checks along a motion, fine enough that no motion penetrates an
 # obstacle between two checks
-VALIDITY_RESOLUTION = 0.003
+VALIDITY_RESOLUTION = 0.001
 # Largest joint-space step [rad] between the configurations the end effector's path length is summed over
 LENGTH_STEP = 0.05
 
@@ -43,6 +46,21 @@ class OmplPlanner:
         self.n_joints = simulator.n
         self.timeout = config.ompl_timeout
         self.candidates = config.ompl_candidates
+        self._max_deviation = config.path_max_deviation
+
+    @property
+    def path_stat_prefix(self) -> str:
+        return "ompl"
+
+    def geometry(self, waypoints: np.ndarray) -> PathGeometry:
+        return BlendedPath(waypoints, self._max_deviation)
+
+    def generate_waypoints(self, observation: np.ndarray, state: np.ndarray, goal: np.ndarray) -> np.ndarray:
+        del state, goal
+        return self.path(observation)
+
+    def safe_prefix(self, reference: np.ndarray) -> int:
+        return self.sim.collision.free_prefix(reference)
 
     def path(self, observation: np.ndarray) -> np.ndarray:
         """The waypoints (M, n) of a path from the configuration in ``observation`` (the first row) to its goal
@@ -57,17 +75,27 @@ class OmplPlanner:
             raise PlannerSolveError("OMPL: the start configuration is outside the workspace.")
         if self.sim.collision.obstacles and not self.sim.collision.is_collision_free(q_start):
             raise PlannerSolveError("OMPL: the start configuration is in collision.")
-        q_goal = goal_configuration(self.sim, observation[: self.sim.goal_dim], q_start)
-        if np.any(q_goal < lower) or np.any(q_goal > upper):
-            raise PlannerSolveError("OMPL: the goal configuration is out of bounds.")
-        if not self.sim.in_workspace(q_goal):
-            raise PlannerSolveError("OMPL: the goal configuration is outside the workspace.")
-        if self.sim.collision.obstacles and not self.sim.collision.is_collision_free(q_goal):
-            raise PlannerSolveError("OMPL: the goal configuration is in collision.")
+        raw_goals = goal_configurations(self.sim, observation[: self.sim.goal_dim], q_start)
+        valid_goals: list[np.ndarray] = []
+        rejection: str | None = None
+        for q_goal in raw_goals:
+            if np.any(q_goal < lower) or np.any(q_goal > upper):
+                rejection = rejection or "OMPL: the goal configuration is out of bounds."
+                continue
+            if not self.sim.in_workspace(q_goal):
+                rejection = rejection or "OMPL: the goal configuration is outside the workspace."
+                continue
+            if self.sim.collision.obstacles and not self.sim.collision.is_collision_free(q_goal):
+                rejection = rejection or "OMPL: the goal configuration is in collision."
+                continue
+            valid_goals.append(q_goal)
+        if not valid_goals:
+            raise PlannerSolveError(rejection or "OMPL: no valid goal configuration found.")
+        valid_goals.sort(key=lambda q_g: float(np.linalg.norm(q_g - q_start)))
         paths, failure = [], None
         for _ in range(self.candidates):
             try:
-                paths.append(self._connect(q_start, [q_goal], lower, upper))
+                paths.append(self._connect(q_start, valid_goals, lower, upper))
             except PlannerSolveError as exc:
                 failure = exc
         if not paths:

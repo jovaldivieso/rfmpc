@@ -32,16 +32,16 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
 from learning.config_loaders import load_dagger_training_config
-from learning.dagger import apply_config_overrides, build_policy_actions, evaluation_seed_specs
 from learning.dagger.episode_starts import EpisodeStarts
-from learning.models.policy import observation_features
+from learning.dagger.policy_action import build_policy_actions
+from learning.dagger.utils import apply_config_overrides, evaluation_seed_specs
 from planning.config import load_and_validate_system_config, validate_system_config
 from planning.ompl_planner import initialize_ompl
-from planning.planner import PlannerSolveError
 from planning.planner_factory import PlannerFactory
+from planning.planner_solve_error import PlannerSolveError
 from scripts.evaluate_policy import checkpoint_policy_type, load_policy
 from systems.position_history import PositionHistory
-from systems.rollout_termination import RolloutTerminationTracker
+from systems.rollout_termination_tracker import RolloutTerminationTracker
 from systems.seed_utils import default_action_noise_seed_for_config, torch_inference_seed_for_rollout
 from systems.system_factory import SystemFactory
 
@@ -87,16 +87,6 @@ def segment_clearance(simulator, start: np.ndarray, end: np.ndarray) -> float:
 def joint_speed(simulator, state: np.ndarray) -> float:
     """The largest joint speed [rad/s] of ``state``."""
     return float(np.abs(state[simulator.n : 2 * simulator.n]).max())
-
-
-def contact(simulator) -> tuple[str, int]:
-    """The link and the obstacle of the first contact found by the last ``collides`` call."""
-    _, geometry_model, geometry_data = simulator._mesh_collision
-    for index, result in enumerate(geometry_data.collisionResults):
-        if result.isCollision():
-            pair = geometry_model.collisionPairs[index]
-            return geometry_model.geometryObjects[pair.first].name, int(geometry_model.geometryObjects[pair.second].name[len("obstacle"):])
-    return "?", -1
 
 
 def task_geometry(simulator, initial_state: np.ndarray) -> dict[str, Any]:
@@ -177,7 +167,7 @@ def run_policy(
             tcp_y.append(float(simulator.tcp_position(state[: simulator.n])[1]))
             record["min_clearance"] = min(record["min_clearance"], clearances[-1])
             if simulator.collides(state):
-                link, obstacle = contact(simulator)
+                link, obstacle = simulator.last_collision_contact()
                 return {
                     **record, "outcome": "collision", "steps": step, "link": link, "obstacle": obstacle,
                     "progress": 1.0 - goal_distance[-1] / initial_error,
@@ -233,7 +223,6 @@ def compare_proposals(
     # The guidance takes the start distance of the episode from its first call
     inner.guide(start_observation, np.tile(initial_state[: simulator.n], (inner.guidance.horizon, 1)))
     observation = tensors(state, history.flat)
-    features = observation_features(observation)
     projector = getattr(policy, "projector", None)
     start_chunk = None
     if projector is not None:
@@ -255,7 +244,7 @@ def compare_proposals(
             for _ in range(samples):
                 if projector is not None:
                     projector.begin_tick()
-                chunks.append(inner.velocity_net.integrate(features, correct, initial=start_chunk).numpy()[0].astype(float))
+                chunks.append(inner.integrate(observation, correct, initial=start_chunk).positions)
             moves = [chunk[row] - q for chunk in chunks]
             median = sorted(moves, key=np.linalg.norm)[len(moves) // 2]
             result[f"{name}_move"], result[f"{name}_cos"] = float(np.linalg.norm(median)), cosine(median, expert_move)

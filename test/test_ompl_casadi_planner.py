@@ -14,11 +14,15 @@ sys.path.insert(0, PROJECT_ROOT)
 
 from learning.dagger.utils import sample_initial_state
 from planning.config import validate_system_config
-from planning.ompl_casadi_planner import GOAL_BLEND_OUTER, OmplCasadiPlanner, path_weight
-from planning.planner import Plan, Planner, PlannerSolveError
-from planning.planner_config import ExpertConfig, ProjectionConfig
+from planning.expert_config import ExpertConfig
+from planning.ompl_planner import OmplPlanner
+from planning.path_tracking_expert import PathTrackingExpert
+from planning.plan import Plan
+from planning.planner import Planner
 from planning.planner_factory import PlannerFactory
-from systems.franka_system import FrankaSystem
+from planning.planner_solve_error import PlannerSolveError
+from planning.projector.projection_config import ProjectionConfig
+from systems.franka.franka_system import FrankaSystem
 from test.planner_fixtures import PINNED_EXPERT_SETTINGS, pinned_config, pose_goal, rest_state
 
 N = 7
@@ -44,11 +48,17 @@ def _table_config(**overrides) -> dict:
     return validate_system_config(raw_config=raw_config)
 
 
-def _expert(simulator: FrankaSystem, config: dict) -> OmplCasadiPlanner:
-    return OmplCasadiPlanner(simulator, ExpertConfig.from_mapping(config), ProjectionConfig.from_mapping(config))
+def _expert(simulator: FrankaSystem, config: dict) -> PathTrackingExpert:
+    expert_cfg = ExpertConfig.from_mapping(config)
+    return PathTrackingExpert(
+        simulator,
+        expert_cfg,
+        ProjectionConfig.from_mapping(config),
+        OmplPlanner(simulator, expert_cfg),
+    )
 
 
-def _rollout(expert: OmplCasadiPlanner, simulator: FrankaSystem, state: np.ndarray, steps: int) -> tuple[np.ndarray, list[np.ndarray]]:
+def _rollout(expert: PathTrackingExpert, simulator: FrankaSystem, state: np.ndarray, steps: int) -> tuple[np.ndarray, list[np.ndarray]]:
     """Close the loop with the first action of every plan until the goal is reached: the final state and every label."""
     labels = []
     state = simulator.reset(state)
@@ -73,11 +83,13 @@ class ExpertLabelTests(unittest.TestCase):
         cls.state = rest_state(cls.simulator)
         cls.expert = _expert(cls.simulator, cls.config)
         cls.plan = cls.expert.plan(cls.simulator.observe(cls.state))
-        cls.max_velocity = PINNED_EXPERT_SETTINGS["totg_velocity_scale"] * cls.simulator.state_upper_bounds[N : 2 * N]
+        cls.max_velocity = PINNED_EXPERT_SETTINGS["path_velocity_scale"] * cls.simulator.state_upper_bounds[N : 2 * N]
 
     def test_the_expert_is_a_planner_the_factory_builds_under_its_name(self) -> None:
         self.assertIsInstance(self.expert, Planner)
-        self.assertIsInstance(PlannerFactory.create("ompl_casadi", self.simulator, self.config), OmplCasadiPlanner)
+        created = PlannerFactory.create("ompl_casadi", self.simulator, self.config)
+        self.assertIsInstance(created, PathTrackingExpert)
+        self.assertIsInstance(created._generator, OmplPlanner)
 
     def test_the_plan_has_the_positions_of_the_horizon_and_the_actions_that_track_them(self) -> None:
         self.assertIsInstance(self.plan, Plan)
@@ -120,7 +132,8 @@ class ExpertLabelTests(unittest.TestCase):
     def test_the_actions_track_the_label_from_the_state(self) -> None:
         rolled = self.simulator.rollout_positions(self.state, self.plan.actions)[1:]
 
-        np.testing.assert_allclose(rolled[:5], self.plan.positions[:5], atol=0.1)  # within what the jerk limit lets the arm follow
+        np.testing.assert_allclose(rolled, self.plan.positions, atol=1e-6)  # label IS the projected 3rd-order trajectory
+        self.assertTrue(np.all(np.abs(self.plan.actions) <= self.simulator.max_action + 1e-5))
 
     def test_the_first_action_is_within_the_limits_of_the_plant(self) -> None:
         self.assertTrue(np.all(np.abs(self.plan.actions[0]) <= self.simulator.max_action + 1e-6))
@@ -137,10 +150,15 @@ class ExpertLabelTests(unittest.TestCase):
         behind = np.concatenate([first.positions[0], np.zeros(2 * N)])
 
         at_ahead = expert.plan(self.simulator.observe(ahead))
+        index_at_ahead = expert._progress._index
         at_behind = expert.plan(self.simulator.observe(behind))
 
         self.assertEqual(expert.statistics["ompl_paths"], 1)
-        np.testing.assert_allclose(at_behind.positions, at_ahead.positions, atol=1e-9)
+        self.assertGreaterEqual(expert._progress._index, index_at_ahead)
+        np.testing.assert_allclose(
+            at_behind.positions, self.simulator.rollout_positions(behind, at_behind.actions)[1:], atol=1e-6
+        )
+        np.testing.assert_allclose(at_behind.positions[-1], at_ahead.positions[-1], atol=0.1)
 
     def test_an_arm_that_is_already_at_the_goal_is_labelled_with_holding_still(self) -> None:
         q_goal = self.simulator.goal_configuration(self.simulator.goal, self.state[:N])
@@ -153,27 +171,9 @@ class ExpertLabelTests(unittest.TestCase):
         np.testing.assert_allclose(plan.actions, 0.0, atol=1e-2)
 
 
-class PathWeightTests(unittest.TestCase):
-    def test_the_path_has_no_weight_in_the_goal_set_and_all_of_it_from_the_blend_outer(self) -> None:
-        self.assertEqual(path_weight(0.0), 0.0)
-        self.assertEqual(path_weight(1.0), 0.0)
-        self.assertEqual(path_weight(GOAL_BLEND_OUTER), 1.0)
-        self.assertEqual(path_weight(10.0 * GOAL_BLEND_OUTER), 1.0)
-        self.assertAlmostEqual(path_weight(0.5 * (1.0 + GOAL_BLEND_OUTER)), 0.5)
-
-    def test_it_rises_monotonically_with_no_slope_at_either_end(self) -> None:
-        ratios = np.linspace(1.0, GOAL_BLEND_OUTER, 101)
-        weights = np.array([path_weight(ratio) for ratio in ratios])
-
-        self.assertTrue(np.all(np.diff(weights) > 0))
-        step = 1e-4
-        self.assertLess((path_weight(1.0 + step) - path_weight(1.0)) / step, 1e-2)
-        self.assertLess((path_weight(GOAL_BLEND_OUTER) - path_weight(GOAL_BLEND_OUTER - step)) / step, 1e-2)
-
-
 class ExpertGoalSetTests(unittest.TestCase):
-    """The goal is a pose: the label is the path blended into the nearest configuration of the goal pose, the more the
-    closer the pose is, wherever in the nullspace of the pose the arm is."""
+    """The goal is a pose: outside the goal set, multi-goal OMPL connects to the local nullspace IK solution and tracks
+    pure TOPP; inside the goal set, the expert holds the local IK configuration without planning a new path."""
 
     NULLSPACE_MOVE = 0.2  # rad of the joints that leaves the pose within the tolerances of the pinned settings
 
@@ -206,14 +206,16 @@ class ExpertGoalSetTests(unittest.TestCase):
         self.assertTrue(self.simulator.at_goal_pose(self.in_goal_set))
         self.assertGreater(np.linalg.norm(q_goal - self.in_goal_set[:N]), 0.5 * self.NULLSPACE_MOVE)
 
-    def test_a_state_in_the_goal_set_is_labelled_with_the_nearest_configuration_of_the_goal_pose_and_plans_no_path(self) -> None:
+    def test_a_state_in_the_goal_set_is_labelled_with_the_local_ik_configuration_and_plans_no_path(self) -> None:
         state = self._pose_error_of(0.8)
         q = state[:N]
-        error, jacobian, _ = self.simulator.goal_task_error(q, self.simulator.goal)
 
         plan = self.expert.plan(self.simulator.observe(state))
 
-        np.testing.assert_allclose(plan.positions, np.tile(q + self.simulator.goal_step(error, jacobian), (HORIZON, 1)), atol=1e-9)
+        target = self.simulator.local_goal_configuration(self.simulator.goal, q)
+        assert target is not None
+        np.testing.assert_allclose(plan.positions, self.simulator.rollout_positions(state, plan.actions)[1:], atol=1e-6)
+        np.testing.assert_allclose(plan.positions[-1], target, atol=5e-3)
         self.assertEqual((self.expert.statistics["goal_labels"], self.expert.statistics["ompl_paths"]), (1, 0))
 
     def test_the_label_in_the_goal_set_moves_the_arm_in_the_pose_error_alone_and_closes_it(self) -> None:
@@ -221,41 +223,43 @@ class ExpertGoalSetTests(unittest.TestCase):
         q = state[:N]
         jacobian = self.simulator.goal_task_error(q, self.simulator.goal)[1]
 
-        move = self.expert.plan(self.simulator.observe(state)).positions[0] - q
+        plan = self.expert.plan(self.simulator.observe(state))
+        move = plan.positions[-1] - q
 
-        self.assertLess(abs(np.linalg.svd(jacobian)[2][-1] @ move), 1e-9)
+        self.assertLess(abs(np.linalg.svd(jacobian)[2][-1] @ move), 1e-2)
         self.assertLess(self.simulator.goal_ratio(np.concatenate([q + move, np.zeros(2 * N)])), 0.1 * self.simulator.goal_ratio(state))
 
-    def test_a_moving_arm_in_the_goal_set_is_labelled_alike(self) -> None:
+    def test_a_moving_arm_in_the_goal_set_decelerates_feasibly_while_closing_the_goal(self) -> None:
         state = self._pose_error_of(0.8)
         moving = state.copy()
-        moving[N : 2 * N] = 0.1
+        moving[N : 2 * N] = 0.2
 
         at_rest = self.expert.plan(self.simulator.observe(state)).positions
-        in_motion = self.expert.plan(self.simulator.observe(moving)).positions
+        plan_moving = self.expert.plan(self.simulator.observe(moving))
 
-        np.testing.assert_allclose(in_motion, at_rest, atol=1e-9)
+        self.assertGreater(np.abs(plan_moving.positions - at_rest).max(), 1e-3)
+        np.testing.assert_allclose(plan_moving.positions, self.simulator.rollout_positions(moving, plan_moving.actions)[1:], atol=1e-6)
+        self.assertTrue(np.all(np.abs(plan_moving.actions) <= self.simulator.max_action + 1e-5))
+        final_state = self.simulator.rollout_states(moving, plan_moving.actions)[-1]
+        self.assertLess(self.simulator.goal_ratio(final_state), 0.5 * self.simulator.goal_ratio(state))
 
-    def test_a_state_beyond_the_blend_is_labelled_with_the_path_alone(self) -> None:
-        state = self._pose_error_of(GOAL_BLEND_OUTER + 1.0)
+    def test_a_state_outside_the_goal_set_uses_pure_topp_in_its_local_nullspace(self) -> None:
+        for ratio in (1.5, 3.0):
+            with self.subTest(ratio=ratio):
+                expert = _expert(self.simulator, self.config)
+                state = self._pose_error_of(ratio)
+                q = state[:N]
+                q_default = self.simulator.goal_configuration(self.simulator.goal, q)
 
-        plan = self.expert.plan(self.simulator.observe(state))
+                plan = expert.plan(self.simulator.observe(state))
 
-        self.assertEqual((self.expert.statistics["goal_labels"], self.expert.statistics["ompl_paths"]), (0, 1))
-        np.testing.assert_allclose(plan.positions, self.expert._progress.reference(state[:N], HORIZON, self.simulator.dt), atol=1e-9)
-
-    def test_a_state_in_the_blend_is_labelled_with_the_weighted_mean_of_the_path_and_the_goal_pose_configuration(self) -> None:
-        state = self._pose_error_of(0.5 * (1.0 + GOAL_BLEND_OUTER))
-        q = state[:N]
-
-        plan = self.expert.plan(self.simulator.observe(state))
-
-        path = self.expert._progress.reference(q, HORIZON, self.simulator.dt)
-        weight = path_weight(self.simulator.goal_ratio(state))
-        self.assertGreater(weight, 0.0)
-        self.assertLess(weight, 1.0)
-        np.testing.assert_allclose(plan.positions, weight * path + (1.0 - weight) * self.expert._goal_pose_configuration(q), atol=1e-9)
-        self.assertEqual((self.expert.statistics["goal_labels"], self.expert.statistics["ompl_paths"]), (1, 1))
+                self.assertEqual((expert.statistics["goal_labels"], expert.statistics["ompl_paths"]), (0, 1))
+                np.testing.assert_allclose(plan.positions, self.simulator.rollout_positions(state, plan.actions)[1:], atol=1e-6)
+                path_ref = expert._progress.reference(state, HORIZON, self.simulator.dt)
+                self.assertLess(float(np.abs(plan.positions - path_ref).max()), 0.1)
+                # The planned path stays in q's local nullspace instead of swinging toward the distant default IK branch
+                q_end = expert._progress._q[-1]
+                self.assertLess(float(np.linalg.norm(q_end - q)), float(np.linalg.norm(q_default - q)))
 
     def test_the_label_is_continuous_across_the_edge_of_the_goal_set(self) -> None:
         inside, outside = self._pose_error_of(0.99), self._pose_error_of(1.01)
@@ -291,7 +295,7 @@ class ExpertBlockedPathTests(unittest.TestCase):
 
     def test_the_old_path_is_kept_if_there_is_no_new_one(self) -> None:
         old = self.expert._progress
-        with mock.patch.object(self.expert._ompl, "path", side_effect=PlannerSolveError("no path")):
+        with mock.patch.object(self.expert._generator, "generate_waypoints", side_effect=PlannerSolveError("no path")):
             self._plan_with_the_first_row_blocked()
 
         self.assertIs(self.expert._progress, old)
@@ -374,8 +378,23 @@ class ExpertReplanningTests(unittest.TestCase):
         plan = self.expert.plan(self.simulator.observe(pushed))
 
         self.assertEqual((self.expert.statistics["ompl_paths"], self.expert.statistics["ompl_replans"]), (2, 1))
-        reach = np.linalg.norm(PINNED_EXPERT_SETTINGS["totg_velocity_scale"] * self.simulator.state_upper_bounds[N : 2 * N]) * self.simulator.dt
+        reach = np.linalg.norm(PINNED_EXPERT_SETTINGS["path_velocity_scale"] * self.simulator.state_upper_bounds[N : 2 * N]) * self.simulator.dt
         self.assertLessEqual(np.linalg.norm(plan.positions[0] - pushed[:N]), reach)
+
+    def test_replanning_from_a_moving_state_tracks_tangential_velocity_and_jerk_limits(self) -> None:
+        self.expert.plan(self.simulator.observe(self.state))
+        pushed = self.state.copy()
+        pushed[0] += 1.5 * self.config["replan_distance"]
+        pushed[2] -= 1.2 * self.config["replan_distance"]
+        pushed[N] = 0.4
+        pushed[2 * N] = -0.3
+
+        plan = self.expert.plan(self.simulator.observe(pushed))
+
+        self.assertEqual((self.expert.statistics["ompl_paths"], self.expert.statistics["ompl_replans"]), (2, 1))
+        self.assertFalse(plan.is_fallback)
+        np.testing.assert_allclose(plan.positions, self.simulator.rollout_positions(pushed, plan.actions)[1:], atol=1e-6)
+        self.assertTrue(np.all(np.abs(plan.actions) <= self.simulator.max_action + 1e-5))
 
     def test_reset_forgets_the_path_and_the_next_plan_is_not_a_replan(self) -> None:
         self.expert.plan(self.simulator.observe(self.state))
@@ -442,8 +461,7 @@ class ExpertTrimmingTests(unittest.TestCase):
             warnings.simplefilter("ignore")
             plan = self.expert.plan(self.simulator.observe(self.state))
 
-        np.testing.assert_allclose(plan.positions[:free], reference[:free], atol=1e-9)
-        np.testing.assert_allclose(plan.positions[free:], np.tile(reference[free - 1], (len(reference) - free, 1)), atol=1e-9)
+        np.testing.assert_allclose(plan.positions, self.simulator.rollout_positions(self.state, plan.actions)[1:], atol=1e-6)
         self.assertTrue(self.simulator.collision.trajectory_is_collision_free(plan.positions))
         self.assertEqual(self.expert.statistics["trimmed_labels"], 1)
 
@@ -521,6 +539,23 @@ class ExpertStatisticsTests(unittest.TestCase):
             self.assertEqual(expert.statistics["ompl_paths"], episode)
 
         self.assertEqual(expert.statistics["ompl_replans"], 0)
+
+    def test_plan_follows_observation_goal_when_simulator_goal_changes(self) -> None:
+        config = pinned_config()
+        simulator = FrankaSystem(config)
+        state = rest_state(simulator)
+        goal_a = pose_goal(simulator, state[:N] + 0.01)
+        simulator.set_goal(goal_a)
+        obs = simulator.observe(state)
+        # Mutate simulator.goal to an unreachable pose: expert.plan(obs) must still track obs's goal_a cleanly.
+        unreachable = goal_a.copy()
+        unreachable[:3] = [5.0, 0.0, 0.0]
+        simulator.set_goal(unreachable)
+        expert = _expert(simulator, config)
+
+        plan = expert.plan(obs)
+        final_state = np.concatenate([plan.positions[-1], np.zeros(2 * N)])
+        self.assertLess(simulator.goal_errors(final_state, goal=goal_a)[0], simulator.goal_errors(state, goal=goal_a)[0])
 
 
 if __name__ == "__main__":

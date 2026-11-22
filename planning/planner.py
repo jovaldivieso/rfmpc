@@ -1,14 +1,14 @@
+"""Abstract expert planner interface and shared goal-configuration helper."""
+
+from __future__ import annotations
+
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
 
 import numpy as np
 
-from systems.triple_integrator import TripleIntegratorBase
-
-
-class PlannerSolveError(RuntimeError):
-    """Planner could not find/produce a valid solution."""
-    pass
+from planning.plan import Plan
+from planning.planner_solve_error import PlannerSolveError
+from systems.triple_integrator_base import TripleIntegratorBase
 
 
 def goal_configuration(simulator: TripleIntegratorBase, goal: np.ndarray, q_reference: np.ndarray) -> np.ndarray:
@@ -19,28 +19,20 @@ def goal_configuration(simulator: TripleIntegratorBase, goal: np.ndarray, q_refe
         raise PlannerSolveError(f"No joint configuration reaches the goal {np.asarray(goal).tolist()}.") from exc
 
 
-@dataclass(frozen=True)
-class Plan:
-    """What an expert plans from a state: where it wants the arm and the actions that track it.
-
-    ``positions`` has one row of joint positions per control period: row k is the configuration k + 1 control periods
-    from now, which is what the policy imitates; it holds only collision-free configurations. ``actions`` has the
-    action of every control period of the tracking of ``positions`` (row 0 is executed).
-    """
-
-    positions: np.ndarray
-    actions: np.ndarray
+def goal_configurations(simulator: TripleIntegratorBase, goal: np.ndarray, q_reference: np.ndarray) -> list[np.ndarray]:
+    """Valid configurations of ``goal`` (local solution near ``q_reference`` first), or ``PlannerSolveError`` if none."""
+    try:
+        return simulator.goal_configurations(goal, q_reference)
+    except RuntimeError as exc:
+        raise PlannerSolveError(f"No joint configuration reaches the goal {np.asarray(goal).tolist()}.") from exc
 
 
 class Planner(ABC):
-    """
-    Abstract base class for all experts: an expert plans from the arm's state to its goal pose.
-    """
+    """Abstract base class for all experts: an expert plans from the arm's state to its goal pose."""
 
     @abstractmethod
     def reset(self) -> None:
-        """
-        Clear internal state (e.g., cached trajectories) for a new episode.
+        """Clear internal state (e.g., cached trajectories) for a new episode.
         Stateless planners can implement this as a no-op.
         """
 

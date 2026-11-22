@@ -15,12 +15,13 @@ import numpy as np
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-from learning.dagger.safe_pairs import PAIRS_FILE, PooledPairs, SafePairs
+from learning.dagger.pooled_pairs import PooledPairs
+from learning.dagger.safe_pairs import PAIRS_FILE, SafePairs
 from learning.models.safe_source import PATH_SEGMENTS, SafeSource
-from planning.trajectory_projector import Projection
-from planning.planner import PlannerSolveError
-from planning.planner_config import ProjectionConfig
-from systems.franka_system import FrankaSystem
+from planning.planner_solve_error import PlannerSolveError
+from planning.projector.projection import Projection
+from planning.projector.projection_config import ProjectionConfig
+from systems.franka.franka_system import FrankaSystem
 from test.planner_fixtures import pinned_config, rest_state
 
 HORIZON = 10
@@ -172,8 +173,7 @@ class SafeSourceTests(unittest.TestCase):
 
     def test_a_fallback_to_an_earlier_plan_counts_as_a_failed_projection(self) -> None:
         def project(state, reference):
-            warnings.warn("falling back to the last known-safe trajectory")
-            return Projection(np.zeros((HORIZON, self.simulator.n)), np.zeros((HORIZON, self.simulator.nu)))
+            return Projection(np.zeros((HORIZON, self.simulator.n)), np.zeros((HORIZON, self.simulator.nu)), is_fallback=True)
 
         with mock.patch.object(self.source._filter, "project", project):
             self.assertIsNone(self.source.path(self.states[0], self.labels[0], 0))
@@ -197,6 +197,50 @@ class SafeSourceTests(unittest.TestCase):
 
         self.assertTrue(np.isnan(paths[1]).all())
         self.assertTrue(np.isfinite(paths[[0, 2]]).all())
+
+    def test_reuse_safe_targets_skips_double_projection_for_feasible_float32_labels(self) -> None:
+        jerks = 0.2 * self.simulator.max_action[None, :] * np.ones((HORIZON, self.simulator.nu))
+        feasible_label = self.simulator.rollout_positions(self.states[0], jerks)[1:].astype(np.float32)
+        source_reuse = SafeSource(self.simulator, self.projection, HORIZON, seed=0, reuse_safe_targets=True)
+        calls: list[np.ndarray] = []
+        real_make_safe = source_reuse._make_safe
+
+        def tracking_make_safe(state: np.ndarray, reference: np.ndarray) -> np.ndarray | None:
+            calls.append(reference.copy())
+            return real_make_safe(state, reference)
+
+        with mock.patch.object(source_reuse, "_make_safe", side_effect=tracking_make_safe):
+            path = source_reuse.path(self.states[0], feasible_label, 0)
+
+        self.assertIsNotNone(path)
+        self.assertEqual(len(calls), 1)
+        np.testing.assert_allclose(path[-1], feasible_label, atol=1e-7)
+
+    def test_reuse_safe_targets_falls_back_to_projection_when_infeasible(self) -> None:
+        source_reuse = SafeSource(self.simulator, self.projection, HORIZON, seed=0, reuse_safe_targets=True)
+        infeasible_label = np.tile(self.states[0][: self.simulator.n], (HORIZON, 1))
+        infeasible_label[-1, 0] += 2.0
+        calls: list[np.ndarray] = []
+        real_make_safe = source_reuse._make_safe
+
+        def tracking_make_safe(state: np.ndarray, reference: np.ndarray) -> np.ndarray | None:
+            calls.append(reference.copy())
+            return real_make_safe(state, reference)
+
+        with mock.patch.object(source_reuse, "_make_safe", side_effect=tracking_make_safe):
+            source_reuse.path(self.states[0], infeasible_label, 0)
+
+        self.assertGreaterEqual(len(calls), 2)
+
+    def test_unrelated_user_warning_does_not_drop_frame(self) -> None:
+        def project(state, reference):
+            warnings.warn("unrelated scipy warning", UserWarning)
+            return Projection(self.labels[0], np.zeros((HORIZON, self.simulator.nu)), is_fallback=False)
+
+        with mock.patch.object(self.source._filter, "project", project), warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            path = self.source.path(self.states[0], self.labels[0], 0)
+        self.assertIsNotNone(path)
 
 
 class SafeSourceObstacleTests(unittest.TestCase):
@@ -345,6 +389,24 @@ class SafeSourceCutLineTests(unittest.TestCase):
         with mock.patch.object(self.source._filter, "project", project):
             return self.source.path(self.state, self.label, 0)
 
+    def test_reuse_safe_targets_projects_unsafe_target_that_hits_obstacle(self) -> None:
+        source_reuse = SafeSource(
+            self.simulator, self.projection, HORIZON, seed=0, reuse_safe_targets=True
+        )
+        middle = self.source_chunk + 0.5 * (self.target_chunk - self.source_chunk)
+        self.assertFalse(self.simulator.collision.trajectory_is_collision_free(middle))
+        calls: list[int] = []
+
+        def fake_make_safe(state: np.ndarray, reference: np.ndarray) -> np.ndarray | None:
+            calls.append(len(calls))
+            return self.source_chunk if len(calls) == 1 else self.target_chunk
+
+        with mock.patch.object(source_reuse, "_make_safe", side_effect=fake_make_safe):
+            path = source_reuse.path(self.state, middle, 0)
+
+        self.assertIsNotNone(path)
+        self.assertGreaterEqual(len(calls), 2)  # unsafe middle label could not bypass _make_safe
+
     def test_a_solve_error_on_a_cut_point_gives_no_path(self) -> None:
         def failure():
             raise PlannerSolveError("forced failure")
@@ -353,10 +415,29 @@ class SafeSourceCutLineTests(unittest.TestCase):
 
     def test_a_fallback_warning_on_a_cut_point_gives_no_path(self) -> None:
         def failure():
-            warnings.warn("falling back to the last known-safe trajectory")
-            return Projection(self.source_chunk, np.zeros((HORIZON, self.simulator.nu)))
+            return Projection(self.source_chunk, np.zeros((HORIZON, self.simulator.nu)), is_fallback=True)
 
         self.assertIsNone(self._path_with_failing_filter(failure))
+
+    def test_enforce_surface_false_allows_off_surface_chunk_while_blocking_body_penetration(self) -> None:
+        from planning.config import load_and_validate_system_config
+
+        wipe_cfg = load_and_validate_system_config(os.path.join(PROJECT_ROOT, "scripts", "config", "franka_window_wipe_config.yaml"))
+        surf_sim = FrankaSystem(wipe_cfg)
+        assert surf_sim.surface is not None
+        surf_horizon = 16
+        source = SafeSource(surf_sim, ProjectionConfig.from_mapping(wipe_cfg), surf_horizon, seed=0, enforce_surface=False)
+        q0 = rest_state(surf_sim)[: surf_sim.n]
+        tcp0, _, jp0, _ = surf_sim.tcp_kinematics_along(q0[None])
+        _, n0 = surf_sim.surface.signed_distance_and_normal(tcp0[0])
+        dq_away = np.linalg.lstsq(jp0[0], n0, rcond=None)[0]
+        dq_away /= max(float(np.linalg.norm(dq_away)), 1e-6)
+        # Chunk floating in free air well off the glass is accepted when enforce_surface=False.
+        off_surface = np.tile(q0, (surf_horizon, 1)) + np.linspace(0.05, 0.25, surf_horizon)[:, None] * dq_away[None, :]
+        self.assertTrue(source._is_trajectory_within_safety_tolerance(off_surface))
+        # A chunk whose TCP or arm spheres penetrate the glass is still rejected.
+        penetrating = np.tile(q0, (surf_horizon, 1)) - np.linspace(0.4, 1.3, surf_horizon)[:, None] * dq_away[None, :]
+        self.assertFalse(source._is_trajectory_within_safety_tolerance(penetrating))
 
 
 class SafePairsTests(unittest.TestCase):
@@ -379,48 +460,40 @@ class SafePairsTests(unittest.TestCase):
         """The loader of a dataset of ``total`` frames: the states and labels of the frames from ``start`` on."""
         return lambda start: (np.zeros((total - start, 4)), np.zeros((total - start, HORIZON, 3)))
 
+    META = {"enforce_surface": True, "seed": 7}
+
     def test_a_new_folder_has_no_paths(self) -> None:
-        pairs = SafePairs(self.root, HORIZON, self.N)
+        pairs = SafePairs(self.root, HORIZON, self.N, metadata=self.META)
 
         self.assertEqual(len(pairs), 0)
         self.assertEqual(pairs.paths.shape, (0, PATH_SEGMENTS + 1, HORIZON, self.N))
-        self.assertEqual(pairs.sources.shape, (0, HORIZON, self.N))
 
     def test_update_computes_the_frames_and_keeps_them_in_the_dataset_folder(self) -> None:
-        pairs = SafePairs(self.root, HORIZON, self.N)
+        pairs = SafePairs(self.root, HORIZON, self.N, metadata=self.META)
 
         computed = pairs.update(4, self._load_of(4), self._paths_of)
 
         self.assertEqual(computed, 4)
         self.assertEqual(len(pairs), 4)
         self.assertTrue((self.root / PAIRS_FILE).is_file())
-        reloaded = SafePairs(self.root, HORIZON, self.N)
+        reloaded = SafePairs(self.root, HORIZON, self.N, metadata=self.META)
         np.testing.assert_array_equal(reloaded.paths, pairs.paths)
         np.testing.assert_array_equal(reloaded.paths[:, 0, 0, 0], [0, 10, 20, 30])
 
-    def test_the_sources_and_the_targets_are_the_first_and_the_last_point_of_the_paths(self) -> None:
-        pairs = SafePairs(self.root, HORIZON, self.N)
-        pairs.update(3, self._load_of(3), self._paths_of)
-
-        np.testing.assert_array_equal(pairs.sources, pairs.paths[:, 0])
-        np.testing.assert_array_equal(pairs.targets, pairs.paths[:, -1])
-        np.testing.assert_array_equal(pairs.sources[:, 0, 0], [0, 10, 20])
-        np.testing.assert_array_equal(pairs.targets[:, 0, 0], [PATH_SEGMENTS, 10 + PATH_SEGMENTS, 20 + PATH_SEGMENTS])
-
     def test_an_update_computes_only_the_frames_beyond_the_ones_kept(self) -> None:
-        SafePairs(self.root, HORIZON, self.N).update(4, self._load_of(4), self._paths_of)
+        SafePairs(self.root, HORIZON, self.N, metadata=self.META).update(4, self._load_of(4), self._paths_of)
         self.calls.clear()
-        pairs = SafePairs(self.root, HORIZON, self.N)
+        pairs = SafePairs(self.root, HORIZON, self.N, metadata=self.META)
 
         computed = pairs.update(6, self._load_of(6), self._paths_of)
 
         self.assertEqual(computed, 2)
         self.assertEqual(self.calls, [(4, 2)])  # the frames from index 4 on, numbered from 4
         np.testing.assert_array_equal(pairs.paths[:, 0, 0, 0], [0, 10, 20, 30, 40, 50])
-        np.testing.assert_array_equal(SafePairs(self.root, HORIZON, self.N).paths[:, 0, 0, 0], [0, 10, 20, 30, 40, 50])
+        np.testing.assert_array_equal(SafePairs(self.root, HORIZON, self.N, metadata=self.META).paths[:, 0, 0, 0], [0, 10, 20, 30, 40, 50])
 
     def test_an_update_of_a_dataset_that_has_not_grown_computes_nothing(self) -> None:
-        pairs = SafePairs(self.root, HORIZON, self.N)
+        pairs = SafePairs(self.root, HORIZON, self.N, metadata=self.META)
         pairs.update(4, self._load_of(4), self._paths_of)
         self.calls.clear()
 
@@ -428,19 +501,28 @@ class SafePairsTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_a_dataset_with_fewer_frames_than_the_paths_kept_is_rejected(self) -> None:
-        pairs = SafePairs(self.root, HORIZON, self.N)
+        pairs = SafePairs(self.root, HORIZON, self.N, metadata=self.META)
         pairs.update(4, self._load_of(4), self._paths_of)
 
         with self.assertRaises(ValueError):
             pairs.update(3, self._load_of(3), self._paths_of)
 
     def test_stored_paths_of_another_shape_are_rejected(self) -> None:
-        SafePairs(self.root, HORIZON, self.N).update(2, self._load_of(2), self._paths_of)
+        SafePairs(self.root, HORIZON, self.N, metadata=self.META).update(2, self._load_of(2), self._paths_of)
 
         with self.assertRaises(ValueError):
-            SafePairs(self.root, HORIZON + 1, self.N)
+            SafePairs(self.root, HORIZON + 1, self.N, metadata=self.META)
         with self.assertRaises(ValueError):
-            SafePairs(self.root, HORIZON, self.N + 1)
+            SafePairs(self.root, HORIZON, self.N + 1, metadata=self.META)
+
+    def test_metadata_mismatch_raises_and_matching_reloads(self) -> None:
+        meta = {"enforce_surface": True, "seed": 7}
+        SafePairs(self.root, HORIZON, self.N, metadata=meta).update(2, self._load_of(2), self._paths_of)
+
+        reloaded = SafePairs(self.root, HORIZON, self.N, metadata=meta)
+        self.assertEqual(len(reloaded), 2)
+        with self.assertRaises(ValueError):
+            SafePairs(self.root, HORIZON, self.N, metadata={"enforce_surface": False, "seed": 7})
 
 
 class PooledPairsTests(unittest.TestCase):

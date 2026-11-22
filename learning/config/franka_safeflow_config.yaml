@@ -1,6 +1,6 @@
 # SafeFlow Policy architecture config for learning/train_dagger.py -- Franka FR3 arm
 model:
-  policy_type: safeflow         # options: flow, safeflow
+  policy_type: safeflow         # options: flow, maniflow, safeflow, safemaniflow
 
   flow:
     num_inference_steps: 7      # Euler integration steps for ODE sampling

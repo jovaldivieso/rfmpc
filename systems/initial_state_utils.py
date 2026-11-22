@@ -6,7 +6,7 @@ from typing import Any
 
 import numpy as np
 
-from systems.system import SystemSimulator
+from systems.system_simulator import SystemSimulator
 
 
 def _parse_state_spec_argument(raw: str | None, flag_name: str, examples: str) -> Any | None:

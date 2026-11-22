@@ -12,7 +12,7 @@ import pandas as pd
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-from learning.dagger.coverage import DatasetCoverage
+from learning.dagger.dataset_coverage import DatasetCoverage
 
 
 def _dataset(episodes: int = 20, steps: int = 10, seed: int = 0) -> tuple[np.ndarray, np.ndarray]:

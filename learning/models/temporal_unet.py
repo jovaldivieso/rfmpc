@@ -11,18 +11,6 @@ import torch
 from torch import Tensor, nn
 
 
-class SinusoidalPosEmb(nn.Module):
-    def __init__(self, dim: int) -> None:
-        super().__init__()
-        self.dim = dim
-
-    def forward(self, x: Tensor) -> Tensor:
-        half_dim = self.dim // 2
-        frequencies = torch.exp(torch.arange(half_dim, device=x.device) * -(math.log(10000) / (half_dim - 1)))
-        angles = x[:, None] * frequencies[None, :]
-        return torch.cat((angles.sin(), angles.cos()), dim=-1)
-
-
 class Conv1dBlock(nn.Module):
     """Conv1d, GroupNorm over (channels, horizon), Mish."""
 
@@ -49,6 +37,18 @@ class ResidualTemporalBlock(nn.Module):
         """x (batch, in_channels, horizon), embedding (batch, embed_dim) -> (batch, out_channels, horizon)."""
         out = self.blocks[0](x) + self.time_mlp(embedding)[:, :, None]
         return self.blocks[1](out) + self.residual_conv(x)
+
+
+class SinusoidalPosEmb(nn.Module):
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.dim = dim
+
+    def forward(self, x: Tensor) -> Tensor:
+        half_dim = self.dim // 2
+        frequencies = torch.exp(torch.arange(half_dim, device=x.device) * -(math.log(10000) / (half_dim - 1)))
+        angles = x[:, None] * frequencies[None, :]
+        return torch.cat((angles.sin(), angles.cos()), dim=-1)
 
 
 class TemporalUnet(nn.Module):
@@ -91,14 +91,13 @@ class TemporalUnet(nn.Module):
         self.mid_block1 = ResidualTemporalBlock(mid_dim, mid_dim, embed_dim=dim)
         self.mid_block2 = ResidualTemporalBlock(mid_dim, mid_dim, embed_dim=dim)
 
-        for index, (dim_in, dim_out) in enumerate(reversed(in_out[1:])):
-            is_last = index == len(in_out) - 1
+        for dim_in, dim_out in reversed(in_out[1:]):
             self.ups.append(
                 nn.ModuleList(
                     [
                         ResidualTemporalBlock(dim_out * 2, dim_in, embed_dim=dim),
                         ResidualTemporalBlock(dim_in, dim_in, embed_dim=dim),
-                        nn.Identity() if is_last else nn.ConvTranspose1d(dim_in, dim_in, 4, 2, 1),
+                        nn.ConvTranspose1d(dim_in, dim_in, 4, 2, 1),
                     ]
                 )
             )

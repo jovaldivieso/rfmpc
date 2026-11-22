@@ -6,7 +6,8 @@ from typing import Any
 
 import numpy as np
 
-from learning.config_loaders import FlowConfig, UnetConfig
+from learning.flow_config import FlowConfig
+from learning.unet_config import UnetConfig
 
 SOURCES = ("random", "config")  # the entries of the training curriculum
 
@@ -22,13 +23,7 @@ def _per_round(values: list[Any], rounds: int, name: str) -> list[Any]:
 
 @dataclass(frozen=True)
 class DaggerConfig:
-    """The resolved settings of a DAgger run. The per-round lists (``trajectories_per_iteration``,
-    ``expert_beta_per_iteration``, ``target_epochs_per_round``, and ``training_curriculum`` and ``round_seeds`` when
-    given) are taken as they come, with one value for all rounds or one per round, and are expanded here to one value
-    per round.
-
-    A round of the ``training_curriculum`` collects from random starts and goals of the workspace with ``random``, or
-    from the explicit states with ``config``."""
+    """Resolved and validated settings of a DAgger run."""
 
     experiment_config: dict[str, Any]
     repo_id: str
@@ -60,15 +55,10 @@ class DaggerConfig:
     round_seeds: list[int] | None = None
     restart_round_seed: bool = False
     tolerance_overrides: dict[str, float] | None = None
-    # Independent of tolerance_overrides: that one shapes what gets
-    # demonstrated/trained on (tight tolerances during collection encourage
-    # precise demonstrations), while this one only affects whether an eval
-    # rollout counts as a success, so it's reasonable for this to be more
-    # relaxed without touching training dynamics or demonstration length.
-    # Falls back to tolerance_overrides when unset.
     eval_tolerance_overrides: dict[str, float] | None = None
     num_workers: int = 1
     init_checkpoint: Path | None = None  # weights and optimizer state the run starts from
+    enforce_surface: bool = True
 
     def __post_init__(self) -> None:
         if self.dagger_iterations < 0:
@@ -79,37 +69,50 @@ class DaggerConfig:
         for name in ("training_curriculum", "round_seeds"):
             if getattr(self, name) is not None:
                 object.__setattr__(self, name, _per_round(getattr(self, name), rounds, name))
+        self._validate_dataset()
+        self._validate_schedule()
+        self._validate_evaluation()
+        self._validate_model_train()
+        self._validate_runtime()
+
+    def _validate_dataset(self) -> None:
+        if not self.dataset_root.exists() and not self.start_with_aggregation:
+            raise FileNotFoundError(self.dataset_root)
+
+    def _validate_schedule(self) -> None:
         if any(v <= 0 for v in self.trajectories_per_iteration):
             raise ValueError("Trajectory targets must be positive.")
         if self.steps_per_trajectory <= 0:
             raise ValueError("'steps_per_trajectory' must be positive.")
-        if self.action_noise_std < 0 or self.eval_action_noise_std < 0:
+        if self.action_noise_std < 0:
             raise ValueError("Action noise must be non-negative.")
         if any(not 0.0 <= v <= 1.0 for v in self.expert_beta_per_iteration):
             raise ValueError("Expert beta values must be in [0, 1].")
         if any(v <= 0 for v in self.target_epochs_per_round):
             raise ValueError("Epoch targets must be positive.")
-        if self.eval_episodes < 0 or (
-            self.eval_steps is not None and self.eval_steps <= 0
-        ):
-            raise ValueError("Evaluation counts must be valid.")
-        if self.batch_size <= 0 or self.learning_rate <= 0:
-            raise ValueError("Batch size and learning rate must be positive.")
-        if self.max_train_steps is not None and self.max_train_steps <= 0:
-            raise ValueError("Max train steps must be positive.")
         if self.training_curriculum is not None and any(mode not in SOURCES for mode in self.training_curriculum):
             raise ValueError(f"'training_curriculum' entries must be one of {SOURCES}.")
-        if self.tolerance_overrides is not None and any(
-            value <= 0 for value in self.tolerance_overrides.values()
-        ):
+        if self.tolerance_overrides is not None and any(v <= 0 for v in self.tolerance_overrides.values()):
             raise ValueError("'tolerance_overrides' values must be positive.")
+
+    def _validate_evaluation(self) -> None:
+        if self.eval_action_noise_std < 0:
+            raise ValueError("Action noise must be non-negative.")
+        if self.eval_episodes < 0 or (self.eval_steps is not None and self.eval_steps <= 0):
+            raise ValueError("Evaluation counts must be valid.")
         if self.eval_tolerance_overrides is not None and any(
             value <= 0 for value in self.eval_tolerance_overrides.values()
         ):
             raise ValueError("'eval_tolerance_overrides' values must be positive.")
+
+    def _validate_model_train(self) -> None:
+        if self.batch_size <= 0 or self.learning_rate <= 0:
+            raise ValueError("Batch size and learning rate must be positive.")
+        if self.max_train_steps is not None and self.max_train_steps <= 0:
+            raise ValueError("Max train steps must be positive.")
+
+    def _validate_runtime(self) -> None:
         if self.num_workers <= 0:
             raise ValueError("'num_workers' must be positive.")
-        if not self.dataset_root.exists() and not self.start_with_aggregation:
-            raise FileNotFoundError(self.dataset_root)
         if self.init_checkpoint is not None and not self.init_checkpoint.is_file():
             raise FileNotFoundError(self.init_checkpoint)

@@ -10,15 +10,20 @@ import numpy as np
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-from systems.franka_system import FrankaSystem
+from systems.franka.franka_system import FrankaSystem
 from learning.dagger.utils import sample_initial_state
-from planning.ompl_casadi_planner import OmplCasadiPlanner
-from planning.planner import Plan, Planner, PlannerSolveError
+from planning.config import load_and_validate_system_config
+from planning.ompl_planner import OmplPlanner
+from planning.path_tracking_expert import PathTrackingExpert
+from planning.plan import Plan
+from planning.planner import Planner
 from planning.planner_factory import PlannerFactory
+from planning.surface_path_generator import SurfacePathGenerator
 from test.planner_fixtures import pinned_config
 
 N = 7
 HORIZON = 20
+WIPE_CONFIG_PATH = os.path.join(PROJECT_ROOT, "scripts", "config", "franka_window_wipe_config.yaml")
 
 
 class _HoldStill(Planner):
@@ -43,6 +48,16 @@ class PlannerInterfaceTests(unittest.TestCase):
         cls.start = sample_initial_state(cls.simulator, 3)  # also sets the goal of the sample
         cls.observation = cls.simulator.observe(cls.start)
 
+        cls.surface_config = {**load_and_validate_system_config(WIPE_CONFIG_PATH), "horizon": HORIZON}
+        cls.surface_simulator = FrankaSystem(cls.surface_config)
+        cls.surface_start = sample_initial_state(cls.surface_simulator, 0)
+        cls.surface_observation = cls.surface_simulator.observe(cls.surface_start)
+
+    def _for_planner(self, name: str) -> tuple[FrankaSystem, dict, np.ndarray, type, str]:
+        if name == "surface_casadi":
+            return self.surface_simulator, self.surface_config, self.surface_observation, SurfacePathGenerator, "surface_paths"
+        return self.simulator, self.config, self.observation, OmplPlanner, "ompl_paths"
+
     def test_the_abstract_interface_cannot_be_instantiated(self) -> None:
         with self.assertRaises(TypeError):
             Planner()
@@ -64,16 +79,18 @@ class PlannerInterfaceTests(unittest.TestCase):
         with self.assertRaises(dataclasses.FrozenInstanceError):
             plan.actions = np.zeros((3, 2))
 
-    def test_the_factory_has_the_ompl_casadi_planner_only(self) -> None:
-        self.assertEqual(PlannerFactory.names(), ("ompl_casadi",))
+    def test_the_factory_has_both_registered_planners(self) -> None:
+        self.assertEqual(PlannerFactory.names(), ("ompl_casadi", "surface_casadi"))
 
     def test_the_factory_builds_the_planner_of_every_name(self) -> None:
         for name in PlannerFactory.names():
+            sim, cfg, _, expected_generator_cls, _ = self._for_planner(name)
             with self.subTest(name=name):
-                planner = PlannerFactory.create(name, self.simulator, self.config)
+                planner = PlannerFactory.create(name, sim, cfg)
 
                 self.assertIsInstance(planner, Planner)
-                self.assertIsInstance(planner, OmplCasadiPlanner)
+                self.assertIsInstance(planner, PathTrackingExpert)
+                self.assertIsInstance(planner._generator, expected_generator_cls)
 
     def test_the_factory_rejects_an_unknown_name(self) -> None:
         with self.assertRaises(ValueError):
@@ -88,24 +105,26 @@ class PlannerInterfaceTests(unittest.TestCase):
 
     def test_every_planner_can_be_the_expert_of_a_rollout_label(self) -> None:
         for name in PlannerFactory.names():
+            sim, cfg, obs, _, _ = self._for_planner(name)
             with self.subTest(name=name):
-                planner = PlannerFactory.create(name, self.simulator, self.config)
+                planner = PlannerFactory.create(name, sim, cfg)
 
-                plan = planner.plan(self.observation)
+                plan = planner.plan(obs)
 
                 self.assertEqual(plan.positions.shape, (HORIZON, N))
-                self.assertEqual(plan.actions.shape, (HORIZON, self.simulator.nu))
-                self.assertEqual(plan.actions[0].shape, (self.simulator.nu,))
+                self.assertEqual(plan.actions.shape, (HORIZON, sim.nu))
+                self.assertEqual(plan.actions[0].shape, (sim.nu,))
 
     def test_a_planner_can_be_reset(self) -> None:
         for name in PlannerFactory.names():
+            sim, cfg, obs, _, stat_key = self._for_planner(name)
             with self.subTest(name=name):
-                planner = PlannerFactory.create(name, self.simulator, self.config)
-                planner.plan(self.observation)
+                planner = PlannerFactory.create(name, sim, cfg)
+                planner.plan(obs)
 
                 planner.reset()
 
-                self.assertEqual(planner.statistics["ompl_paths"], 1)  # the counters are cumulative
+                self.assertEqual(planner.statistics[stat_key], 1)  # the counters are cumulative
 
 
 if __name__ == "__main__":

@@ -12,9 +12,10 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
 from planning.config import load_and_validate_system_config, validate_system_config
-from planning.planner_config import ExpertConfig, ProjectionConfig
+from planning.expert_config import ExpertConfig
 from planning.planner_factory import PlannerFactory
-from systems.config_fields import ConfigurationError
+from planning.projector.projection_config import ProjectionConfig
+from systems.configuration_error import ConfigurationError
 
 CONFIG_PATH = os.path.join(PROJECT_ROOT, "scripts", "config", "franka_config.yaml")
 
@@ -61,12 +62,12 @@ class ExpertAndProjectionKeysReachValidatedConfigTests(unittest.TestCase):
             self.assertEqual(validated[ProjectionConfig.key(name)], default, name)
 
     def test_the_expert_settings_of_the_config_are_passed_on(self) -> None:
-        raw_config = {**_load_raw_config(), "ompl_seed": 7, "horizon": 12, "totg_max_deviation": 0.1, "replan_distance": 0.3}
+        raw_config = {**_load_raw_config(), "ompl_seed": 7, "horizon": 12, "path_max_deviation": 0.1, "replan_distance": 0.3}
 
         validated = validate_system_config(raw_config=raw_config)
 
         self.assertEqual((validated["ompl_seed"], validated["horizon"]), (7, 12))
-        self.assertEqual((validated["totg_max_deviation"], validated["replan_distance"]), (0.1, 0.3))
+        self.assertEqual((validated["path_max_deviation"], validated["replan_distance"]), (0.1, 0.3))
 
     def test_keys_outside_the_schema_are_rejected(self) -> None:
         raw_config = _load_raw_config()
@@ -91,11 +92,13 @@ class ExpertAndProjectionKeysReachValidatedConfigTests(unittest.TestCase):
             ("ompl_timeout", 0.0),
             ("replan_distance", 0.0),
             ("progress_window", -1.0),
-            ("totg_max_deviation", 0.0),
-            ("totg_velocity_scale", 0.0),
-            ("totg_velocity_scale", 1.5),
-            ("totg_acceleration_scale", 0.0),
-            ("totg_acceleration_scale", 1.5),
+            ("path_max_deviation", 0.0),
+            ("path_velocity_scale", 0.0),
+            ("path_velocity_scale", 1.5),
+            ("path_acceleration_scale", 0.0),
+            ("path_acceleration_scale", 1.5),
+            ("path_jerk_scale", 0.0),
+            ("path_jerk_scale", 1.5),
         ):
             with self.subTest(key=key, value=value):
                 with self.assertRaises(ConfigurationError):
@@ -123,23 +126,26 @@ class ExpertConfigTests(unittest.TestCase):
 
         self.assertEqual((expert.expert, expert.horizon, expert.ompl_timeout, expert.ompl_seed), ("ompl_casadi", 20, 5.0, 0))
         self.assertEqual((expert.replan_distance, expert.progress_window), (0.5, 1.5))
-        self.assertEqual((expert.totg_velocity_scale, expert.totg_acceleration_scale, expert.totg_max_deviation), (0.8, 0.5, 0.05))
+        self.assertEqual(
+            (expert.path_velocity_scale, expert.path_acceleration_scale, expert.path_jerk_scale, expert.path_max_deviation),
+            (0.8, 0.7, 0.8, 0.05),
+        )
 
     def test_what_the_mapping_sets_is_read(self) -> None:
-        expert = ExpertConfig.from_mapping({"expert": "ompl_casadi", "horizon": 7, "ompl_seed": 3, "totg_velocity_scale": 1.0})
+        expert = ExpertConfig.from_mapping({"expert": "ompl_casadi", "horizon": 7, "ompl_seed": 3, "path_velocity_scale": 1.0})
 
-        self.assertEqual((expert.horizon, expert.ompl_seed, expert.totg_velocity_scale), (7, 3, 1.0))
+        self.assertEqual((expert.horizon, expert.ompl_seed, expert.path_velocity_scale), (7, 3, 1.0))
 
     def test_the_keys_are_the_field_names(self) -> None:
         self.assertEqual(ExpertConfig.keys(), set(asdict(ExpertConfig())))
 
     def test_wrong_types_and_values_are_rejected(self) -> None:
-        for bad in ({"horizon": 2.5}, {"horizon": 0}, {"ompl_timeout": "x"}, {"ompl_timeout": 0.0}, {"totg_acceleration_scale": 2.0}):
+        for bad in ({"horizon": 2.5}, {"horizon": 0}, {"ompl_timeout": "x"}, {"ompl_timeout": 0.0}, {"path_acceleration_scale": 2.0}):
             with self.subTest(bad=bad), self.assertRaises(ConfigurationError):
                 ExpertConfig.from_mapping(bad)
 
     def test_a_config_built_directly_is_validated_too(self) -> None:
-        for bad in ({"horizon": 0}, {"replan_distance": 0.0}, {"totg_velocity_scale": 0.0}):
+        for bad in ({"horizon": 0}, {"replan_distance": 0.0}, {"path_velocity_scale": 0.0}):
             with self.subTest(bad=bad), self.assertRaises(ConfigurationError):
                 ExpertConfig(**bad)
 

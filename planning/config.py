@@ -6,10 +6,12 @@ from typing import Any, Mapping
 
 import yaml
 
-from systems.config_fields import ConfigurationError, read_float, require_only_known_keys
-from systems.system_factory import SystemFactory
-from planning.planner_config import ExpertConfig, ProjectionConfig
+from planning.expert_config import ExpertConfig
 from planning.planner_factory import PlannerFactory
+from planning.projector.projection_config import ProjectionConfig
+from systems.config_fields import read_float, require_only_known_keys
+from systems.configuration_error import ConfigurationError
+from systems.system_factory import SystemFactory
 
 
 def load_yaml_config(config_path: str | Path) -> dict[str, Any]:

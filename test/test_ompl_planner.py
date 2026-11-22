@@ -11,16 +11,17 @@ import yaml
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-from systems.config_fields import ConfigurationError
-from systems.franka_sampling import WORKSPACE_BOX
-from systems.franka_system import Q_READY, FrankaSystem
+from systems.configuration_error import ConfigurationError
+from systems.franka.franka_system import Q_READY, FrankaSystem
 from systems.point_mass_system import PointMassSystem
+from systems.franka.workspace_sampler import WORKSPACE_BOX
 from learning.dagger.utils import sample_initial_state
 from ompl import util as ou
 from planning.config import validate_system_config
+from planning.expert_config import ExpertConfig
 from planning.ompl_planner import OmplPlanner, initialize_ompl
-from planning.planner import Planner, PlannerSolveError
-from planning.planner_config import ExpertConfig
+from planning.planner import Planner
+from planning.planner_solve_error import PlannerSolveError
 from test.planner_fixtures import PINNED_EXPERT_SETTINGS, pinned_config, pose_goal, rest_state
 
 N = 7
@@ -98,6 +99,23 @@ class OmplPlannerTests(unittest.TestCase):
         start[0] = self.simulator.path_upper[0] + 0.1
         with self.assertRaisesRegex(PlannerSolveError, "start configuration is out of bounds"):
             self.planner.path(self.simulator.observe(start))
+
+    def test_multi_goal_ompl_connects_to_local_nullspace_ik_instead_of_distant_branch(self) -> None:
+        simulator = FrankaSystem(self.config)
+        q0 = rest_state(simulator)[:N]
+        goal = pose_goal(simulator, q0)
+        simulator.set_goal(goal)
+        jacobian = simulator.goal_task_error(q0, goal)[1]
+        q_shifted = q0 + 0.25 * np.linalg.svd(jacobian)[2][-1] - 0.05 * np.linalg.pinv(jacobian)[:, 0]
+        state = np.concatenate([q_shifted, np.zeros(2 * N)])
+        q_local = simulator.local_goal_configuration(goal, q_shifted)
+        assert q_local is not None
+
+        path = OmplPlanner(simulator, ExpertConfig.from_mapping(self.config)).path(simulator.observe(state))
+
+        self.assertLess(max(simulator.goal_errors(path[-1])), 1e-4)
+        np.testing.assert_allclose(path[-1], q_local, atol=1e-4)
+        self.assertGreater(float(np.linalg.norm(path[-1] - q0)), 0.15)
 
 
 class OmplPlannerAmongObstaclesTests(unittest.TestCase):
@@ -177,7 +195,10 @@ class OmplPlannerInTheWorkspaceTests(unittest.TestCase):
     def test_the_path_between_the_two_sides_of_a_wall_stays_in_the_workspace_and_goes_through_its_slot(self) -> None:
         config = pinned_config(obstacles=WALL, ompl_candidates=3)
         simulator = FrankaSystem(config)
-        start = sample_initial_state(simulator, 8)
+        for seed in range(20):
+            start = sample_initial_state(simulator, seed)
+            if simulator.tcp_position(start[:N])[1] < -0.1 and simulator.goal[1] > 0.1:
+                break
         self.assertLess(simulator.tcp_position(start[:N])[1], -0.1)  # the pair is on the two sides of the wall
         self.assertGreater(simulator.goal[1], 0.1)
 

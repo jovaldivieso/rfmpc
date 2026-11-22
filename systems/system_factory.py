@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from systems.system import SystemSimulator
-from systems.franka_system import FrankaSystem
+from systems.franka.franka_system import FrankaSystem
 from systems.point_mass_system import PointMassSystem
+from systems.system_simulator import SystemSimulator
 
 # The systems the config can choose (``system``)
 SYSTEM_REGISTRY: dict[str, type[SystemSimulator]] = {
@@ -27,17 +27,17 @@ class SystemFactory:
         except KeyError as exc:
             raise ValueError(f"Unknown system '{system_name}'. Available: {sorted(SYSTEM_REGISTRY.keys())}") from exc
 
-    @staticmethod
-    def create(system_name: str, config: Mapping[str, Any]) -> SystemSimulator:
-        return SystemFactory._system_class(system_name)(config)
+    @classmethod
+    def create(cls, system_name: str, config: Mapping[str, Any]) -> SystemSimulator:
+        return cls._system_class(system_name)(config)
 
-    @staticmethod
-    def config_keys(system_name: str) -> set[str]:
+    @classmethod
+    def config_keys(cls, system_name: str) -> set[str]:
         """The keys a config of the system may set."""
-        return SystemFactory._system_class(system_name).config_keys()
+        return cls._system_class(system_name).config_keys()
 
-    @staticmethod
-    def validate_config(system_name: str, raw_config: Mapping[str, Any]) -> dict[str, Any]:
+    @classmethod
+    def validate_config(cls, system_name: str, raw_config: Mapping[str, Any]) -> dict[str, Any]:
         """The normalized fields of the system in a raw config."""
-        return SystemFactory._system_class(system_name).validate_config(raw_config)
+        return cls._system_class(system_name).validate_config(raw_config)
 

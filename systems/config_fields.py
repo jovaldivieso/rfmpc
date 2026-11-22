@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+from .configuration_error import ConfigurationError
+
 # The keys of the config of every system (a system adds its own)
 SYSTEM_CONFIG_KEYS = {
     "goal",
@@ -16,10 +18,6 @@ SYSTEM_CONFIG_KEYS = {
     "vel_tol",
     "obstacles",
 }
-
-
-class ConfigurationError(ValueError):
-    """Raised when an experiment configuration is missing or malformed."""
 
 
 def _not_numeric(key: str, idx: int, value: Any) -> ConfigurationError:

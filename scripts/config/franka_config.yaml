@@ -18,9 +18,10 @@ ompl_timeout: 5.0               # s per RRT-Connect solve
 ompl_seed: 0
 replan_distance: 0.5            # rad from the timed path (the learner drove the arm away): plan a new path
 progress_window: 1.5            # rad of path length ahead of the arm's progress searched for its nearest point on the path
-totg_velocity_scale: 0.8        # fractions of the velocity and acceleration limits the path is timed within
-totg_acceleration_scale: 0.5
-totg_max_deviation: 0.05        # rad the timed path may cut the corner of a waypoint
+path_velocity_scale: 0.8        # fractions of the velocity, acceleration, and jerk limits the path is timed within
+path_acceleration_scale: 0.7
+path_jerk_scale: 0.8
+path_max_deviation: 0.05        # rad the timed path may cut the corner of a waypoint
 
 
 # Success: the TCP within pos_tol [m] of the goal position, its orientation within rot_tol [rad] of the goal orientation, and at rest (vel_tol [rad/s])

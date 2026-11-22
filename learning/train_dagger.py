@@ -21,13 +21,15 @@ from learning.config_loaders import (
     default_dataset_root,
     default_repo_id,
     load_dagger_training_config,
+    load_enforce_surface,
     load_flow_config,
     load_policy_type,
     load_execution_horizon,
     load_prediction_horizon,
     load_unet_config,
 )
-from learning.dagger import DaggerConfig, DaggerTrainer
+from learning.dagger.dagger_config import DaggerConfig
+from learning.dagger.dagger_trainer import DaggerTrainer
 from planning.config import load_and_validate_system_config
 from planning.ompl_planner import initialize_ompl
 
@@ -341,6 +343,7 @@ def main() -> None:
         max_train_steps=option("max_train_steps", None),
         num_workers=int(option("num_workers", 1)),
         init_checkpoint=args.init_checkpoint,
+        enforce_surface=load_enforce_surface(args.policy_config),
     )
     _print_yaml_block(
         "Resolved DaggerConfig (summary; full explicit states omitted)",

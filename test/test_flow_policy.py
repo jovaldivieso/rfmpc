@@ -11,12 +11,14 @@ import torch
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
+from learning.models.action_policy import observation_features
 from learning.models.flow_policy import FlowPolicy
-from learning.models.policy import observation_features
-from learning.models.policy_factory import PolicyFactory, PolicySpec
+from learning.models.policy_factory import PolicyFactory
+from learning.models.policy_spec import PolicySpec
 from learning.models.pose_guidance import PoseGuidance
-from planning.trajectory_projector import TrajectoryProjector, Projection
-from systems.franka_system import Q_READY, FrankaSystem
+from planning.projector.projection import Projection
+from planning.projector.trajectory_projector import TrajectoryProjector
+from systems.franka.franka_system import Q_READY, FrankaSystem
 from systems.point_mass_system import PointMassSystem
 from test.planner_fixtures import pinned_config
 
@@ -306,9 +308,9 @@ class IntegrateRescalesToPhysicalUnitsTests(unittest.TestCase):
         expected_x0 = torch.randn(1, policy.velocity_net.prediction_horizon, policy.velocity_net.action_dim)
 
         torch.manual_seed(42)
-        action = policy.velocity_net.integrate(observation_features(_fake_observation(batch_size=1)), _unguided)
+        positions = policy.integrate(_fake_observation(batch_size=1), _unguided).positions
 
-        torch.testing.assert_close(action, expected_x0 * torch.tensor(scale))
+        torch.testing.assert_close(torch.as_tensor(positions, dtype=torch.float32), expected_x0[0] * torch.tensor(scale))
 
 
 class ObservationConditioningTests(unittest.TestCase):
@@ -361,9 +363,9 @@ class ObservationConditioningTests(unittest.TestCase):
 
         with mock.patch.object(policy, "guide", side_effect=lambda _, proposal: proposal), mock.patch.object(
             policy.tracker, "project", side_effect=lambda state, positions: Projection(positions, np.zeros((4, 2)))
-        ), mock.patch.object(policy.velocity_net, "integrate", wraps=policy.velocity_net.integrate) as integrate:
+        ), mock.patch.object(policy.velocity_net, "predict_velocity", wraps=policy.velocity_net.predict_velocity) as predict:
             policy.select_action(single)
-        torch.testing.assert_close(integrate.call_args.args[0], expected[:1])
+        torch.testing.assert_close(predict.call_args.args[1], expected[:1])
 
 
 class FlowPolicyLearnsAConditionalMappingTests(unittest.TestCase):
@@ -395,8 +397,8 @@ class FlowPolicyLearnsAConditionalMappingTests(unittest.TestCase):
             optimizer.step()
 
         def sample(observation: dict[str, torch.Tensor]) -> torch.Tensor:
-            features = observation_features(observation)
-            return torch.cat([policy.velocity_net.integrate(row[None], _unguided) for row in features])
+            rows = [{key: value[row : row + 1] for key, value in observation.items()} for row in range(len(target))]
+            return torch.stack([torch.as_tensor(policy.integrate(row, _unguided).positions, dtype=torch.float32) for row in rows])
 
         observation, target = make_batch(64)
         matched_error = torch.mean((sample(observation) - target) ** 2).item()
@@ -580,12 +582,12 @@ class PolicyFactoryTests(unittest.TestCase):
         torch.testing.assert_close(policy.velocity_net.action_scale, torch.tensor([1.0, 2.0]))
 
     def test_the_names_are_the_registered_policies(self) -> None:
-        self.assertEqual(PolicyFactory.names(), ("flow", "safeflow"))
+        self.assertEqual(PolicyFactory.names(), ("flow", "maniflow", "safeflow", "safemaniflow"))
 
     def test_a_policy_needs_the_planner_config(self) -> None:
-        for policy_type in ("flow", "safeflow"):
+        for policy_type in PolicyFactory.names():
             with self.subTest(policy_type=policy_type):
-                with self.assertRaises(ValueError):
+                with self.assertRaises(TypeError):
                     PolicyFactory.create(_spec(policy_type), PointMassSystem({}))
 
     def test_unknown_policy_types_are_rejected(self) -> None:
@@ -594,6 +596,59 @@ class PolicyFactoryTests(unittest.TestCase):
                 with self.assertRaises(ValueError) as ctx:
                     PolicyFactory.create(_spec(policy_type), PointMassSystem({}), {})
                 self.assertIn("flow", str(ctx.exception))
+                with self.assertRaises(ValueError):
+                    PolicyFactory.requires_safe_paths(policy_type)
+
+    def test_integrate_returns_correction_result_actions_and_positions(self) -> None:
+        from learning.models.flow_policy import CorrectionResult
+
+        policy = _build_policy()
+        expected_actions = np.full((4, 2), 0.75)
+
+        def correct(proposal: np.ndarray) -> CorrectionResult:
+            return CorrectionResult(positions=proposal * 0.5, actions=expected_actions)
+
+        result = policy.integrate(_fake_observation(1), correct)
+        self.assertIsInstance(result, CorrectionResult)
+        self.assertEqual(result.positions.shape, (4, 2))
+        self.assertIsNotNone(result.actions)
+        np.testing.assert_array_equal(result.actions, expected_actions)
+
+
+class ArchitectureBoundaryTests(unittest.TestCase):
+    """Verify clean layered dependencies between systems, planning, and learning."""
+
+    def test_systems_package_has_no_torch_or_upward_imports(self) -> None:
+        import ast
+        from pathlib import Path
+
+        systems_dir = Path(PROJECT_ROOT) / "systems"
+        forbidden_roots = {"torch", "planning", "learning"}
+        for path in sorted(systems_dir.glob("*.py")):
+            tree = ast.parse(path.read_text(), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    roots = {alias.name.split(".")[0] for alias in node.names}
+                elif isinstance(node, ast.ImportFrom) and node.module is not None:
+                    roots = {node.module.split(".")[0]}
+                else:
+                    continue
+                self.assertTrue(
+                    roots.isdisjoint(forbidden_roots),
+                    f"{path.name} imports forbidden module(s): {sorted(roots & forbidden_roots)}",
+                )
+
+    def test_config_loaders_does_not_import_policy_factory(self) -> None:
+        import ast
+        from pathlib import Path
+
+        loaders_path = Path(PROJECT_ROOT) / "learning" / "config_loaders.py"
+        tree = ast.parse(loaders_path.read_text(), filename=str(loaders_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module is not None:
+                self.assertNotIn("policy_factory", node.module)
+            elif isinstance(node, ast.Import):
+                self.assertFalse(any("policy_factory" in a.name for a in node.names))
 
 
 if __name__ == "__main__":

@@ -27,17 +27,19 @@ import torch
 from pinocchio.visualize import MeshcatVisualizer
 
 from systems.position_history import PositionHistory
-from systems.rollout_termination import RolloutTerminationTracker
+from systems.rollout_termination_tracker import RolloutTerminationTracker
 from systems.system_factory import SystemFactory
-from systems.franka_system import FrankaSystem
+from systems.franka.franka_system import FrankaSystem
 from learning.dagger.utils import sample_initial_state
+from learning.models.policy_factory import PolicyFactory
 from planning.config import load_and_validate_system_config, validate_system_config
 from planning.ompl_planner import initialize_ompl
-from planning.planner import Planner, PlannerSolveError
+from planning.planner import Planner
 from planning.planner_factory import PlannerFactory
+from planning.planner_solve_error import PlannerSolveError
 
 from .evaluate_policy import checkpoint_policy_type, load_policy
-from .meshcat_utils import action_tcp_points, draw_collision_spheres, draw_frame, draw_obstacles, draw_plan, draw_workspace_box, load_robot, move_collision_spheres
+from .meshcat_utils import action_tcp_points, draw_collision_spheres, draw_frame, draw_obstacles, draw_plan, draw_surface, draw_workspace_box, load_robot, move_collision_spheres
 
 POLICY_COLOR = 0x00D0FF
 EXPERT_COLOR = 0x20D040
@@ -115,7 +117,7 @@ def rollout_policy(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model-dir", required=True, help="DAgger checkpoint, e.g. outputs/train_dagger/<name>/flow_dagger_checkpoint.pt")
-    parser.add_argument("--policy-type", choices=["flow", "safeflow"], default=None, help="default: the checkpoint's own policy type")
+    parser.add_argument("--policy-type", choices=list(PolicyFactory.names()), default=None, help="default: the checkpoint's own policy type")
     parser.add_argument("--expert-config", type=Path, default=Path("scripts/config/franka_config.yaml"), help="expert yaml config (default: %(default)s)")
     parser.add_argument("--policy-config", type=Path, default=None, help="policy yaml config overriding the checkpoint's policy_config.yaml")
     parser.add_argument("--seeds", type=str, default="[10000]", help="seeds of the starts and goals, e.g. '[10000, 10001]' (default: %(default)s)")
@@ -125,6 +127,11 @@ def main() -> None:
     parser.add_argument("--device", choices=["cpu", "cuda", "mps"], default="cpu", help="device of the policy (default: %(default)s)")
     parser.add_argument("--show-collision-geometry", action="store_true", help="draw the bounding spheres the planners and the safety filter keep clear of the obstacles, on the robot")
     parser.add_argument("--show-workspace", action="store_true", help="draw the box of TCP positions the starts and goals are sampled in (Franka only)")
+    parser.add_argument(
+        "--no-projector-surface",
+        action="store_true",
+        help="disable TCP surface constraints in safe projectors (keep only obstacle/body-penetration safety)",
+    )
     parser.add_argument("--no-viewer", action="store_true", help="print the outcomes only")
     parser.add_argument("--speed", type=float, default=1.0, help="playback speed relative to real time (default: %(default)s)")
     args = parser.parse_args()
@@ -138,7 +145,15 @@ def main() -> None:
     device = torch.device(args.device)
     dyn = SystemFactory.create(config["system"], config)
     policy_type = args.policy_type or checkpoint_policy_type(args.model_dir)
-    policy = load_policy(policy_type, args.model_dir, dyn, config, device, policy_config=args.policy_config)
+    policy = load_policy(
+        policy_type,
+        args.model_dir,
+        dyn,
+        config,
+        device,
+        policy_config=args.policy_config,
+        enforce_surface=False if args.no_projector_surface else None,
+    )
     planner = PlannerFactory.create(config["expert"], dyn, config) if args.show_expert else None
     seeds = [int(s) for s in ast.literal_eval(args.seeds)]
 
@@ -150,10 +165,14 @@ def main() -> None:
         goal = dyn.goal.copy()
         rollout = rollout_policy(dyn, policy, initial_state, args.num_steps, device, planner)
         position_error, rotation_error = dyn.goal_errors(rollout.states[-1])
+        surface_note = ""
+        if dyn.surface is not None:
+            standoff_errs, tilt_errs = dyn.surface_errors_along(rollout.states[:, : dyn.n])
+            surface_note = f", max surface {1000.0 * np.max(standoff_errs):.1f} mm, max tilt {np.rad2deg(np.max(tilt_errs)):.1f} deg"
         print(
             f"seed {seed}: {rollout.outcome}{' (' + rollout.detail + ')' if rollout.detail else ''} after {len(rollout.chunks)} steps | "
             f"final position error {position_error:.4f} m, rotation error {rotation_error:.3f} rad, "
-            f"max joint speed {np.abs(rollout.states[-1][dyn.n : 2 * dyn.n]).max():.4f} rad/s | "
+            f"max joint speed {np.abs(rollout.states[-1][dyn.n : 2 * dyn.n]).max():.4f} rad/s{surface_note} | "
             f"largest planned excursion of the policy {max([np.abs(np.diff(dyn.rollout_positions(s, c), axis=0)).sum(axis=0).max() for s, c in zip(rollout.states, rollout.chunks) if not np.isnan(c).any()], default=0.0):.2f}"
         )
         rollouts.append((seed, goal, rollout))
@@ -174,6 +193,7 @@ def main() -> None:
         viz.viewer["goal"].set_object(g.Sphere(0.03), g.MeshLambertMaterial(color=0xFF0000, opacity=0.6))
         show = lambda state: viz.viewer["point"].set_transform(tf.translation_matrix(dyn.tcp_position(state[: dyn.n])))
     draw_obstacles(viz, dyn.collision.obstacles)
+    draw_surface(viz, dyn.surface)
     if args.show_workspace:
         draw_workspace_box(viz)
     if args.show_collision_geometry:

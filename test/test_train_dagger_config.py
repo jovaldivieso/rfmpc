@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -18,19 +19,22 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
 from planning.config import load_and_validate_system_config
-from systems.franka_system import FrankaSystem
-from learning.config_loaders import FlowConfig, UnetConfig
-from learning.data_utils import build_dataset_features
-from learning.dagger.coverage import CoverageMetrics
-from learning.dagger.dagger_trainer import MIN_LEARNING_RATE, WEIGHT_DECAY, _validate_resumable_dataset_schema
-from learning.dagger.metrics import DaggerEvalMetrics
+from systems.franka.franka_system import FrankaSystem
+from learning.dagger.dataset_coverage import CoverageMetrics
+from learning.dagger.dagger_eval_metrics import DaggerEvalMetrics
+from learning.dagger.dagger_trainer import MIN_LEARNING_RATE, WEIGHT_DECAY
+from learning.dagger.dataset_repository import validate_resumable_dataset_schema
+from learning.dagger.pooled_pairs import PooledPairs
 from learning.dagger.round_summary import RoundTiming
-from learning.dagger.safe_pairs import PooledPairs
+from learning.data_utils import build_dataset_features
+from learning.flow_config import FlowConfig
 from learning.models.flow_policy import FlowPolicy
-from learning.models.policy_factory import PolicyFactory, PolicySpec
-from learning.models.safe_flow_policy import SafeFlowMPCPolicy
+from learning.models.policy_factory import PolicyFactory
+from learning.models.policy_spec import PolicySpec
+from learning.models.safe_flow_mpc_policy import SafeFlowMPCPolicy
 from learning.models.safe_source import PATH_SEGMENTS
 from learning.train_dagger import DaggerConfig, DaggerTrainer
+from learning.unet_config import UnetConfig
 
 EXPERT_CONFIG_PATH = os.path.join(PROJECT_ROOT, "scripts", "config", "franka_config.yaml")
 
@@ -213,6 +217,47 @@ class DaggerEvalMetricsSummaryTests(unittest.TestCase):
         self.assertEqual(empty["eval_failure_breakdown"], {"timeout": 0, "solve_failure": 0, "collision": 0})
         self.assertEqual(empty["eval_success_by_source"]["random"], {"successes": 0, "total": 0, "rate": None})
 
+    def test_metrics_serialization_config_validation_and_atomic_persistence(self) -> None:
+        from learning.dagger.checkpoint_store import CheckpointStore
+        from learning.dagger.rollout_pool import RolloutPool
+        from learning.dagger.round_summary import append_round_summary
+
+        metrics = self._metrics(
+            config_successes=1,
+            config_num_episodes=2,
+            random_successes=3,
+            random_num_episodes=4,
+            timeout_failures=1,
+            solve_failures=2,
+            collision_failures=3,
+            attempted_episodes=7,
+            discarded_episodes=1,
+        )
+        serialized = metrics.to_dict()
+        self.assertEqual(serialized["eval_num_episodes"], metrics.num_episodes)
+        self.assertEqual(serialized["eval_success_by_source"]["random"]["successes"], 3)
+        self.assertEqual(serialized["eval_failure_breakdown"]["solve_failure"], 2)
+        self.assertEqual(metrics.collection_summary()["aggregation_failures"]["discarded_episodes"], 1)
+        self.assertIsNotNone(RolloutPool)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            cfg = _minimal_dagger_config(dataset_root=root, checkpoint_dir=root / "ckpt", dagger_iterations=1)
+            self.assertEqual(cfg.dagger_iterations, 1)
+
+            store = CheckpointStore(root / "ckpt")
+            latest, iter_path = store.save(0, {"iteration": 0, "weights": torch.zeros(2)})
+            self.assertTrue(latest.is_file() and iter_path.is_file())
+            self.assertFalse(any(".tmp." in p.name for p in (root / "ckpt").iterdir()))
+
+            summary_path = root / "ckpt" / "training_summary.yaml"
+            append_round_summary(summary_path, 0, 0.25, metrics)
+            self.assertTrue(summary_path.is_file())
+            self.assertFalse(any(".tmp." in p.name for p in (root / "ckpt").iterdir()))
+
+            with self.assertRaises(RuntimeError):
+                RolloutPool(None, None, 1, 1).map([0])  # type: ignore[arg-type]
+
     def test_the_collection_summary_has_the_failures_and_the_expert_statistics_when_there_are_any(self) -> None:
         collected = self._metrics(
             attempted_episodes=12, discarded_episodes=2, truncated_episodes=3, planner_failures=5,
@@ -224,7 +269,7 @@ class DaggerEvalMetricsSummaryTests(unittest.TestCase):
             {
                 "aggregation_failures": {
                     "attempted_episodes": 12, "discarded_episodes": 2, "truncated_episodes": 3, "planner_failures": 5,
-                    "policy_solve_fallbacks": 1,
+                    "policy_solve_fallbacks": 1, "skipped_fallback_frames": 0,
                 },
                 "expert_statistics": {"ompl_paths": 10},
             },
@@ -250,7 +295,7 @@ class DaggerTrainerSummaryYamlTests(unittest.TestCase):
             metrics = trainer.__class__.__module__
             del metrics
 
-            from learning.dagger.metrics import DaggerEvalMetrics
+            from learning.dagger.dagger_eval_metrics import DaggerEvalMetrics
 
             eval_metrics = DaggerEvalMetrics(
                 success_rate=0.7,
@@ -298,14 +343,14 @@ class DaggerTrainerSummaryYamlTests(unittest.TestCase):
                 summary["rounds"][1]["aggregation_failures"],
                 {
                     "attempted_episodes": 12, "discarded_episodes": 2, "truncated_episodes": 4, "planner_failures": 6,
-                    "policy_solve_fallbacks": 5,
+                    "policy_solve_fallbacks": 5, "skipped_fallback_frames": 0,
                 },
             )
             self.assertEqual(
                 summary["total_aggregation_failures"],
                 {
                     "attempted_episodes": 21, "discarded_episodes": 3, "truncated_episodes": 4, "planner_failures": 7,
-                    "policy_solve_fallbacks": 5,
+                    "policy_solve_fallbacks": 5, "skipped_fallback_frames": 0,
                 },
             )
             # a run whose expert keeps no statistics reports none
@@ -437,18 +482,18 @@ class ResumableDatasetSchemaTests(unittest.TestCase):
         cls.features = build_dataset_features(FrankaSystem(load_and_validate_system_config(EXPERT_CONFIG_PATH)), 16, 10)
 
     def test_matching_schema_is_accepted(self) -> None:
-        _validate_resumable_dataset_schema(copy.deepcopy(self.features), self.features)
+        validate_resumable_dataset_schema(copy.deepcopy(self.features), self.features)
 
     def test_a_different_feature_shape_is_rejected(self) -> None:
         existing = copy.deepcopy(self.features)
         existing["observation.state"]["shape"] = (self.features["observation.state"]["shape"][0] + 1,)
         with self.assertRaises(ValueError):
-            _validate_resumable_dataset_schema(existing, self.features)
+            validate_resumable_dataset_schema(existing, self.features)
 
     def test_a_dataset_of_another_history_length_is_rejected(self) -> None:
         simulator = FrankaSystem(load_and_validate_system_config(EXPERT_CONFIG_PATH))
         with self.assertRaises(ValueError):
-            _validate_resumable_dataset_schema(build_dataset_features(simulator, 16, 4), self.features)
+            validate_resumable_dataset_schema(build_dataset_features(simulator, 16, 4), self.features)
 
     def test_the_schema_has_the_three_observations_and_the_flattened_positions_plan(self) -> None:
         self.assertEqual(
@@ -461,7 +506,7 @@ class ResumableDatasetSchemaTests(unittest.TestCase):
         existing = copy.deepcopy(self.features)
         del existing["observation.environment_state"]
         with self.assertRaises(ValueError):
-            _validate_resumable_dataset_schema(existing, self.features)
+            validate_resumable_dataset_schema(existing, self.features)
 
 
 class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
@@ -692,7 +737,7 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
     def test_the_training_of_a_round_adds_its_wall_time(self) -> None:
         trainer = self._setup_trainer("flow")
 
-        with mock.patch("learning.dagger.dagger_trainer.LeRobotDataset"), mock.patch("learning.dagger.dagger_trainer.DataLoader"), \
+        with mock.patch("learning.dagger.dataset_repository.LeRobotDataset"), mock.patch("learning.dagger.dataset_repository.DataLoader"), \
                 mock.patch("learning.dagger.dagger_trainer.resolve_round_steps", return_value=(1, 1.0)), \
                 mock.patch.object(trainer, "train_policy_steps", return_value=0.5), \
                 mock.patch("learning.dagger.dagger_trainer.time.perf_counter", side_effect=[3.0, 8.5]), \
@@ -711,10 +756,10 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
             seen.extend(int(index) for batch in loader for index in batch)
             return 0.5
 
-        with mock.patch("learning.dagger.dagger_trainer.LeRobotDataset", return_value=_IndexedDataset(len(finite))), \
+        with mock.patch("learning.dagger.dataset_repository.LeRobotDataset", return_value=_IndexedDataset(len(finite))), \
                 mock.patch("learning.dagger.dagger_trainer.resolve_round_steps", return_value=(1, 1.0)) as resolve, \
                 mock.patch.object(trainer, "_safe_pairs", return_value=_FramePaths(paths)), \
-                mock.patch("learning.dagger.dagger_trainer.create_collate_fn", return_value=lambda batch: [sample["index"] for sample in batch]), \
+                mock.patch("learning.dagger.dataset_repository.create_collate_fn", return_value=lambda batch: [sample["index"] for sample in batch]), \
                 mock.patch.object(trainer, "train_policy_steps", side_effect=run_steps), \
                 contextlib.redirect_stdout(io.StringIO()) as output:
             trainer.train_on_aggregate("retrain", 3, 1.0)
@@ -734,11 +779,11 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
         trainer = self._setup_trainer("safeflow", flow_config=FlowConfig(num_inference_steps=2, history_length=self.HISTORY_LENGTH))
         pairs = _FramePaths(np.zeros((2, PATH_SEGMENTS + 1, self.PREDICTION_HORIZON, 7), dtype=np.float32))
 
-        with mock.patch("learning.dagger.dagger_trainer.LeRobotDataset", return_value=_IndexedDataset(2)), \
+        with mock.patch("learning.dagger.dataset_repository.LeRobotDataset", return_value=_IndexedDataset(2)), \
                 mock.patch("learning.dagger.dagger_trainer.resolve_round_steps", return_value=(1, 1.0)), \
                 mock.patch.object(trainer, "_safe_pairs", return_value=pairs), \
                 mock.patch.object(trainer, "train_policy_steps", return_value=0.5), \
-                mock.patch("learning.dagger.dagger_trainer.create_collate_fn") as collate, \
+                mock.patch("learning.dagger.dataset_repository.create_collate_fn") as collate, \
                 contextlib.redirect_stdout(io.StringIO()):
             trainer.train_on_aggregate("retrain", 3, 1.0)
 
@@ -816,7 +861,7 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
                     {
                         "iteration", "model_state_dict", "ema_model_state_dict", "optimizer_state_dict",
                         "cond_dim", "action_dim", "prediction_horizon", "history_length", "execution_horizon", "unet",
-                        "obs_feature_names", "policy_type", "flow_config",
+                        "obs_feature_names", "policy_type", "enforce_surface", "flow_config",
                     },
                 )
                 self.assertEqual(checkpoint["iteration"], 2)
@@ -925,9 +970,20 @@ class _FakePooledPairs(_FakeSafeSource):
     CHUNK = PooledPairs.CHUNK
     instances: list[_FakePooledPairs] = []
 
-    def __init__(self, config: object, horizon: int, seed: int, workers: int) -> None:
+    def __init__(
+        self,
+        config: object,
+        horizon: int,
+        seed: int,
+        workers: int,
+        *,
+        reuse_safe_targets: bool = False,
+        enforce_surface: bool = True,
+    ) -> None:
         super().__init__(horizon, 2)
         self.workers = workers
+        self.reuse_safe_targets = reuse_safe_targets
+        self.enforce_surface = enforce_surface
         _FakePooledPairs.instances.append(self)
 
     def __enter__(self) -> _FakePooledPairs:
@@ -953,6 +1009,7 @@ class DaggerTrainerSafePairsTests(unittest.TestCase):
         )
         trainer.simulator, trainer.seeded_config = object(), {"system": "fake"}
         trainer.prediction_horizon, trainer.action_dim = self.HORIZON, self.ACTION_DIM
+        trainer.policy = SimpleNamespace(requires_safe_paths=PolicyFactory.requires_safe_paths(policy_type))
         source = _FakeSafeSource(self.HORIZON, self.ACTION_DIM)
         trainer._safe_source = source
         return trainer, source
@@ -1071,6 +1128,75 @@ class DaggerTrainerSafePairsTests(unittest.TestCase):
 
         self.assertEqual(source.calls[-1], (5, _FakePooledPairs.CHUNK + 1))
         self.assertEqual(_FakePooledPairs.instances, [])
+
+    def test_reuse_safe_targets_matches_expert_and_prediction_horizon(self) -> None:
+        # Pool path (num_workers=4, > CHUNK frames) forwards reuse_safe_targets to PooledPairs
+        trainer_match, _ = self._trainer(num_workers=4)
+        trainer_match.seeded_config = {"system": "fake", "horizon": self.HORIZON}
+        _FakePooledPairs.instances.clear()
+        with mock.patch("learning.dagger.dagger_trainer.PooledPairs", _FakePooledPairs):
+            self._pairs(trainer_match, _FakePooledPairs.CHUNK + 1)
+        self.assertTrue(_FakePooledPairs.instances[0].reuse_safe_targets)
+
+        trainer_mismatch, _ = self._trainer(num_workers=4)
+        trainer_mismatch.seeded_config = {"system": "fake", "horizon": self.HORIZON + 4}
+        _FakePooledPairs.instances.clear()
+        with mock.patch("learning.dagger.dagger_trainer.PooledPairs", _FakePooledPairs):
+            self._pairs(trainer_mismatch, _FakePooledPairs.CHUNK + 1)
+        self.assertFalse(_FakePooledPairs.instances[0].reuse_safe_targets)
+
+        # Serial path (frames <= CHUNK) forwards reuse_safe_targets to SafeSource
+        for horizon, expected in ((self.HORIZON, True), (self.HORIZON + 4, False)):
+            trainer, _ = self._trainer(num_workers=4)
+            trainer.seeded_config = {"system": "fake", "horizon": horizon}
+            trainer._safe_source = None
+            with mock.patch("learning.dagger.dagger_trainer.SafeSource") as safe_cls:
+                safe_cls.return_value = _FakeSafeSource(self.HORIZON, self.ACTION_DIM)
+                self._pairs(trainer, 2)
+            self.assertEqual(safe_cls.call_args.kwargs["reuse_safe_targets"], expected)
+
+    def test_enforce_surface_flag_forwarded_to_safe_source_and_pooled_pairs(self) -> None:
+        trainer_serial, _ = self._trainer(num_workers=1, enforce_surface=False)
+        trainer_serial._safe_source = None
+        with mock.patch("learning.dagger.dagger_trainer.SafeSource") as safe_cls:
+            safe_cls.return_value = _FakeSafeSource(self.HORIZON, self.ACTION_DIM)
+            self._pairs(trainer_serial, 2)
+        self.assertFalse(safe_cls.call_args.kwargs["enforce_surface"])
+
+        trainer_pool, _ = self._trainer(num_workers=4, enforce_surface=False)
+        _FakePooledPairs.instances.clear()
+        with mock.patch("learning.dagger.dagger_trainer.PooledPairs", _FakePooledPairs):
+            self._pairs(trainer_pool, _FakePooledPairs.CHUNK + 1)
+        self.assertFalse(_FakePooledPairs.instances[0].enforce_surface)
+
+    def test_round_zero_offline_training_records_finite_train_loss(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        ckpt_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        trainer = DaggerTrainer(
+            _minimal_dagger_config(
+                start_with_aggregation=False,
+                dagger_iterations=0,
+                dataset_root=root,
+                checkpoint_dir=ckpt_dir,
+            )
+        )
+        trainer.simulator = object()
+        trainer.policy = object()
+        trainer.device = torch.device("cpu")
+        trainer.seeded_config = {"system": "fake"}
+
+        with (
+            mock.patch.object(trainer, "setup"),
+            mock.patch.object(trainer, "train_on_aggregate", return_value=0.1234),
+            mock.patch.object(trainer, "evaluate_current_policy", return_value=None),
+            mock.patch.object(trainer, "measure_coverage", return_value=None),
+            mock.patch.object(trainer, "save_checkpoints"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            trainer.run()
+
+        summary = yaml.safe_load((ckpt_dir / "training_summary.yaml").read_text())
+        self.assertAlmostEqual(summary["rounds"][0]["train_loss"], 0.1234, places=6)
 
 
 if __name__ == "__main__":

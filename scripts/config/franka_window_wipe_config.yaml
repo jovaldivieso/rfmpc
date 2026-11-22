@@ -1,0 +1,48 @@
+# Expert (surface-constrained geodesic path + continuous IK + 3rd-order path timing + acados) config for the Franka FR3 arm
+# Level 1 window wiping: starts and goals are sampled anywhere on a vertical glass pane in front of the arm at a
+# fixed standoff distance with the tool pointing perpendicular to the glass.
+system: franka
+dt: 0.1
+# Limits of the arm [rad/s^2, rad/s^3]; joint position and velocity limits come from the URDF
+max_acceleration: 5.0
+max_jerk: 15.0
+
+# The expert planner (planning/planner_factory.py): surface_casadi
+expert: surface_casadi
+horizon: 16
+
+# Path timing and replanning settings
+replan_distance: 0.5            # rad from the timed path (the learner drove the arm away): plan a new path
+progress_window: 1.5            # rad of path length ahead of the arm's progress searched for its nearest point on the path
+path_velocity_scale: 0.8        # fractions of the velocity, acceleration, and jerk limits the path is timed within
+path_acceleration_scale: 0.7
+path_jerk_scale: 0.8
+path_max_deviation: 0.05        # rad the timed path may cut the corner of a waypoint
+
+# Success: TCP within pos_tol [m] of goal position, rot_tol [rad] of goal orientation, and at rest (vel_tol [rad/s])
+pos_tol: 0.03
+rot_tol: 0.30
+vel_tol: 0.01
+
+# TrajectoryProjector weights (position difference weighs 1)
+projection_velocity_weight: 0.001
+projection_acceleration_weight: 0.001
+projection_jerk_weight: 0.0001
+terminal_velocity_weight: 10.0
+
+min_start_goal_distance: 0.25
+obstacles: []
+
+surface:
+  type: plane
+  center: [0.62, 0.0, 0.60]
+  normal: [-1.0, 0.0, 0.0]
+  width: 0.70
+  height: 0.36
+  standoff_distance: 0.05
+  surface_tolerance: 0.005
+  max_tilt_angle: 0.15
+  sphere_margin: 0.005
+
+initial_state_seed: 0
+action_noise_seed: 0

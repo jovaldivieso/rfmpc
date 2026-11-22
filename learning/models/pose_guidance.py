@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from systems.triple_integrator import TripleIntegratorBase
+from systems.triple_integrator_base import TripleIntegratorBase
 
 GUIDANCE_DECAY = 10.0  # alpha of the guidance weight (SafeFlowMPC, Eq. 14)
 GUIDANCE_ONSET = 0.09  # beta: the weight is 1 once the goal is closer than this fraction of the start distance
@@ -31,9 +31,10 @@ class PoseGuidance:
         self.horizon = int(horizon)
         self._start_distance: float | None = None
 
-    def reset(self) -> None:
-        """A new episode: the start distance is the one of its first call."""
-        self._start_distance = None
+    def reset(self, start_distance: float | None = None) -> None:
+        """A new episode: pin ``d_0`` immediately if ``start_distance`` is given, otherwise latch it on the first
+        ``guide`` call."""
+        self._start_distance = None if start_distance is None else max(float(start_distance), 1e-6)
 
     def _closeness(self, distance: np.ndarray | float) -> np.ndarray | float:
         """1 once the goal is closer than ``GUIDANCE_ONSET`` of the start distance, falling off exponentially beyond it

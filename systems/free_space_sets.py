@@ -40,10 +40,14 @@ class FreeSpaceSets:
         (the segment is no longer in it, the start is on its free side if it is clear of the obstacle).
         """
         num_spheres = len(radii)
-        normals = np.zeros((num_spheres, self.size, 3))
+        dim = int(start.shape[-1])
+        normals = np.zeros((num_spheres, self.size, dim))
         offsets = np.full((num_spheres, self.size), -1.0)
         if self.size == 0:
             return normals, offsets
+
+        fallback = np.zeros(dim)
+        fallback[0] = 1.0
 
         centers = np.array([center for center, _ in self.obstacles], dtype=float)
         inflated = np.array([radius for _, radius in self.obstacles])[None, :] + radii[:, None] + self.margin  # (S, O)
@@ -68,7 +72,7 @@ class FreeSpaceSets:
             # The half-space of each sphere's chosen obstacle: its normal points from the center to the segment
             chosen_length = length[spheres, nearest_open]
             normal = away[spheres, nearest_open] / np.maximum(chosen_length, 1e-9)[:, None]
-            normal[chosen_length <= 1e-9] = np.eye(3)[0]
+            normal[chosen_length <= 1e-9] = fallback
             offset = np.einsum("sc,sc->s", normal, centers[nearest_open]) + inflated[spheres, nearest_open]
             normals[has_open, i], offsets[has_open, i] = normal[has_open], offset[has_open]
             # An obstacle whose inflated sphere lies entirely on the excluded side of the half-space adds nothing to the set

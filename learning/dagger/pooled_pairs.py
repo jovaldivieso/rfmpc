@@ -1,0 +1,76 @@
+from __future__ import annotations
+
+import multiprocessing
+from collections.abc import Mapping
+from typing import Any
+
+import numpy as np
+
+from learning.models.safe_source import SafeSource
+from planning.projector.projection_config import ProjectionConfig
+from systems.system_factory import SystemFactory
+
+_worker_source: SafeSource | None = None  # the one of this process of a pool
+
+
+def _init_pair_worker(
+    config: Mapping[str, Any],
+    horizon: int,
+    seed: int,
+    reuse_safe_targets: bool = False,
+    enforce_surface: bool = True,
+) -> None:
+    global _worker_source
+    _worker_source = SafeSource(
+        SystemFactory.create(config["system"], config),
+        ProjectionConfig.from_mapping(config),
+        horizon,
+        seed,
+        reuse_safe_targets=reuse_safe_targets,
+        enforce_surface=enforce_surface,
+    )
+
+
+def _paths_of_chunk(task: tuple[np.ndarray, np.ndarray, int]) -> np.ndarray:
+    assert _worker_source is not None
+    states, labels, first_index = task
+    return _worker_source.paths(states, labels, first_index)
+
+
+class PooledPairs:
+    """The paths of consecutive frames computed by a pool of worker processes, chunk by chunk, to be used as the
+    ``paths_of`` of ``SafePairs.update`` inside a ``with`` block. The path of a frame depends on its index alone, so they are
+    the ones a single process computes."""
+
+    CHUNK = 200  # frames per task
+
+    def __init__(
+        self,
+        config: Mapping[str, Any],
+        horizon: int,
+        seed: int,
+        workers: int,
+        *,
+        reuse_safe_targets: bool = False,
+        enforce_surface: bool = True,
+    ) -> None:
+        self._initargs = (dict(config), int(horizon), int(seed), bool(reuse_safe_targets), bool(enforce_surface))
+        self._workers = int(workers)
+        self._pool: Any = None
+
+    def __enter__(self) -> PooledPairs:
+        self._pool = multiprocessing.get_context("spawn").Pool(self._workers, initializer=_init_pair_worker, initargs=self._initargs)
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self._pool.terminate()
+        self._pool.join()
+        self._pool = None
+
+    def __call__(self, states: np.ndarray, labels: np.ndarray, first_index: int) -> np.ndarray:
+        tasks = [(states[start : start + self.CHUNK], labels[start : start + self.CHUNK], first_index + start) for start in range(0, len(states), self.CHUNK)]
+        chunks = []
+        for done, chunk in enumerate(self._pool.imap(_paths_of_chunk, tasks), start=1):
+            chunks.append(chunk)
+            print(f"  safe sources: {min(done * self.CHUNK, len(states))}/{len(states)} frames")
+        return np.concatenate(chunks)

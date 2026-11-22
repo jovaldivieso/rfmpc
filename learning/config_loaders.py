@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-from learning.models.policy_factory import PolicyFactory
+from learning.flow_config import FlowConfig
+from learning.policy_variant import POLICY_TYPE_NAMES
+from learning.unet_config import UnetConfig
 from planning.config import load_yaml_config
 
 DEFAULT_DAGGER_TRAINING_CONFIG: dict[str, object] = {
@@ -34,22 +35,6 @@ DEFAULT_DAGGER_TRAINING_CONFIG: dict[str, object] = {
 }
 
 DEFAULT_PREDICTION_HORIZON = 16
-
-
-@dataclass(frozen=True)
-class UnetConfig:
-    """The size of the flow network, SafeFlowMPC's temporal U-Net: the base channel count and the channel
-    multipliers of its levels (every level but the first halves the horizon)."""
-
-    dim: int = 32
-    dim_mults: tuple[int, ...] = (1, 2, 4, 8)
-
-
-@dataclass(frozen=True)
-class FlowConfig:
-    num_inference_steps: int = 10
-    # How many configurations (the current one last) of the arm's last positions the policy is conditioned on (SafeFlowMPC: 10)
-    history_length: int = 10
 
 
 @lru_cache(maxsize=None)
@@ -132,9 +117,20 @@ def load_policy_type(policy_config_path: Path | None) -> str:
         return "flow"
     _, model_section = _model_section(policy_config_path)
     policy_type_raw = model_section.get("policy_type", "flow")
-    if not isinstance(policy_type_raw, str) or policy_type_raw.strip().lower() not in PolicyFactory.names():
-        raise ValueError(f"'model.policy_type' must be one of {set(PolicyFactory.names())}.")
+    if not isinstance(policy_type_raw, str) or policy_type_raw.strip().lower() not in POLICY_TYPE_NAMES:
+        raise ValueError(f"'model.policy_type' must be one of {set(POLICY_TYPE_NAMES)}.")
     return policy_type_raw.strip().lower()
+
+
+def load_enforce_surface(policy_config_path: Path | None) -> bool:
+    """Whether ``TrajectoryProjector`` enforces TCP surface constraints in addition to obstacle/body safety."""
+    if policy_config_path is None:
+        return True
+    _, model_section = _model_section(policy_config_path)
+    value = model_section.get("enforce_surface", True)
+    if not isinstance(value, bool):
+        raise ValueError("'model.enforce_surface' must be a boolean.")
+    return value
 
 
 def load_flow_config(policy_config_path: Path | None) -> FlowConfig:

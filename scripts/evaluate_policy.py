@@ -26,19 +26,22 @@ from systems.seed_utils import (
     default_action_noise_seed_for_config,
 )
 from systems.position_history import PositionHistory
-from systems.rollout_termination import RolloutTerminationTracker
-from systems.system import SystemSimulator
+from systems.rollout_termination_tracker import RolloutTerminationTracker
 from systems.system_factory import SystemFactory
-from learning.config_loaders import UnetConfig, load_execution_horizon, load_flow_config
+from systems.system_simulator import SystemSimulator
+from learning.config_loaders import load_enforce_surface, load_execution_horizon, load_flow_config
+from learning.dagger.episode_surface_stats import EpisodeSurfaceStats, aggregate_surface_eval, compute_trajectory_surface_stats
+from learning.dagger.policy_action import apply_execution_noise, build_policy_actions
+from learning.dagger.utils import apply_config_overrides, rng_for_seed_spec, sample_initial_state
 from learning.data_utils import build_dataset_features
-from learning.dagger import apply_config_overrides, build_policy_actions
-from learning.dagger.policy_action import apply_execution_noise
-from learning.dagger.utils import rng_for_seed_spec as _rng_for_seed_spec, sample_initial_state
-from learning.models.policy import ActionPolicy
-from learning.models.policy_factory import PolicyFactory, PolicySpec
+from learning.models.action_policy import ActionPolicy
+from learning.models.policy_factory import PolicyFactory
+from learning.models.policy_spec import PolicySpec
+from learning.unet_config import UnetConfig
 from planning.ompl_planner import initialize_ompl
-from planning.planner import Planner, PlannerSolveError
+from planning.planner import Planner
 from planning.planner_factory import PlannerFactory
+from planning.planner_solve_error import PlannerSolveError
 
 
 def resolve_checkpoint_observation_dimensions(
@@ -51,10 +54,10 @@ def resolve_checkpoint_observation_dimensions(
     history_length = int(checkpoint["history_length"])
     features = build_dataset_features(simulator, int(checkpoint.get("prediction_horizon", 1)), history_length)
 
-    # 'flow' and 'safeflow' share the exact same underlying network (safeflow
-    # only wraps it with a CasADi projection at inference time), so a checkpoint
-    # trained under either is interchangeable with the other.
-    _POLICY_TYPE_EQUIVALENCE = {"flow": {"flow", "safeflow"}, "safeflow": {"flow", "safeflow"}}
+    # All flow-based policy variants share identical TemporalUnet weights and non-persistent buffers, so a checkpoint
+    # trained under any of them can be evaluated as another.
+    _ALL_FLOW_TYPES = {"flow", "maniflow", "safeflow", "safemaniflow"}
+    _POLICY_TYPE_EQUIVALENCE = {name: _ALL_FLOW_TYPES for name in _ALL_FLOW_TYPES}
     checkpoint_policy_type = checkpoint.get("policy_type")
     if checkpoint_policy_type is not None:
         checkpoint_type_normalized = str(checkpoint_policy_type).lower()
@@ -349,6 +352,7 @@ def load_policy(
     planner_config: Mapping[str, Any],
     device: torch.device,
     policy_config: str | Path | None = None,
+    enforce_surface: bool | None = None,
 ):
     """The policy of a DAgger checkpoint (the EMA weights when it has them), in eval mode on ``device``.
 
@@ -367,6 +371,15 @@ def load_policy(
     else:
         execution_horizon = int(checkpoint.get("execution_horizon", 1))  # absent: a run that executed one step per call
         num_inference_steps = int(flow_config["num_inference_steps"])
+    resolved_enforce_surface = (
+        bool(enforce_surface)
+        if enforce_surface is not None
+        else (
+            load_enforce_surface(policy_config_path)
+            if policy_config_path is not None
+            else bool(checkpoint.get("enforce_surface", True))
+        )
+    )
     spec = PolicySpec(
         policy_type=policy_type,
         action_dim=action_dim,
@@ -378,6 +391,7 @@ def load_policy(
         unet_dim_mults=unet.dim_mults,
         num_inference_steps=num_inference_steps,
         action_scale=tuple(flow_config["action_scale"]),
+        enforce_surface=resolved_enforce_surface,
     )
     policy = PolicyFactory.create(spec, simulator, planner_config)
     policy.load_network_state_dict(state_dict)
@@ -407,6 +421,7 @@ def run_evaluation(
     output_path: str | None = None,
     device_override: str | None = None,
     policy_config: str | Path | None = None,
+    enforce_surface: bool | None = None,
 ):
     if tolerance_overrides:
         config = apply_config_overrides(config, tolerance_overrides)
@@ -428,7 +443,15 @@ def run_evaluation(
     print(f"running inference on {device}")
     print(f"action noise seed: {action_noise_seed}")
 
-    policy = load_policy(policy_type, model_dir, simulator, validated_config, device, policy_config=policy_config)
+    policy = load_policy(
+        policy_type,
+        model_dir,
+        simulator,
+        validated_config,
+        device,
+        policy_config=policy_config,
+        enforce_surface=enforce_surface,
+    )
 
     # Instantiate expert planner once and reset it for each rollout.
     expert_planner = PlannerFactory.create(validated_config["expert"], simulator, validated_config)
@@ -436,6 +459,10 @@ def run_evaluation(
     policy_trajectories: list[np.ndarray] = []
     rollout_goal_states: list[np.ndarray] = []
     per_seed_metrics: list[dict[str, Any]] = []
+    has_surface = getattr(simulator, "surface", None) is not None
+    policy_surface_stats: list[EpisodeSurfaceStats] = []
+    expert_surface_stats: list[EpisodeSurfaceStats] = []
+    expert_ok_flags: list[bool] = []
 
     if len(initial_state_specs) > 0:
         total_rollouts = max(len(seed_specs), len(initial_state_specs), len(goal_state_specs))
@@ -497,20 +524,20 @@ def run_evaluation(
         if initial_state_source == "seeded":
             seed_spec = rollout_spec
             if explicit_goal:
-                initial_state = simulator.random_initial_state(_rng_for_seed_spec(seed_spec))
+                initial_state = simulator.random_initial_state(rng_for_seed_spec(seed_spec))
             else:
                 initial_state = sample_initial_state(simulator=simulator, seed_spec=seed_spec)
         elif initial_state_source == "provided":
             if not explicit_goal:
                 simulator.randomize_goal_for_reset(
-                    _rng_for_seed_spec(noise_seed_spec)
+                    rng_for_seed_spec(noise_seed_spec)
                     if noise_seed_spec is not None
                     else np.random.default_rng(torch_seed)
                 )
             initial_state = np.asarray(rollout_spec, dtype=float).copy()
         else:
             if explicit_goal:
-                initial_state = simulator.random_initial_state(_rng_for_seed_spec(torch_seed))
+                initial_state = simulator.random_initial_state(rng_for_seed_spec(torch_seed))
             else:
                 initial_state = sample_initial_state(simulator=simulator, seed_spec=torch_seed)
 
@@ -561,6 +588,15 @@ def run_evaluation(
         policy_goal_position_error, policy_goal_rotation_error = simulator.goal_errors(policy_final_state)
         expert_goal_position_error, expert_goal_rotation_error = simulator.goal_errors(expert_final_state)
 
+        policy_surface = compute_trajectory_surface_stats(simulator, policy_trajectory) if has_surface else None
+        expert_surface = compute_trajectory_surface_stats(simulator, expert_trajectory) if has_surface else None
+        if policy_surface is not None and expert_surface is not None:
+            policy_surface_stats.append(policy_surface)
+            expert_surface_stats.append(expert_surface)
+            expert_ok_flags.append(
+                bool(simulator.is_done(expert_final_state) and not any(simulator.collides(s) for s in expert_trajectory))
+            )
+
         expert_trajectories.append(expert_trajectory)
         policy_trajectories.append(policy_trajectory)
         rollout_goal_states.append(goal_state)
@@ -583,6 +619,7 @@ def run_evaluation(
                 "policy_solve_time_mean_s": policy_solve_time_mean,
                 "expert_solve_times": expert_solve_times,
                 "policy_solve_times": policy_solve_times,
+                **({"policy_surface": policy_surface.to_dict(), "expert_surface": expert_surface.to_dict()} if policy_surface is not None and expert_surface is not None else {}),
             }
         )
 
@@ -677,6 +714,28 @@ def run_evaluation(
         "mean_policy_solve_time (single policy call): "
         f"{_fmt_solve_time(mean_policy_solve_time)} / step"
     )
+    policy_surface_summary = (
+        aggregate_surface_eval(
+            policy_surface_stats,
+            [bool(m["policy_reached_goal"] and not m["policy_collided"]) for m in per_seed_metrics],
+        )
+        if has_surface and policy_surface_stats
+        else None
+    )
+    expert_surface_summary = (
+        aggregate_surface_eval(expert_surface_stats, expert_ok_flags)
+        if has_surface and expert_surface_stats
+        else None
+    )
+    if policy_surface_summary is not None and expert_surface_summary is not None:
+        for role, s in (("policy", policy_surface_summary), ("expert", expert_surface_summary)):
+            print(
+                f"{role}_surface: strict_success={s.strict_successes}/{total_runs} "
+                f"({100.0 * s.strict_success_rate:.1f}%), sum={s.mean_sum_standoff_mm:.1f} mm "
+                f"({s.mean_integrated_standoff_mm_s:.2f} mm*s), mean={s.mean_standoff_mm:.2f} mm, "
+                f"mean_max={s.mean_max_standoff_mm:.2f} mm, worst={s.worst_standoff_mm:.2f} mm, "
+                f"tilt_mean={s.mean_tilt_deg:.2f} deg, tilt_worst={s.worst_tilt_deg:.2f} deg"
+            )
 
     if output_path is not None:
         if not output_path.endswith(".npz"):
@@ -715,6 +774,8 @@ def run_evaluation(
         "mean_expert_goal_rotation_error": mean_expert_rotation_error,
         "mean_expert_solve_time_s": mean_expert_solve_time,
         "mean_policy_solve_time_s": mean_policy_solve_time,
+        "policy_surface": policy_surface_summary.to_dict() if policy_surface_summary is not None else None,
+        "expert_surface": expert_surface_summary.to_dict() if expert_surface_summary is not None else None,
         "per_seed": per_seed_metrics,
         "output_path": output_path,
     }
@@ -737,7 +798,7 @@ def main():
     parser.add_argument(
         "--policy-type",
         type=str.lower,
-        choices=["flow", "safeflow"],
+        choices=list(PolicyFactory.names()),
         default=None,
         help="default: the checkpoint's own policy type",
     )
@@ -817,6 +878,11 @@ def main():
         choices=["cpu", "cuda", "mps"],
         help="device of the policy (default: %(default)s)",
     )
+    parser.add_argument(
+        "--no-projector-surface",
+        action="store_true",
+        help="disable TCP surface constraints in safe projectors (keep only obstacle/body-penetration safety)",
+    )
 
     args = parser.parse_args()
     config = load_and_validate_system_config(config_path=args.expert_config)
@@ -844,6 +910,7 @@ def main():
         output_path=args.output_path,
         device_override=args.device,
         policy_config=args.policy_config,
+        enforce_surface=False if args.no_projector_surface else None,
     )
 
 

@@ -1,6 +1,6 @@
 # Flow Policy architecture config for learning/train_dagger.py -- triple-integrator point mass (toy system)
 model:
-  policy_type: safeflow         # options: flow, safeflow
+  policy_type: safeflow         # options: flow, maniflow, safeflow, safemaniflow
 
   flow:
     num_inference_steps: 3      # Euler integration steps for ODE sampling

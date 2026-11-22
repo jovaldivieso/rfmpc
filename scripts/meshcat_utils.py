@@ -7,8 +7,8 @@ import meshcat.transformations as tf
 import numpy as np
 from pinocchio.robot_wrapper import RobotWrapper
 
-from systems.franka_model import build_robot
-from systems.franka_sampling import WORKSPACE_BOX
+from systems.franka.franka_model import build_robot
+from systems.franka.workspace_sampler import WORKSPACE_BOX
 
 GREEN, ORANGE = np.array([0.1, 0.8, 0.2]), np.array([1.0, 0.55, 0.0])
 TUBE_SIDES = 6
@@ -123,6 +123,79 @@ def draw_obstacles(viz, obstacles: list[tuple[np.ndarray, float]]) -> None:
             g.MeshLambertMaterial(color=0xE03030, opacity=0.5),
         )
         viz.viewer["obstacles"][str(i)].set_transform(tf.translation_matrix(pos_3d))
+
+
+def draw_surface(viz, surface) -> None:
+    """Draw an attached ``SurfaceModel`` (when present) and its standoff wiping patch border."""
+    viz.viewer["surface"].delete()
+    if surface is None:
+        return
+    spec = surface.mesh_spec()
+    if spec["type"] == "plane":
+        center, normal, u, v = spec["center"], spec["normal"], spec["u"], spec["v"]
+        width, height, standoff = spec["width"], spec["height"], spec["standoff_distance"]
+        thickness = 0.004
+        transform = np.eye(4)
+        transform[:3, :3] = np.column_stack([u, v, normal])
+        transform[:3, 3] = center - 0.5 * thickness * normal
+        viz.viewer["surface"]["pane"].set_object(
+            g.Box([width, height, thickness]),
+            g.MeshLambertMaterial(color=0x60B8FF, opacity=0.35),
+        )
+        viz.viewer["surface"]["pane"].set_transform(transform)
+
+        patch_center = center + standoff * normal
+        corners = np.array(
+            [
+                patch_center - 0.5 * width * u - 0.5 * height * v,
+                patch_center + 0.5 * width * u - 0.5 * height * v,
+                patch_center + 0.5 * width * u + 0.5 * height * v,
+                patch_center - 0.5 * width * u + 0.5 * height * v,
+            ]
+        )
+        viz.viewer["surface"]["standoff_patch"].set_object(
+            tube_geometry(corners, np.roll(corners, -1, axis=0), 0.002),
+            g.MeshBasicMaterial(color=0x40E0FF),
+        )
+    elif spec["type"] == "sphere":
+        center, radius = spec["center"], spec["radius"]
+        cap_axis, u, v = spec["cap_axis"], spec["u"], spec["v"]
+        max_angle, standoff = spec["max_polar_angle"], spec["standoff_distance"]
+        viz.viewer["surface"]["sphere"].set_object(
+            g.Sphere(radius),
+            g.MeshLambertMaterial(color=0x60B8FF, opacity=0.35),
+        )
+        viz.viewer["surface"]["sphere"].set_transform(tf.translation_matrix(center))
+
+        r_tcp = radius + standoff
+        if max_angle is None:
+            angles = np.linspace(0.0, 2.0 * np.pi, 48, endpoint=False)
+            for name, axis_a, axis_b in (("ring_au", cap_axis, u), ("ring_av", cap_axis, v), ("ring_uv", u, v)):
+                circle = center[None, :] + r_tcp * (
+                    np.cos(angles)[:, None] * axis_a[None, :] + np.sin(angles)[:, None] * axis_b[None, :]
+                )
+                viz.viewer["surface"][name].set_object(
+                    tube_geometry(circle, np.roll(circle, -1, axis=0), 0.0015),
+                    g.MeshBasicMaterial(color=0x40E0FF),
+                )
+        else:
+            phis = np.linspace(0.0, 2.0 * np.pi, 36, endpoint=False)
+            ring = (
+                center[None, :]
+                + r_tcp * np.cos(max_angle) * cap_axis[None, :]
+                + r_tcp * np.sin(max_angle) * (np.cos(phis)[:, None] * u[None, :] + np.sin(phis)[:, None] * v[None, :])
+            )
+            viz.viewer["surface"]["standoff_cap_rim"].set_object(
+                tube_geometry(ring, np.roll(ring, -1, axis=0), 0.002),
+                g.MeshBasicMaterial(color=0x40E0FF),
+            )
+            thetas = np.linspace(-max_angle, max_angle, 25)
+            for name, tangent in (("meridian_u", u), ("meridian_v", v)):
+                arc = center[None, :] + r_tcp * (np.cos(thetas)[:, None] * cap_axis[None, :] + np.sin(thetas)[:, None] * tangent[None, :])
+                viz.viewer["surface"][name].set_object(
+                    tube_geometry(arc[:-1], arc[1:], 0.0015),
+                    g.MeshBasicMaterial(color=0x40E0FF),
+                )
 
 
 def draw_workspace_box(viz) -> None:

@@ -13,16 +13,20 @@ import torch
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-from systems.franka_system import FrankaSystem
+from systems.franka.franka_system import FrankaSystem
 from learning.data_utils import build_dataset_features
 from learning.dagger.collection import collect_dagger_rollouts
 from learning.dagger.episode_starts import _setup_episode_start
-from learning.dagger.evaluation import evaluate_policy_rollouts, rollout_policy_with_action_fn
-from learning.dagger.policy_action import _policy_action_fn, apply_execution_noise, build_policy_actions
-from learning.dagger.workers import RolloutWorkerSpec
-from learning.models.policy_factory import PolicyFactory, PolicySpec
-from planning.planner import Plan, Planner, PlannerSolveError
+from learning.dagger.evaluation import evaluate_policy_rollouts
+from learning.dagger.policy_action import apply_execution_noise, build_policy_actions, make_policy_action_fn
+from learning.dagger.rollout_evaluator import rollout_policy_with_action_fn
+from learning.dagger.rollout_pool import RolloutWorkerSpec
+from learning.models.policy_factory import PolicyFactory
+from learning.models.policy_spec import PolicySpec
+from planning.plan import Plan
+from planning.planner import Planner
 from planning.planner_factory import PlannerFactory
+from planning.planner_solve_error import PlannerSolveError
 from test.planner_fixtures import pinned_config, pose_goal, rest_state
 from systems.seed_utils import (
     action_noise_seed_for_rollout,
@@ -171,19 +175,15 @@ class _FakeDatasetWriter:
         self.episode_boundaries.append(len(self.frames))
 
 
-def _frame_builder(observation: np.ndarray, history: np.ndarray, positions: np.ndarray) -> dict[str, object]:
-    return {
-        "observation": np.asarray(observation).tolist(),
-        "history": np.asarray(history).tolist(),
-        "action": np.asarray(positions).tolist(),
-    }
-
-
 def _assert_label_is_the_plan_of_the_action(test: unittest.TestCase, frame: dict[str, object], action: float) -> None:
     """The label of a frame is the first ``PREDICTION_HORIZON`` rows of the expert's plan from its state."""
-    state = frame["observation"][0]
+    state = float(frame["observation.state"][0])
     test.assertEqual(len(frame["action"]), PREDICTION_HORIZON)
-    np.testing.assert_allclose(frame["action"], [[state + (k + 1) * action] for k in range(PREDICTION_HORIZON)])
+    np.testing.assert_allclose(
+        frame["action"].reshape(PREDICTION_HORIZON, 1),
+        [[state + (k + 1) * action] for k in range(PREDICTION_HORIZON)],
+        atol=1e-6,
+    )
 
 
 class _AlwaysFailingPlanner(_FakePlantPlanner):
@@ -213,7 +213,6 @@ def _collect(
             history_length=HISTORY_LENGTH,
             execution_horizon=execution_horizon,
             policy_action_fn=policy_action_fn,
-            frame_builder=_frame_builder,
             initial_states=initial_states,
             goal_states=None,
         )
@@ -280,7 +279,7 @@ class CollectDaggerRolloutsDropAndRetryTests(unittest.TestCase):
         self.assertEqual(planner.call_count, 2)
         self.assertEqual(len(writer.frames), 1)
         _assert_label_is_the_plan_of_the_action(self, writer.frames[0], 1.0)
-        self.assertNotEqual(writer.frames[0]["observation"], [0.0])
+        self.assertFalse(np.allclose(writer.frames[0]["observation.state"], [0.0]))
         self.assertIn("Planner failed to solve", output)
         self.assertIn("Discarding DAgger episode", output)
         self.assertEqual(
@@ -314,7 +313,7 @@ class CollectDaggerRolloutsDropAndRetryTests(unittest.TestCase):
         _collect(simulator, _ConstantPlanner(action=[1.0]), writer, steps=2, initial_states=[[0.0]])
 
         self.assertLess(PREDICTION_HORIZON, PLAN_ROWS)
-        self.assertEqual([frame["action"] for frame in writer.frames], [[[1.0], [2.0]], [[2.0], [3.0]]])
+        np.testing.assert_allclose([frame["action"] for frame in writer.frames], [[1.0, 2.0], [2.0, 3.0]], atol=1e-6)
 
     def test_every_frame_carries_the_history_of_the_rollout_so_far(self) -> None:
         simulator = _FakeSimulator(collision_threshold=10.0, goal_threshold=100.0)
@@ -322,9 +321,10 @@ class CollectDaggerRolloutsDropAndRetryTests(unittest.TestCase):
 
         _collect(simulator, _ConstantPlanner(action=[1.0]), writer, steps=4, initial_states=[[0.0]])
 
-        self.assertEqual(
-            [frame["history"] for frame in writer.frames],
+        np.testing.assert_allclose(
+            [frame["observation.history"] for frame in writer.frames],
             [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 2.0], [1.0, 2.0, 3.0]],
+            atol=1e-6,
         )
 
     def test_the_history_of_the_policy_query_is_that_of_the_frame(self) -> None:
@@ -338,7 +338,7 @@ class CollectDaggerRolloutsDropAndRetryTests(unittest.TestCase):
 
         _collect(simulator, _ConstantPlanner(action=[1.0]), writer, steps=3, beta=0.0, policy_action_fn=policy, initial_states=[[0.0]])
 
-        self.assertEqual(queried, [frame["history"] for frame in writer.frames])
+        np.testing.assert_allclose(queried, [frame["observation.history"] for frame in writer.frames], atol=1e-6)
 
     def test_gives_up_after_three_times_the_requested_episodes(self) -> None:
         simulator = _FakeSimulator(collision_threshold=10.0, goal_threshold=-10.0)
@@ -388,7 +388,7 @@ class CollectDaggerRolloutsDropAndRetryTests(unittest.TestCase):
         self.assertEqual(metrics.num_episodes, 1)
         self.assertEqual(metrics.success_rate, 1.0)
         self.assertEqual(planner.reset_count, 1)  # no retry
-        self.assertEqual(writer.frames[0]["observation"], [0.0])
+        np.testing.assert_allclose(writer.frames[0]["observation.state"], [0.0], atol=1e-6)
         self.assertIn("Policy actions unavailable, falling back to the expert for the block", output)
         self.assertNotIn("Discarding DAgger episode", output)
         self.assertEqual((metrics.discarded_episodes, metrics.planner_failures, metrics.policy_solve_fallbacks), (0, 0, 1))
@@ -427,6 +427,69 @@ class CollectDaggerRolloutsDropAndRetryTests(unittest.TestCase):
 
         self.assertNotEqual(simulator.goal.tolist(), [0.0])
 
+    def test_fallback_frames_are_executed_but_skipped_from_recorded_dataset(self) -> None:
+        class _FallbackOnCallPlanner(_FakePlantPlanner):
+            def __init__(self, action: list[float], fallback_calls: set[int]) -> None:
+                super().__init__()
+                self.action = np.asarray(action, dtype=float)
+                self.fallback_calls = fallback_calls
+
+            def _action_of_call(self) -> np.ndarray:
+                return self.action
+
+            def plan(self, observation: np.ndarray) -> Plan:
+                self.call_count += 1
+                action = self._action_of_call()
+                steps = np.arange(1, PLAN_ROWS + 1)[:, None]
+                return Plan(
+                    positions=observation + steps * action,
+                    actions=np.tile(action, (PLAN_ROWS, 1)),
+                    is_fallback=(self.call_count in self.fallback_calls),
+                )
+
+        simulator = _FakeSimulator(collision_threshold=10.0, goal_threshold=100.0)
+        planner = _FallbackOnCallPlanner(action=[1.0], fallback_calls={2})
+        writer = _FakeDatasetWriter()
+
+        metrics, _ = _collect(simulator, planner, writer, steps=3, initial_states=[[0.0]])
+
+        self.assertEqual(metrics.num_episodes, 1)
+        self.assertEqual(metrics.skipped_fallback_frames, 1)
+        self.assertEqual(len(writer.frames), 2)
+        np.testing.assert_allclose([frame["observation.state"][0] for frame in writer.frames], [0.0, 2.0], atol=1e-6)
+
+    def test_episode_with_only_fallback_frames_is_discarded_and_retried(self) -> None:
+        class _AllFallbackThenNormalPlanner(_FakePlantPlanner):
+            def __init__(self, action: list[float], first_steps: int) -> None:
+                super().__init__()
+                self.action = np.asarray(action, dtype=float)
+                self.first_steps = first_steps
+
+            def _action_of_call(self) -> np.ndarray:
+                return self.action
+
+            def plan(self, observation: np.ndarray) -> Plan:
+                self.call_count += 1
+                action = self._action_of_call()
+                steps = np.arange(1, PLAN_ROWS + 1)[:, None]
+                return Plan(
+                    positions=observation + steps * action,
+                    actions=np.tile(action, (PLAN_ROWS, 1)),
+                    is_fallback=(self.call_count <= self.first_steps),
+                )
+
+        simulator = _FakeSimulator(collision_threshold=10.0, goal_threshold=100.0)
+        planner = _AllFallbackThenNormalPlanner(action=[1.0], first_steps=2)
+        writer = _FakeDatasetWriter()
+
+        metrics, output = _collect(simulator, planner, writer, steps=2, initial_states=[[0.0]])
+
+        self.assertEqual(metrics.num_episodes, 1)
+        self.assertEqual(metrics.discarded_episodes, 1)
+        self.assertEqual(metrics.skipped_fallback_frames, 2)
+        self.assertEqual(len(writer.frames), 2)
+        self.assertIn("every step of the episode used a fallback plan", output)
+
 
 class CollectionBlockTests(unittest.TestCase):
     """The policy is asked once per block of ``execution_horizon`` steps and executes its jerks one after the other, the
@@ -460,8 +523,8 @@ class CollectionBlockTests(unittest.TestCase):
         _, writer, _, _ = self._run(policy=self._policy(queries))
 
         self.assertEqual(len(queries), 2)
-        states = [frame["observation"][0] for frame in writer.frames]
-        np.testing.assert_allclose(states, [0.0, 0.1, 0.3, 0.6, 0.7, 0.9])  # the jerks 0.1, 0.2, 0.3 twice
+        states = [float(frame["observation.state"][0]) for frame in writer.frames]
+        np.testing.assert_allclose(states, [0.0, 0.1, 0.3, 0.6, 0.7, 0.9], atol=1e-6)  # the jerks 0.1, 0.2, 0.3 twice
 
     def test_the_expert_labels_every_step_of_a_block_the_policy_executes(self) -> None:
         _, writer, _, _ = self._run(policy=self._policy([]))
@@ -479,14 +542,14 @@ class CollectionBlockTests(unittest.TestCase):
 
         _, writer, _, _ = self._run(policy=self._policy(queries))
 
-        histories = [frame["history"] for frame in writer.frames]
-        np.testing.assert_allclose(histories[:4], [[0.0, 0.0, 0.0], [0.0, 0.0, 0.1], [0.0, 0.1, 0.3], [0.1, 0.3, 0.6]])
-        self.assertEqual(queries, [histories[0], histories[3]])  # asked at the first step of each block
+        histories = [frame["observation.history"] for frame in writer.frames]
+        np.testing.assert_allclose(histories[:4], [[0.0, 0.0, 0.0], [0.0, 0.0, 0.1], [0.0, 0.1, 0.3], [0.1, 0.3, 0.6]], atol=1e-6)
+        np.testing.assert_allclose(queries, [histories[0], histories[3]], atol=1e-6)  # asked at the first step of each block
 
     def test_a_block_is_the_experts_or_the_policys_as_a_whole_and_both_occur(self) -> None:
         _, writer, _, _ = self._run(steps=6, beta=0.5, policy=self._policy([]), trajectories=8)
 
-        states = np.array([frame["observation"][0] for frame in writer.frames]).reshape(8, 6)
+        states = np.array([float(frame["observation.state"][0]) for frame in writer.frames]).reshape(8, 6)
         by_the_expert = np.isclose(np.diff(states, axis=1), 1.0)  # the jerks of steps 1 to 5; the expert's is 1.0
         blocks = [by_the_expert[:, :3], by_the_expert[:, 3:]]
         for block in blocks:
@@ -512,8 +575,8 @@ class CollectionBlockTests(unittest.TestCase):
         _, writer, metrics, output = self._run(policy=policy)
 
         self.assertEqual(calls, 2)  # asked again at the next block
-        states = [frame["observation"][0] for frame in writer.frames]
-        np.testing.assert_allclose(states, [0.0, 1.0, 2.0, 3.0, 3.1, 3.3])  # the expert's block, then the policy's
+        states = [float(frame["observation.state"][0]) for frame in writer.frames]
+        np.testing.assert_allclose(states, [0.0, 1.0, 2.0, 3.0, 3.1, 3.3], atol=1e-6)  # the expert's block, then the policy's
         self.assertEqual((metrics.num_episodes, metrics.discarded_episodes, metrics.policy_solve_fallbacks), (1, 0, 1))
         self.assertIn("realized_expert_fraction=0.500", output)
 
@@ -523,7 +586,7 @@ class CollectionBlockTests(unittest.TestCase):
 
         _, writer, _, _ = self._run(beta=1.0, policy=policy)
 
-        np.testing.assert_allclose([frame["observation"][0] for frame in writer.frames], np.arange(6.0))
+        np.testing.assert_allclose([float(frame["observation.state"][0]) for frame in writer.frames], np.arange(6.0), atol=1e-6)
 
     def test_the_policy_is_not_asked_again_after_the_episode_ends_inside_a_block(self) -> None:
         simulator = _FakeSimulator(collision_threshold=1e9, goal_threshold=0.25)
@@ -550,7 +613,7 @@ class EvaluatePolicyRolloutsTorchSeedingTests(unittest.TestCase):
 
     def test_manual_seed_is_called_once_per_episode_with_the_derived_seed(self) -> None:
         simulator = _FakeSimulator(collision_threshold=1e9, goal_threshold=1e9)
-        with mock.patch("learning.dagger.collection.torch.manual_seed") as manual_seed:
+        with mock.patch("learning.dagger.rollout_evaluator.torch.manual_seed") as manual_seed:
             evaluate_policy_rollouts(
                 simulator=simulator,
                 num_episodes=3,
@@ -582,7 +645,7 @@ class EvaluatePolicyRolloutsTorchSeedingTests(unittest.TestCase):
         simulator = _FakeSimulator(collision_threshold=1e9, goal_threshold=1e9)
         seeds_seen: list[list[int]] = [[], []]
         for run_idx in range(2):
-            with mock.patch("learning.dagger.collection.torch.manual_seed", side_effect=seeds_seen[run_idx].append):
+            with mock.patch("learning.dagger.rollout_evaluator.torch.manual_seed", side_effect=seeds_seen[run_idx].append):
                 evaluate_policy_rollouts(
                     simulator=simulator,
                     num_episodes=2,
@@ -655,7 +718,6 @@ class RestartInitialStateRoundTests(unittest.TestCase):
             history_length=HISTORY_LENGTH,
             execution_horizon=1,
             policy_action_fn=None,
-            frame_builder=_frame_builder,
             initial_states=None,
             goal_states=None,
             round_index=round_index,
@@ -767,7 +829,7 @@ class EvaluatePolicyRolloutsFailureBreakdownTests(unittest.TestCase):
                 raise PlannerSolveError("forced failure for test")
             return np.array([[0.0]])
 
-        clock = mock.patch("learning.dagger.evaluation.time.perf_counter", side_effect=self._clock(durations))
+        clock = mock.patch("learning.dagger.rollout_evaluator.time.perf_counter", side_effect=self._clock(durations))
         with clock:
             metrics = evaluate_policy_rollouts(
                 simulator=simulator, num_episodes=2, num_steps=3, seed_start=0, action_fn=action_fn,
@@ -897,7 +959,7 @@ class RolloutPolicyWithActionFnBlockTests(unittest.TestCase):
 
     def test_evaluation_metrics_count_the_calls_of_the_inference_time_not_the_steps(self) -> None:
         durations = iter([0.010, 0.030])
-        clock = mock.patch("learning.dagger.evaluation.time.perf_counter", side_effect=EvaluatePolicyRolloutsFailureBreakdownTests._clock(durations)
+        clock = mock.patch("learning.dagger.rollout_evaluator.time.perf_counter", side_effect=EvaluatePolicyRolloutsFailureBreakdownTests._clock(durations)
         )
 
         with clock:
@@ -1052,19 +1114,19 @@ class BuildPolicyActionsTests(unittest.TestCase):
         simulator = _FakeSimulator(collision_threshold=10.0, goal_threshold=1.0)
         chunk = torch.tensor([[[0.5], [1.5], [2.5]]])
 
-        actions = _policy_action_fn(simulator, _StubPolicy(chunk, execution_horizon=2))(np.array([0.5]), self.HISTORY)
+        actions = make_policy_action_fn(simulator, _StubPolicy(chunk, execution_horizon=2))(np.array([0.5]), self.HISTORY)
 
         np.testing.assert_allclose(actions, [[0.5], [1.5]])
 
 
 class DefaultFrameBuilderTests(unittest.TestCase):
-    """Without a frame_builder, collect_dagger_rollouts formats frames with
+    """collect_dagger_rollouts formats frames with
     data_utils.format_dataset_frame -- ONE mapping per step (the arm is a
     single robot) -- and adds the LeRobot ``task`` string: the simulator's task_description.
     """
 
     @staticmethod
-    def _collect(simulator: _FakeSimulator, **kwargs: object) -> _FakeDatasetWriter:
+    def _collect(simulator: _FakeSimulator) -> _FakeDatasetWriter:
         writer = _FakeDatasetWriter()
         collect_dagger_rollouts(
             simulator=simulator,
@@ -1082,7 +1144,6 @@ class DefaultFrameBuilderTests(unittest.TestCase):
             policy_action_fn=None,
             initial_states=[[0.0]],
             goal_states=None,
-            **kwargs,
         )
         return writer
 
@@ -1105,17 +1166,9 @@ class DefaultFrameBuilderTests(unittest.TestCase):
         np.testing.assert_allclose(frame["action"], [1.0, 2.0])
         self.assertEqual(writer.episode_boundaries, [1])
 
-    def test_a_frame_builder_must_return_a_single_mapping(self) -> None:
-        simulator = _FakeSimulator(collision_threshold=10.0, goal_threshold=100.0)
-        with self.assertRaises(TypeError):
-            self._collect(
-                simulator,
-                frame_builder=lambda observation, history, positions: [_frame_builder(observation, history, positions)],
-            )
-
 
 class RolloutsWithTheArmTests(unittest.TestCase):
-    """The same entry points on the real FrankaSystem and its OMPL + TOTG expert instead of the 1-D fake: a few steps
+    """The same entry points on the real FrankaSystem and its OMPL + 3rd-order path-timing expert instead of the 1-D fake: a few steps
     from a start near the ready pose towards a nearby goal pose, so this stays fast and deterministic -- what it checks is
     the interfaces (frame schema, the 12-dim goal, the history, the policy input), not task success.
     """
@@ -1149,7 +1202,7 @@ class RolloutsWithTheArmTests(unittest.TestCase):
             )
 
     def test_collect_dagger_rollouts_writes_frames_matching_the_dataset_schema(self) -> None:
-        simulator, n = self.simulator, self.simulator.n
+        simulator = self.simulator
         writer = _FakeDatasetWriter()
 
         metrics = self._collect(
@@ -1269,6 +1322,194 @@ class RolloutsWithTheArmTests(unittest.TestCase):
         for frame_single, frame_multi in zip(writers[0].frames, writers[1].frames):
             for key in ("observation.environment_state", "observation.state", "observation.history", "action"):
                 np.testing.assert_allclose(frame_single[key], frame_multi[key], atol=1e-6)
+
+    def test_evaluate_policy_rollouts_reports_surface_metrics_only_on_surface_systems(self) -> None:
+        fake_sim = _FakeSimulator(collision_threshold=1e9, goal_threshold=1000.0)
+        non_surface_metrics = evaluate_policy_rollouts(
+            simulator=fake_sim,
+            num_episodes=2,
+            num_steps=2,
+            seed_start=0,
+            action_fn=lambda observation, history: np.array([[0.0]]),
+            history_length=HISTORY_LENGTH,
+        )
+        assert non_surface_metrics is not None
+        self.assertIsNone(non_surface_metrics.surface)
+        self.assertNotIn("eval_surface", non_surface_metrics.to_dict())
+
+        from planning.config import load_and_validate_system_config
+
+        wipe_cfg = load_and_validate_system_config(os.path.join(PROJECT_ROOT, "scripts", "config", "franka_window_wipe_config.yaml"))
+        surface_sim = FrankaSystem(wipe_cfg)
+        zero_action = np.zeros((1, surface_sim.nu), dtype=float)
+        surface_metrics = evaluate_policy_rollouts(
+            simulator=surface_sim,
+            num_episodes=2,
+            num_steps=2,
+            seed_start=0,
+            action_fn=lambda observation, history: zero_action,
+            history_length=HISTORY_LENGTH,
+        )
+        assert surface_metrics is not None and surface_metrics.surface is not None
+        self.assertLessEqual(surface_metrics.surface.worst_standoff_mm, 5.0 + 1e-6)
+        surface_dict = surface_metrics.to_dict()["eval_surface"]
+        self.assertIn("mean_sum_standoff_mm", surface_dict)
+        self.assertIn("mean_integrated_standoff_mm_s", surface_dict)
+        self.assertIn("strict_success_rate", surface_dict)
+
+    def test_collection_single_vs_multi_worker_stochastic_policy_parity_and_rng_isolation(self) -> None:
+        horizon = 4
+        policy_spec = PolicySpec(
+            policy_type="flow",
+            action_dim=self.simulator.n,
+            cond_dim=self.simulator.environment_dim + HISTORY_LENGTH * self.simulator.n,
+            history_length=HISTORY_LENGTH,
+            execution_horizon=EXECUTION_HORIZON,
+            prediction_horizon=horizon,
+            unet_dim=8,
+            unet_dim_mults=(1, 2),
+            num_inference_steps=2,
+            action_scale=tuple(self.simulator.position_scale.tolist()),
+        )
+        policy = PolicyFactory.create(policy_spec, self.simulator, self.config).eval()
+        action_fn = make_policy_action_fn(self.simulator, policy)
+        worker_spec = RolloutWorkerSpec(
+            config=self.config,
+            policy_spec=policy_spec,
+            policy_state_dict={k: v.detach().cpu().numpy() for k, v in policy.state_dict().items()},
+            need_expert=True,
+        )
+
+        # Reference sequence from caller RNG that must be untouched by 1-worker collection.
+        torch.manual_seed(999)
+        expected_caller_draw = torch.rand(6)
+
+        torch.manual_seed(999)
+        w1 = _FakeDatasetWriter()
+        m1 = self._collect(
+            self.simulator, self.config, w1,
+            trajectories_per_iteration=2, steps_per_trajectory=3, prediction_horizon=horizon,
+            expert_mixing_beta=0.0, policy_action_fn=action_fn, policy_reset_fn=policy.reset,
+            num_workers=1,
+            initial_states=[self.initial_state.tolist()], goal_states=[self.goal.tolist()],
+        )
+        actual_caller_draw = torch.rand(6)
+        torch.testing.assert_close(actual_caller_draw, expected_caller_draw)
+
+        w2 = _FakeDatasetWriter()
+        m2 = self._collect(
+            self.simulator, self.config, w2,
+            trajectories_per_iteration=2, steps_per_trajectory=3, prediction_horizon=horizon,
+            expert_mixing_beta=0.0, policy_action_fn=action_fn, policy_reset_fn=policy.reset,
+            num_workers=2, worker_spec=worker_spec,
+            initial_states=[self.initial_state.tolist()], goal_states=[self.goal.tolist()],
+        )
+        self.assertEqual(m1, m2)
+        for f1, f2 in zip(w1.frames, w2.frames):
+            np.testing.assert_allclose(f1["observation.state"], f2["observation.state"], atol=1e-6)
+            np.testing.assert_allclose(f1["action"], f2["action"], atol=1e-6)
+
+    def test_expert_drawn_blocks_never_query_policy_or_inflate_fallbacks(self) -> None:
+        simulator = _FakeSimulator(collision_threshold=1e9, goal_threshold=1e9)
+        planner = _ConstantPlanner(action=[1.0])
+        writer = _FakeDatasetWriter()
+        queried_states: list[float] = []
+
+        def strict_policy(observation: np.ndarray, history: np.ndarray) -> np.ndarray:
+            queried_states.append(float(observation[0]))
+            return np.full((2, 1), 0.1, dtype=float)
+
+        metrics, _ = _collect(
+            simulator, planner, writer, trajectories=4, steps=6, beta=0.5,
+            policy_action_fn=strict_policy, initial_states=[[0.0]], execution_horizon=2,
+        )
+        self.assertEqual(metrics.policy_solve_fallbacks, 0)
+        # Check every block across 4 episodes of 6 steps (3 blocks per episode = 12 blocks):
+        # if a block starts at state s_0, expert acts iff s_1 - s_0 == 1.0, policy acts iff s_1 - s_0 == 0.1.
+        states = np.array([float(f["observation.state"][0]) for f in writer.frames]).reshape(4, 6)
+        policy_block_starts: list[float] = []
+        for ep in range(4):
+            for block_idx in range(3):
+                s0, s1 = float(states[ep, 2 * block_idx]), float(states[ep, 2 * block_idx + 1])
+                if np.isclose(s1 - s0, 0.1):
+                    policy_block_starts.append(s0)
+        np.testing.assert_allclose(queried_states, policy_block_starts, atol=1e-12)
+
+    def test_mixed_collection_pins_guidance_start_distance_and_clears_projector_warm_start_on_expert_blocks(self) -> None:
+        horizon = 4
+        policy_spec = PolicySpec(
+            policy_type="safeflow",
+            action_dim=self.simulator.n,
+            cond_dim=self.simulator.environment_dim + HISTORY_LENGTH * self.simulator.n,
+            history_length=HISTORY_LENGTH,
+            execution_horizon=EXECUTION_HORIZON,
+            prediction_horizon=horizon,
+            unet_dim=8,
+            unet_dim_mults=(1, 2),
+            num_inference_steps=2,
+            action_scale=tuple(self.simulator.position_scale.tolist()),
+        )
+        policy = PolicyFactory.create(policy_spec, self.simulator, self.config).eval()
+        self.simulator.set_goal(self.goal)
+        expected_d0 = max(self.simulator.goal_errors(self.initial_state)[0], 1e-6)
+
+        # Direct contract on SafeFlowMPCPolicy: notify_external_step clears projector chunk guess but keeps d_0.
+        policy.reset(start_distance=expected_d0)
+        self.assertAlmostEqual(policy.inner_policy.guidance._start_distance, expected_d0, places=12)
+
+        def _fake_step_action(obs: np.ndarray, hist: np.ndarray) -> np.ndarray:
+            return build_policy_actions(self.simulator, policy, obs, hist, torch.device("cpu"))
+
+        # Mixed collection with beta=0.5 across 4 episodes of 6 steps (3 blocks of 2 steps per episode):
+        # verify d_0 stays pinned at t=0 distance and any policy call right after an expert block starts with no stale chunk.
+        guess_before_query: list[tuple[bool, float]] = []
+        after_expert_count = 0
+        consecutive_policy_count = 0
+        prev_was_expert = False
+
+        original_notify = policy.notify_external_step
+        original_reset = policy.reset
+
+        def tracked_reset(start_distance: float | None = None) -> None:
+            nonlocal prev_was_expert
+            prev_was_expert = False
+            original_reset(start_distance)
+            self.assertAlmostEqual(policy.inner_policy.guidance._start_distance, expected_d0, places=6)
+
+        def tracked_notify() -> None:
+            nonlocal prev_was_expert
+            prev_was_expert = True
+            original_notify()
+            self.assertIsNone(policy.projector.next_chunk_guess())
+            self.assertAlmostEqual(policy.inner_policy.guidance._start_distance, expected_d0, places=6)
+
+        def tracked_action(obs: np.ndarray, hist: np.ndarray) -> np.ndarray:
+            nonlocal prev_was_expert, after_expert_count, consecutive_policy_count
+            has_guess = policy.projector.next_chunk_guess() is not None
+            if prev_was_expert:
+                after_expert_count += 1
+                self.assertFalse(has_guess)
+            elif guess_before_query:
+                consecutive_policy_count += 1
+            guess_before_query.append((has_guess, float(policy.inner_policy.guidance._start_distance)))
+            prev_was_expert = False
+            return _fake_step_action(obs, hist)
+
+        writer = _FakeDatasetWriter()
+        metrics = self._collect(
+            self.simulator, self.config, writer,
+            trajectories_per_iteration=6, steps_per_trajectory=6, prediction_horizon=horizon,
+            expert_mixing_beta=0.5,
+            policy_action_fn=tracked_action,
+            policy_reset_fn=tracked_reset,
+            policy_external_step_fn=tracked_notify,
+            initial_states=[self.initial_state.tolist()] * 6, goal_states=[self.goal.tolist()] * 6,
+        )
+        self.assertGreater(after_expert_count, 0)
+        self.assertGreater(consecutive_policy_count, 0)
+        self.assertEqual(metrics.policy_solve_fallbacks, 0)
+        for _, d0 in guess_before_query:
+            self.assertAlmostEqual(d0, expected_d0, places=6)
 
 
 if __name__ == "__main__":

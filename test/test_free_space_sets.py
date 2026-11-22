@@ -10,7 +10,7 @@ import numpy as np
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-from systems.franka_system import FrankaSystem
+from systems.franka.franka_system import FrankaSystem
 from systems.free_space_sets import FreeSpaceSets
 from test.planner_fixtures import pinned_config
 
@@ -101,15 +101,12 @@ class CollisionHalfspacesTests(unittest.TestCase):
 
     def test_the_sets_and_their_linearization_come_from_one_evaluation_of_the_spheres(self) -> None:
         q_trajectory = Q_MID + 0.1 * np.random.default_rng(1).standard_normal((6, 7))
-        expected_sets = self.model.sets_along(Q_MID, q_trajectory)
-        expected_A, expected_b = self.model.linearize(expected_sets, q_trajectory)
 
         with mock.patch.object(self.model, "spheres_along", wraps=self.model.spheres_along) as spheres_along:
             sets, A, b = self.model.linearized_sets(Q_MID, q_trajectory)
 
         self.assertEqual(spheres_along.call_count, 1)
-        np.testing.assert_allclose(sets[0], expected_sets[0])
-        np.testing.assert_allclose(sets[1], expected_sets[1])
+        expected_A, expected_b = self.model.linearize(sets, q_trajectory)
         np.testing.assert_allclose(A, expected_A, atol=1e-12)
         np.testing.assert_allclose(b, expected_b, atol=1e-12)
 
@@ -130,7 +127,7 @@ class CollisionHalfspacesTests(unittest.TestCase):
     def test_the_rows_are_the_free_space_half_spaces_of_the_spheres_linearized_at_every_node(self) -> None:
         q_trajectory = Q_MID + 0.1 * np.random.default_rng(0).standard_normal((6, 7))
 
-        A, b = self.model.halfspaces(Q_MID, q_trajectory)
+        _, A, b = self.model.linearized_sets(Q_MID, q_trajectory)
 
         num_spheres = len(self.simulator.collision_spheres(Q_MID)[2])
         self.assertEqual(self.model.num_halfspaces, num_spheres * 3)
@@ -148,7 +145,7 @@ class CollisionHalfspacesTests(unittest.TestCase):
 
     def test_linearizing_the_same_sets_elsewhere_keeps_the_half_spaces_in_cartesian_space(self) -> None:
         q_trajectory = np.tile(Q_MID, (3, 1))
-        sets = self.model.sets_along(Q_MID, q_trajectory)
+        sets, _, _ = self.model.linearized_sets(Q_MID, q_trajectory)
         shifted = q_trajectory + 0.05
 
         A, b = self.model.linearize(sets, shifted)
@@ -161,7 +158,7 @@ class CollisionHalfspacesTests(unittest.TestCase):
         np.testing.assert_allclose(residual, expected, atol=1e-9)
 
     def test_the_linearized_rows_hold_at_the_reference_when_the_sphere_is_clear_of_the_obstacles(self) -> None:
-        A, b = self.model.halfspaces(Q_MID, np.tile(Q_MID, (3, 1)))
+        _, A, b = self.model.linearized_sets(Q_MID, np.tile(Q_MID, (3, 1)))
 
         self.assertTrue(self.model.is_collision_free(Q_MID))
         self.assertGreaterEqual(float((A[0] @ Q_MID - b[0]).min()), -1e-9)
@@ -169,7 +166,7 @@ class CollisionHalfspacesTests(unittest.TestCase):
     def test_a_configuration_satisfying_the_rows_exactly_is_clear_of_the_obstacles(self) -> None:
         # the half-spaces exclude every obstacle, so a small step that keeps all rows satisfied cannot touch one
         q_trajectory = np.tile(Q_MID, (2, 1))
-        A, b = self.model.halfspaces(Q_MID, q_trajectory)
+        _, A, b = self.model.linearized_sets(Q_MID, q_trajectory)
         step = 0.01 * np.random.default_rng(1).standard_normal((20, 7))
 
         for delta in step:
@@ -224,7 +221,7 @@ class CollisionHalfspacesTests(unittest.TestCase):
     def test_without_obstacles_there_are_no_rows(self) -> None:
         simulator = FrankaSystem(pinned_config(obstacles=[]))
 
-        A, b = simulator.collision.halfspaces(Q_MID, np.tile(Q_MID, (4, 1)))
+        _, A, b = simulator.collision.linearized_sets(Q_MID, np.tile(Q_MID, (4, 1)))
 
         self.assertEqual((A.shape, b.shape, simulator.collision.num_halfspaces), ((4, 0, 7), (4, 0), 0))
 

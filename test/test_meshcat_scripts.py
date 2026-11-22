@@ -17,8 +17,9 @@ import torch
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-from systems.franka_system import Q_READY, FrankaSystem
-from learning.models.policy_factory import PolicyFactory, PolicySpec
+from systems.franka.franka_system import Q_READY, FrankaSystem
+from learning.models.policy_factory import PolicyFactory
+from learning.models.policy_spec import PolicySpec
 from planning.planner_factory import PlannerFactory
 from scripts.evaluate_policy import load_policy
 from scripts.meshcat_dataset import episode_summary, load_episodes, plan_positions, read_frames
@@ -33,7 +34,7 @@ from scripts.meshcat_utils import (
     tube_geometry,
 )
 from scripts.meshcat_policy import rollout_policy
-from systems.franka_sampling import WORKSPACE_BOX
+from systems.franka.workspace_sampler import WORKSPACE_BOX
 from systems.position_history import PositionHistory
 from test.planner_fixtures import pinned_config, pose_goal
 

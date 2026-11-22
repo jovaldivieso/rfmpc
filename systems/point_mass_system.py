@@ -13,7 +13,6 @@ import numpy as np
 
 from .config_fields import (
     SYSTEM_CONFIG_KEYS,
-    ConfigurationError,
     read_bool,
     read_float,
     read_int,
@@ -22,7 +21,9 @@ from .config_fields import (
     read_tolerances,
     read_vector,
 )
-from .triple_integrator import SAMPLING_ATTEMPTS, PlantLimits, TripleIntegratorBase
+from .configuration_error import ConfigurationError
+from .plant_limits import PlantLimits
+from .triple_integrator_base import SAMPLING_ATTEMPTS, TripleIntegratorBase
 
 DEFAULT_DIMENSION = 2
 DEFAULT_WORKSPACE_BOUNDS = (-1.0, 1.0)  # [min, max] of every axis, where starts and goals are drawn
@@ -90,9 +91,10 @@ class PointMassSystem(TripleIntegratorBase):
             default_goal=np.zeros(n),
         )
 
-    def goal_errors(self, state: np.ndarray) -> tuple[float, float]:
-        """Position error of ``state`` with respect to the goal, and the orientation error (none: 0)."""
-        return float(np.linalg.norm(np.asarray(state, dtype=float)[: self.n] - self.goal)), 0.0
+    def goal_errors(self, state: np.ndarray, goal: np.ndarray | None = None) -> tuple[float, float]:
+        """Position error of ``state`` with respect to ``goal`` (or ``self.goal``), and orientation error (none: 0)."""
+        target_goal = self.goal if goal is None else np.asarray(goal, dtype=float)
+        return float(np.linalg.norm(np.asarray(state, dtype=float)[: self.n] - target_goal)), 0.0
 
     def goal_task_error(self, q: np.ndarray, goal: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
         """The position error to the goal, with the identity as the Jacobian of the error (``e(q + dq) = e(q) - dq``)."""

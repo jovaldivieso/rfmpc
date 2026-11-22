@@ -19,17 +19,18 @@ from pathlib import Path
 import numpy as np
 from pinocchio.visualize import MeshcatVisualizer
 
-from systems.franka_system import FrankaSystem
-from systems.rollout_termination import RolloutTerminationTracker
+from systems.franka.franka_system import FrankaSystem
+from systems.rollout_termination_tracker import RolloutTerminationTracker
 from systems.seed_utils import action_noise_rng_for_rollout, default_action_noise_seed_for_config
 from learning.dagger.policy_action import apply_execution_noise
 from learning.dagger.utils import sample_initial_state
 from planning.config import load_and_validate_system_config, validate_system_config
 from planning.ompl_planner import initialize_ompl
-from planning.planner import Planner, PlannerSolveError
+from planning.planner import Planner
 from planning.planner_factory import PlannerFactory
+from planning.planner_solve_error import PlannerSolveError
 
-from .meshcat_utils import draw_collision_spheres, draw_frame, draw_obstacles, draw_tcp_paths, draw_workspace_box, load_robot, move_collision_spheres
+from .meshcat_utils import draw_collision_spheres, draw_frame, draw_obstacles, draw_surface, draw_tcp_paths, draw_workspace_box, load_robot, move_collision_spheres
 
 
 def rollout_expert(dyn: FrankaSystem, planner: Planner, initial_state: np.ndarray, num_steps: int, noise_std: float, noise_rng) -> dict:
@@ -118,12 +119,19 @@ def main() -> None:
         initial_state = sample_initial_state(dyn, seed)
         rollout = rollout_expert(dyn, planner, initial_state, args.num_steps, args.action_noise_std, action_noise_rng_for_rollout(noise_seed, seed_spec=seed))
         stats = summarize(dyn, rollout)
+        surface_note = ""
+        if dyn.surface is not None:
+            standoff_errs, tilt_errs = dyn.surface_errors_along(rollout["states"][:, : dyn.n])
+            stats["max_surface_mm"] = float(1000.0 * np.max(standoff_errs))
+            stats["max_tilt_deg"] = float(np.rad2deg(np.max(tilt_errs)))
+            surface_note = f" | max surface {stats['max_surface_mm']:.1f} mm, max tilt {stats['max_tilt_deg']:.1f} deg"
         results.append((seed, dyn.goal.copy(), rollout, stats))
         print(
             f"[{number}/{len(seeds)}] seed {seed:3d}: {rollout['outcome']:10s} steps {stats['steps']:3d} | final error {stats['position_error']:.4f} m"
             f" | max |v| {stats['max_joint_speed']:.2f} rad/s"
             f" | at jerk limit {100 * stats['at_jerk_limit']:4.1f}% | jerkiness {stats['jerkiness']:.3f}"
-            f" | joint path {stats['joint_path']:.1f} rad (x{stats['joint_ratio']:.1f} straight) | TCP path x{stats['tcp_ratio']:.1f} straight | {stats['ms_per_step']:.0f} ms/step",
+            f" | joint path {stats['joint_path']:.1f} rad (x{stats['joint_ratio']:.1f} straight) | TCP path x{stats['tcp_ratio']:.1f} straight"
+            f"{surface_note} | {stats['ms_per_step']:.0f} ms/step",
             flush=True,
         )
 
@@ -144,6 +152,7 @@ def main() -> None:
     viz.initViewer(open=True)
     viz.loadViewerModel()
     draw_obstacles(viz, dyn.collision.obstacles)
+    draw_surface(viz, dyn.surface)
     if args.show_workspace:
         draw_workspace_box(viz)
     tcp_paths = [np.array([dyn.tcp_placement(s[: dyn.n]).translation for s in r[2]["states"]]) for r in results]

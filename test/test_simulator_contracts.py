@@ -4,7 +4,6 @@ import sys
 import unittest
 from unittest import mock
 
-import casadi as ca
 import numpy as np
 import pinocchio as pin
 import yaml
@@ -17,24 +16,26 @@ sys.path.insert(0, PROJECT_ROOT)
 
 import torch
 
-from planning.config import load_and_validate_system_config, validate_system_config
-from systems.config_fields import ConfigurationError
+from planning.config import validate_system_config
+from systems.configuration_error import ConfigurationError
 from learning.data_utils import build_dataset_features, format_dataset_frame
 from systems.position_history import PositionHistory
-from systems.rollout_termination import RolloutTerminationTracker
-from systems.system import SystemSimulator
+from systems.rollout_termination_tracker import RolloutTerminationTracker
+from systems.system_simulator import SystemSimulator
 from systems.system_factory import SystemFactory
-from systems import franka_sampling
-from systems.franka_sampling import HAND_AXIS, HAND_TILT, IK_STARTS, WORKSPACE_BOX, WorkspaceSampler, workspace_contains
-from systems.franka_system import FLOOR_CLEARANCE, Q_READY, FrankaSystem
-from systems.collision_spheres import RADIUS_MARGIN, fit_collision_spheres, surface_points
-from systems.franka_kinematics import COLLISION_SPHERE_MAX_RADIUS
-from systems import franka_model
-from systems.franka_model import build_robot
+from systems.franka import pose_sampler
+from systems.franka.pose_sampler import IK_STARTS
+from systems.franka.workspace_sampler import HAND_AXIS, HAND_TILT, WORKSPACE_BOX, WorkspaceSampler, sample_hand_rotation, workspace_contains
+from systems.franka.franka_system import FLOOR_CLEARANCE, Q_READY, FrankaSystem
+from systems.franka.collision_spheres import RADIUS_MARGIN, fit_collision_spheres, surface_points
+from systems.franka.franka_kinematics import COLLISION_SPHERE_MAX_RADIUS
+from systems.franka import franka_model
+from systems.franka.franka_model import build_robot
 from systems.point_mass_system import PointMassSystem
-from systems.sphere_collision import SphereCollisionModel
-from systems.triple_integrator import TripleIntegratorBase
-from learning.models.policy_factory import PolicyFactory, PolicySpec
+from systems.sphere_collision_model import SphereCollisionModel
+from systems.triple_integrator_base import TripleIntegratorBase
+from learning.models.policy_factory import PolicyFactory
+from learning.models.policy_spec import PolicySpec
 from planning.planner_factory import PlannerFactory
 from test.planner_fixtures import pose_goal
 
@@ -282,23 +283,82 @@ class SimulatorContractTests(unittest.TestCase):
         self.assertTrue(callable(getattr(self.simulator, "randomize_goal_for_reset", None)))
         self.assertFalse(_build_simulator(goal=list(pose_goal(self.simulator, Q_READY))).randomize_goal)
 
+    def test_solve_box_qp_satisfies_kkt_conditions_on_active_bounds(self) -> None:
+        from systems.franka.franka_kinematics import _solve_box_qp
+
+        rng = np.random.default_rng(7)
+        for _ in range(30):
+            A = rng.normal(size=(7, 7))
+            H = A.T @ A + 0.1 * np.eye(7)
+            g = rng.normal(scale=2.0, size=7)
+            lo = rng.uniform(-0.8, -0.05, size=7)
+            hi = rng.uniform(0.05, 0.8, size=7)
+            x = _solve_box_qp(H, g, lo, hi)
+            self.assertTrue(np.all(x >= lo - 1e-10))
+            self.assertTrue(np.all(x <= hi + 1e-10))
+            grad = H @ x + g
+            for i in range(7):
+                if abs(x[i] - lo[i]) <= 1e-9:
+                    self.assertGreaterEqual(grad[i], -1e-7)
+                elif abs(x[i] - hi[i]) <= 1e-9:
+                    self.assertLessEqual(grad[i], 1e-7)
+                else:
+                    self.assertAlmostEqual(grad[i], 0.0, places=7)
+
+    def test_se3_lm_ik_recovers_pose_from_active_limits_and_follows_smoothly(self) -> None:
+        simulator = self.simulator
+        kin = simulator.kinematics
+        q_target = Q_READY.copy()
+        q_target[3] = kin.lower[3] + 0.05
+        target_pose = simulator.tcp_placement(q_target)
+        p_target, R_target = target_pose.translation, target_pose.rotation
+
+        # Initialize clamped directly against active bounds so pure clipping would stall
+        q_init = Q_READY.copy()
+        q_init[3] = kin.lower[3]
+        q_init[0] = kin.upper[0]
+        q_sol = kin.inverse_kinematics(p_target, R_target, q_init)
+        self.assertTrue(kin.reaches_pose(q_sol, p_target, R_target))
+        self.assertTrue(np.all(q_sol >= kin.lower - 1e-12))
+        self.assertTrue(np.all(q_sol <= kin.upper + 1e-12))
+
+        with self.assertRaises(RuntimeError):
+            kin.inverse_kinematics(np.array([5.0, 0.0, 0.0]), np.eye(3), Q_READY)
+
+        # Smooth follow_pose tracking without branch jumps
+        q_prev = Q_READY.copy()
+        for step in np.linspace(0.0, 0.12, 5):
+            q_wp = Q_READY.copy()
+            q_wp[0] += step
+            q_wp[1] -= 0.5 * step
+            wp_pose = simulator.tcp_placement(q_wp)
+            p_wp, R_wp = wp_pose.translation, wp_pose.rotation
+            q_next = kin.follow_pose(q_prev, p_wp, R_wp)
+            self.assertLess(float(np.linalg.norm(q_next - q_prev)), 0.5)
+            got_pose = simulator.tcp_placement(q_next)
+            self.assertLess(float(np.linalg.norm(got_pose.translation - p_wp)), 5e-4)
+            self.assertLess(float(np.linalg.norm(got_pose.rotation @ R_wp.T - np.eye(3))), 5e-3)
+            q_prev = q_next
+
+        with self.assertRaises(RuntimeError):
+            kin.follow_pose(Q_READY, np.array([5.0, 0.0, 0.0]), np.eye(3))
+
 
 class DynamicsModelTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.simulator = _build_simulator()
 
-    def test_casadi_dynamics_matches_the_plant_inside_all_limits(self) -> None:
+    def test_discrete_dynamics_matrices_match_the_plant_inside_all_limits(self) -> None:
         simulator = self.simulator
-        x_sym, u_sym = ca.SX.sym("x", simulator.nx), ca.SX.sym("u", simulator.nu)
-        step_fn = ca.Function("step", [x_sym, u_sym], [simulator.casadi_dynamics(x_sym, u_sym)])
+        a_d, b_d, c = simulator.discrete_dynamics_matrices()
         state = _rest_state(simulator)
         state[simulator.n : 2 * simulator.n] = 0.05 * np.linspace(-1.0, 1.0, simulator.n)
         state[2 * simulator.n :] = 0.5 * np.linspace(1.0, -1.0, simulator.n)
         action = np.random.default_rng(1).uniform(-2.0, 2.0, simulator.nu)
 
         np.testing.assert_allclose(
-            np.array(step_fn(state, action)).ravel(), simulator.predict_next_state(state, action), atol=1e-9
+            a_d @ state + b_d @ action + c, simulator.predict_next_state(state, action), atol=1e-9
         )
 
     def test_zero_jerk_keeps_the_arm_at_rest(self) -> None:
@@ -652,7 +712,9 @@ class SamplingTests(unittest.TestCase):
             self.assertGreater(simulator.goal_errors(state)[0], simulator.min_start_goal_distance)
             for point in (simulator.goal[:3], tcp):
                 self.assertTrue(_in_region(point, WORKSPACE_BOX))
-            self.assertTrue(all(joint.translation[2] >= FLOOR_CLEARANCE for joint in simulator.data.oMi[1:]))
+            pin_data = simulator.model.createData()
+            pin.forwardKinematics(simulator.model, pin_data, q)
+            self.assertTrue(all(joint.translation[2] >= FLOOR_CLEARANCE for joint in pin_data.oMi[1:]))
 
     def test_infeasible_min_start_goal_distance_raises_instead_of_looping_forever(self) -> None:
         simulator = _build_simulator(min_start_goal_distance=100.0)
@@ -725,7 +787,7 @@ class WorkspaceSamplerTests(unittest.TestCase):
             calls.append(1)
             raise RuntimeError("no convergence")
 
-        with mock.patch.object(franka_sampling, "POSE_ATTEMPTS", 2), self.assertRaises(RuntimeError):
+        with mock.patch.object(pose_sampler, "POSE_ATTEMPTS", 2), self.assertRaises(RuntimeError):
             self._sampler(never).configuration(np.random.default_rng(0))
 
         self.assertEqual(len(calls), 2 * IK_STARTS)
@@ -780,7 +842,7 @@ class WorkspaceSamplingTests(unittest.TestCase):
 
     def test_a_workspace_without_a_valid_pose_raises_instead_of_looping_forever(self) -> None:
         simulator = _build_simulator()
-        with mock.patch.object(simulator.sampler, "_is_valid", lambda q: False), mock.patch.object(franka_sampling, "POSE_ATTEMPTS", 3):
+        with mock.patch.object(simulator.sampler, "_is_valid", lambda q: False), mock.patch.object(pose_sampler, "POSE_ATTEMPTS", 3):
             with self.assertRaises(RuntimeError):
                 simulator.random_initial_state(np.random.default_rng(0))
 
@@ -863,12 +925,11 @@ class PointMassSystemTests(unittest.TestCase):
 
     def test_the_plant_is_the_triple_integrator_the_planner_models(self) -> None:
         simulator, n = self.simulator, 2
-        x_sym, u_sym = ca.SX.sym("x", simulator.nx), ca.SX.sym("u", simulator.nu)
-        step_fn = ca.Function("step", [x_sym, u_sym], [simulator.casadi_dynamics(x_sym, u_sym)])
+        a_d, b_d, c = simulator.discrete_dynamics_matrices()
         state = np.array([0.1, -0.2, 0.3, -0.1, 0.5, -0.4])
         jerk = np.array([2.0, -3.0])
 
-        np.testing.assert_allclose(np.array(step_fn(state, jerk)).ravel(), simulator.predict_next_state(state, jerk), atol=1e-12)
+        np.testing.assert_allclose(a_d @ state + b_d @ jerk + c, simulator.predict_next_state(state, jerk), atol=1e-12)
         # the positions of a rollout are those of the plant stepping through the actions
         actions = np.array([[2.0, -3.0], [0.0, 1.0], [-1.0, 0.5]])
         positions = simulator.rollout_positions(state, actions)
@@ -967,7 +1028,7 @@ class PointMassSystemTests(unittest.TestCase):
         observation = _observed(simulator, np.concatenate([simulator.goal, np.zeros(4)]))
         batch = {name: torch.as_tensor(value)[None] for name, value in observation.items()}
         cond_dim = observation["observation.environment_state"].shape[0] + observation["observation.history"].shape[0]
-        for policy_type in PolicyFactory.names():
+        for policy_type in ("flow", "safeflow"):
             with self.subTest(policy_type=policy_type):
                 spec = PolicySpec(
                     policy_type=policy_type, action_dim=2, cond_dim=cond_dim, history_length=HISTORY_LENGTH,
@@ -976,6 +1037,13 @@ class PointMassSystemTests(unittest.TestCase):
                 policy = PolicyFactory.create(spec, simulator, self.config).eval()
                 self.assertEqual(tuple(policy.select_action(batch).shape), (1, CHUNK, 2))
                 self.assertEqual(policy.execution_horizon, 2)
+        for policy_type in ("maniflow", "safemaniflow"):
+            with self.subTest(policy_type=policy_type), self.assertRaises(ValueError):
+                spec = PolicySpec(
+                    policy_type=policy_type, action_dim=2, cond_dim=cond_dim, history_length=HISTORY_LENGTH,
+                    execution_horizon=2, prediction_horizon=CHUNK, unet_dim=8, unet_dim_mults=(1, 2), num_inference_steps=2, action_scale=(1.0, 1.0),
+                )
+                PolicyFactory.create(spec, simulator, self.config)
 
     def test_the_config_rejects_what_a_point_mass_has_no_use_for(self) -> None:
         raw = {"system": "triple_integrator"}
@@ -983,6 +1051,88 @@ class PointMassSystemTests(unittest.TestCase):
         for invalid in ({"floor_clearance": 0.1}, {"system": "pendulum"}, {"Q_diag": [1.0] * 6}):
             with self.subTest(invalid=invalid), self.assertRaises(ConfigurationError):
                 validate_system_config({**raw, **invalid})
+
+    def test_point_mass_2d_with_obstacles_builds_free_space_sets_without_3d_crash(self) -> None:
+        simulator = PointMassSystem(
+            _point_mass_config(obstacles=[{"position": [0.3, 0.2], "radius": 0.15}, {"position": [-0.3, -0.2], "radius": 0.15}])
+        )
+        q_cur = np.zeros(2)
+        q_ref = np.linspace(0.0, 0.6, 8)[:, None] * np.array([[1.0, 0.0]])
+        sets, A_obs, b_obs = simulator.collision.linearized_sets(q_cur, q_ref)
+        self.assertEqual(sets[0].shape[-1], 2)
+        self.assertEqual(A_obs.shape[:2], b_obs.shape[:2])
+        self.assertEqual(A_obs.shape[2], 2)
+        # Empty trajectory on a 2-D system also returns clean shapes without assuming 3-D.
+        empty_n, empty_b = simulator.collision._no_sets(4, dim=2)
+        self.assertEqual((empty_n.shape, empty_b.shape), ((4, 0, 0, 2), (4, 0, 0)))
+
+    def test_franka_kinematics_zero_horizon_and_consistent_limits_and_uniform_cone_sampling(self) -> None:
+        with open(CONFIG_PATH) as f:
+            simulator = FrankaSystem(validate_system_config(yaml.safe_load(f)))
+        centers, jacs, radii = simulator.kinematics.collision_spheres_along(np.zeros((0, 7)))
+        c_only, r_only = simulator.kinematics.collision_centers_along(np.zeros((0, 7)))
+        self.assertEqual((centers.shape, jacs.shape), ((0, len(radii), 3), (0, len(radii), 3, 7)))
+        self.assertEqual(c_only.shape, (0, len(r_only), 3))
+
+        robot_model = build_robot().model
+        ref_model = franka_model.build_model()
+        np.testing.assert_allclose(robot_model.lowerPositionLimit, ref_model.lowerPositionLimit, atol=1e-12)
+        np.testing.assert_allclose(robot_model.upperPositionLimit, ref_model.upperPositionLimit, atol=1e-12)
+        np.testing.assert_allclose(robot_model.velocityLimit, ref_model.velocityLimit, atol=1e-12)
+
+        rng = np.random.default_rng(123)
+        axis = np.array(HAND_AXIS, dtype=float) / np.linalg.norm(HAND_AXIS)
+        rots = np.stack([sample_hand_rotation(rng) for _ in range(2000)], axis=0)
+        self.assertTrue(np.all(np.isfinite(rots)))
+        np.testing.assert_allclose(rots @ np.swapaxes(rots, -1, -2), np.broadcast_to(np.eye(3), rots.shape), atol=1e-12)
+        np.testing.assert_allclose(np.linalg.det(rots), 1.0, atol=1e-12)
+        cos_tilts = rots[:, :, 2] @ axis
+        expected_mean = 0.5 * (1.0 + np.cos(HAND_TILT))
+        self.assertAlmostEqual(float(cos_tilts.mean()), float(expected_mean), delta=0.03)
+
+    def test_discrete_integrator_matrices_match_closed_form_and_condensed_rollouts(self) -> None:
+        from systems.discrete_integrator import condensed_scalar_matrices, condensed_state_matrices, step_matrices
+
+        sim = _TripleIntegratorFactory.build()
+        a_d, b_d, c = sim.discrete_dynamics_matrices()
+        eye_n = np.eye(sim.n, dtype=float)
+        zero_n = np.zeros((sim.n, sim.n), dtype=float)
+        dt = sim.dt
+        expected_a = np.block([
+            [eye_n, dt * eye_n, 0.5 * (dt**2) * eye_n],
+            [zero_n, eye_n, dt * eye_n],
+            [zero_n, zero_n, eye_n],
+        ])
+        expected_b = np.vstack([
+            (dt**3 / 6.0) * eye_n,
+            0.5 * (dt**2) * eye_n,
+            dt * eye_n,
+        ])
+
+        np.testing.assert_allclose(a_d, expected_a, atol=1e-15)
+        np.testing.assert_allclose(b_d, expected_b, atol=1e-15)
+        np.testing.assert_array_equal(c, np.zeros(sim.nx, dtype=float))
+
+        s_a, s_b = step_matrices(sim.n, sim.dt)
+        np.testing.assert_array_equal(s_a, a_d)
+        np.testing.assert_array_equal(s_b, b_d)
+
+        a_q, a_v, a_a = condensed_scalar_matrices(5, sim.dt)
+        p_mat, g_mat = condensed_state_matrices(sim.n, 5, sim.dt)
+        self.assertFalse(a_q.flags.writeable or a_v.flags.writeable or a_a.flags.writeable)
+        self.assertFalse(p_mat.flags.writeable or g_mat.flags.writeable)
+
+        x0 = np.array([0.05, -0.04, 0.12, -0.08, 0.2, -0.15])
+        u = np.array([[0.5, -0.4], [0.2, 0.3], [-0.6, 0.1], [0.0, 0.4], [0.1, -0.2]])
+        states = sim.rollout_states(x0, u)
+        condensed = (p_mat @ x0 + g_mat @ u.ravel()).reshape(5, sim.nx)
+        np.testing.assert_allclose(condensed, states[1:], atol=1e-12)
+        for dof in range(sim.n):
+            steps = np.arange(1, 6) * sim.dt
+            q_free = x0[dof] + x0[sim.n + dof] * steps + 0.5 * x0[2 * sim.n + dof] * (steps**2)
+            np.testing.assert_allclose(q_free + a_q @ u[:, dof], states[1:, dof], atol=1e-12)
+            np.testing.assert_allclose(x0[sim.n + dof] + x0[2 * sim.n + dof] * steps + a_v @ u[:, dof], states[1:, sim.n + dof], atol=1e-12)
+            np.testing.assert_allclose(x0[2 * sim.n + dof] + a_a @ u[:, dof], states[1:, 2 * sim.n + dof], atol=1e-12)
 
 
 class _TripleIntegratorFactory:

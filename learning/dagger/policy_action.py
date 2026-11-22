@@ -5,7 +5,7 @@ from collections.abc import Callable
 import numpy as np
 import torch
 
-from systems.system import SystemSimulator
+from systems.system_simulator import SystemSimulator
 
 
 def build_policy_actions(
@@ -50,5 +50,6 @@ def apply_execution_noise(
     return action + noise
 
 
-def _policy_action_fn(simulator: SystemSimulator, policy) -> Callable[[np.ndarray, np.ndarray], np.ndarray]:
+def make_policy_action_fn(simulator: SystemSimulator, policy) -> Callable[[np.ndarray, np.ndarray], np.ndarray]:
+    """Bind ``build_policy_actions`` on CPU for a worker simulator and policy."""
     return lambda observation, history: build_policy_actions(simulator, policy, observation, history, torch.device("cpu"))

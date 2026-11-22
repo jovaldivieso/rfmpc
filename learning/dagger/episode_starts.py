@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from systems.initial_state_utils import normalize_goal_state_specs, normalize_initial_state_specs
-from systems.system import SystemSimulator
+from systems.system_simulator import SystemSimulator
 
 from .utils import rng_for_seed_spec, sample_initial_state
 

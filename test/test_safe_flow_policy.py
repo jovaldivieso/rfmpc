@@ -14,14 +14,16 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
 from planning.config import validate_system_config
-from systems.franka_system import Q_READY, FrankaSystem
+from systems.franka.franka_system import Q_READY, FrankaSystem
 from learning.dagger.policy_action import build_policy_actions
 from learning.models.flow_policy import FlowPolicy
-from learning.models.policy_factory import PolicyFactory, PolicySpec
-from learning.models.safe_flow_policy import SafeFlowMPCPolicy
-from planning.planner import PlannerSolveError
-from planning.planner_config import ProjectionConfig
-from planning.trajectory_projector import TrajectoryProjector, Projection
+from learning.models.policy_factory import PolicyFactory
+from learning.models.policy_spec import PolicySpec
+from learning.models.safe_flow_mpc_policy import SafeFlowMPCPolicy
+from planning.planner_solve_error import PlannerSolveError
+from planning.projector.projection import Projection
+from planning.projector.projection_config import ProjectionConfig
+from planning.projector.trajectory_projector import TrajectoryProjector
 from test.planner_fixtures import pose_goal
 
 CONFIG_PATH = os.path.join(PROJECT_ROOT, "scripts", "config", "franka_config.yaml")
@@ -202,7 +204,7 @@ class PolicySolveFailureRecoveryTests(unittest.TestCase):
     """
 
     def test_rollout_policy_with_action_fn_ends_episode_on_policy_solve_failure(self) -> None:
-        from learning.dagger.evaluation import rollout_policy_with_action_fn
+        from learning.dagger.rollout_evaluator import rollout_policy_with_action_fn
 
         simulator = _build_simulator()
         initial_state = _rest_state(simulator)
@@ -224,7 +226,7 @@ class PolicySolveFailureRecoveryTests(unittest.TestCase):
         self.assertEqual(failure_reason, "solve_failure")
 
     def _rollout_with_a_failing_projector(self):
-        from learning.dagger.evaluation import rollout_policy_with_action_fn
+        from learning.dagger.rollout_evaluator import rollout_policy_with_action_fn
 
         simulator = _build_simulator()
         policy = _build_safe_flow_policy(simulator)
@@ -315,7 +317,7 @@ class PolicyFactorySafeFlowTests(unittest.TestCase):
 
     def test_requires_the_planner_config(self) -> None:
         simulator = _build_simulator()
-        with self.assertRaises(ValueError):
+        with self.assertRaises(TypeError):
             PolicyFactory.create(_policy_spec(simulator), simulator)
 
     def test_projector_is_sized_by_the_prediction_horizon_and_keeps_the_arms_rest_indices(self) -> None:
@@ -329,7 +331,7 @@ class PolicyFactorySafeFlowTests(unittest.TestCase):
         self.assertEqual(policy.execution_horizon, EXECUTION)
         self.assertIsInstance(policy.projector.sim, FrankaSystem)
         # What the terminal come-to-rest cost reads: the arm's joint velocities and accelerations, state = [q, v, a].
-        self.assertEqual(policy.projector.rest_idx, list(range(7, 21)))
+        self.assertEqual(list(policy.projector.sim.rest_state_indices), list(range(7, 21)))
 
     def test_projector_reads_its_tuning_from_the_validated_expert_config(self) -> None:
         planner_config = _validated_config(
@@ -536,7 +538,6 @@ class FlowInitializationTests(unittest.TestCase):
 
         self.assertEqual(len(calls), self.STEPS + 1)
         np.testing.assert_allclose(calls[0][1], _hold_chunk(state), atol=1e-5)
-
 
 
 class StateDictInterchangeTests(unittest.TestCase):

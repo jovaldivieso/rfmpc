@@ -3,14 +3,16 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+from unittest import mock
 
 import numpy as np
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-from planning.acados_graph import SLACK_TOLERANCE, AcadosKinematicGraph, TrackingCost
-from systems.franka_system import FrankaSystem
+from planning.projector.acados_kinematic_graph import SLACK_TOLERANCE, AcadosKinematicGraph
+from planning.projector.tracking_cost import TrackingCost
+from systems.franka.franka_system import FrankaSystem
 from systems.free_space_sets import MAX_SET_SIZE
 from test.planner_fixtures import pinned_config, rest_state
 
@@ -86,12 +88,12 @@ class AcadosKinematicGraphTests(unittest.TestCase):
         graph = _graph(simulator)
         states, actions = np.ones((simulator.nx, 6)), 2.0 * np.ones((simulator.nu, 5))
 
-        np.testing.assert_array_equal(graph.initial_guess[0], np.zeros((simulator.nx, 6)))  # zero before anything is set
+        np.testing.assert_array_equal(graph._initial_states, np.zeros((simulator.nx, 6)))  # zero before anything is set
         graph.set_initial(states, actions)
-        np.testing.assert_array_equal(graph.initial_guess[0], states)
-        np.testing.assert_array_equal(graph.initial_guess[1], actions)
+        np.testing.assert_array_equal(graph._initial_states, states)
+        np.testing.assert_array_equal(graph._initial_actions, actions)
         graph.reset()
-        np.testing.assert_array_equal(graph.initial_guess[1], np.zeros((simulator.nu, 5)))
+        np.testing.assert_array_equal(graph._initial_actions, np.zeros((simulator.nu, 5)))
 
     def test_a_solution_with_a_slack_above_the_tolerance_is_rejected(self) -> None:
         simulator = FrankaSystem(pinned_config(obstacles=OBSTACLES[:1]))
@@ -203,6 +205,29 @@ class AcadosKinematicGraphTests(unittest.TestCase):
         heavy_jerk = np.abs(heavy.solve().actions).sum()
 
         self.assertLess(heavy_jerk, light_jerk)
+
+    def test_refine_if_rejected_keeps_best_merit_iterate(self) -> None:
+        simulator = FrankaSystem(pinned_config(obstacles=OBSTACLES[:1]))
+        state = rest_state(simulator)
+        graph = _graph(simulator)
+        _prepare(simulator, graph, state)
+        baseline = graph.solve()
+        worse_actions = 0.5 * baseline.actions
+        worse_states = graph._rollout(state, worse_actions)
+        worse_slack = baseline.max_slack + 0.05
+
+        with (
+            mock.patch.object(graph, "_penetrates", side_effect=[False, True]),
+            mock.patch.object(graph, "_solve_once", return_value=(worse_states, worse_actions, worse_slack)),
+        ):
+            states, actions, slack, penetrates, violates = graph._refine_if_rejected(
+                baseline.states, baseline.actions, SLACK_TOLERANCE + 0.01, slack_tolerance=SLACK_TOLERANCE
+            )
+
+        self.assertFalse(penetrates)
+        self.assertFalse(violates)
+        self.assertAlmostEqual(slack, SLACK_TOLERANCE + 0.01)
+        np.testing.assert_allclose(actions, baseline.actions, atol=1e-12)
 
 
 if __name__ == "__main__":

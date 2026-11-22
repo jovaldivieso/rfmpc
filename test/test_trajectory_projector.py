@@ -10,11 +10,12 @@ import numpy as np
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-from planning.acados_graph import GraphSolution
-from planning.trajectory_projector import TrajectoryProjector, Projection
-from planning.planner import PlannerSolveError
-from planning.planner_config import ProjectionConfig
-from systems.franka_system import FrankaSystem
+from planning.planner_solve_error import PlannerSolveError
+from planning.projector.graph_solution import GraphSolution
+from planning.projector.projection import Projection
+from planning.projector.projection_config import ProjectionConfig
+from planning.projector.trajectory_projector import TrajectoryProjector
+from systems.franka.franka_system import FrankaSystem
 from test.planner_fixtures import pinned_config, rest_state
 
 HORIZON = 10
@@ -81,6 +82,7 @@ class ProjectorFailClosedFallbackTests(unittest.TestCase):
 
         np.testing.assert_allclose(fallback.actions, shifted_actions.T)
         np.testing.assert_allclose(fallback.positions, expected[: self.simulator.n, 1:].T)
+        self.assertTrue(fallback.is_fallback)
         self.assertTrue(any("last known-safe" in str(w.message) for w in caught))
 
     def test_a_cold_start_failure_holds_still_when_at_rest_and_clear_of_the_obstacles(self) -> None:
@@ -93,6 +95,7 @@ class ProjectorFailClosedFallbackTests(unittest.TestCase):
 
         np.testing.assert_array_equal(plan.actions, np.zeros((HORIZON, self.simulator.nu)))
         np.testing.assert_allclose(plan.positions, _hold_reference(self.state0), atol=1e-12)
+        self.assertTrue(plan.is_fallback)
         self.assertTrue(any("last known-safe" in str(w.message) for w in caught))
         self.assertIsNotNone(self.projector._prev_U_sol)  # the next tick shifts the plan that was held
 
@@ -115,7 +118,7 @@ class ProjectorFailClosedFallbackTests(unittest.TestCase):
             warnings.simplefilter("ignore")
             for i in range(1, 6):
                 self.projector.project(self._perturbed_state(0.001 * i), self.q_ref)
-        terminal_velocity = self.projector._prev_X_sol[self.projector.rest_idx, self.projector.N]
+        terminal_velocity = self.projector._prev_X_sol[list(self.projector.sim.rest_state_indices), self.projector.N]
         # the terminal rest is a soft cost: a plan settles close to rest
         np.testing.assert_allclose(terminal_velocity, 0.0, atol=1e-2)
 
@@ -243,6 +246,7 @@ class ProjectionTests(unittest.TestCase):
         projection = self.projector.project(state, _rest_to_rest_reference(state))
 
         self.assertIsInstance(projection, Projection)
+        self.assertFalse(projection.is_fallback)
         self.assertEqual((projection.positions.shape, projection.actions.shape), ((HORIZON, 7), (HORIZON, self.simulator.nu)))
         np.testing.assert_allclose(projection.positions, self.simulator.rollout_positions(state, projection.actions)[1:], atol=1e-5)
 

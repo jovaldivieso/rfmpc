@@ -1,45 +1,55 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+import functools
 from typing import Any, Callable, Mapping
 
+from learning.models.action_policy import ActionPolicy
 from learning.models.flow_policy import FlowPolicy
-from learning.models.policy import ActionPolicy
+from learning.models.policy_spec import PolicySpec
 from learning.models.pose_guidance import PoseGuidance
-from learning.models.safe_flow_policy import SafeFlowMPCPolicy
-from planning.trajectory_projector import TrajectoryProjector
-from planning.planner_config import ProjectionConfig
-from systems.triple_integrator import TripleIntegratorBase
+from learning.models.safe_flow_mpc_policy import SafeFlowMPCPolicy
+from learning.models.surface_constraint_manifold import build_manifold_for_system
+from learning.policy_variant import POLICY_VARIANTS, PolicyVariant
+from planning.projector.projection_config import ProjectionConfig
+from planning.projector.trajectory_projector import TrajectoryProjector
+from systems.triple_integrator_base import TripleIntegratorBase
+
+PolicyBuilder = Callable[[PolicySpec, TripleIntegratorBase, Mapping[str, Any]], ActionPolicy]
 
 
-@dataclass(frozen=True)
-class PolicySpec:
-    """Everything of a policy but the system it serves: what the factory builds it from, and what the rollout pool
-    sends its workers."""
+def build_policy_variant(
+    spec: PolicySpec,
+    simulator: TripleIntegratorBase,
+    planner_config: Mapping[str, Any],
+    variant: PolicyVariant,
+) -> ActionPolicy:
+    """Build any ``(manifold x safety_filter)`` flow policy combination from one shared construction path."""
+    proj_cfg = ProjectionConfig.from_mapping(planner_config)
+    if variant.use_manifold and simulator.surface is None:
+        raise ValueError(
+            f"Policy type '{spec.policy_type}' requires a system with an attached 'surface' model."
+        )
+    manifold = build_manifold_for_system(simulator) if variant.use_manifold else None
+    if variant.use_safety_filter:
+        projector = TrajectoryProjector(
+            simulator,
+            proj_cfg,
+            horizon=spec.prediction_horizon,
+            tick_steps=spec.execution_horizon,
+            enforce_surface=spec.enforce_surface,
+        )
+        tracker: TrajectoryProjector | None = None
+    else:
+        projector = None
+        tracker = TrajectoryProjector(
+            simulator,
+            proj_cfg,
+            horizon=spec.prediction_horizon,
+            safe=False,
+            tick_steps=spec.execution_horizon,
+        )
 
-    policy_type: str
-    action_dim: int  # the joint positions of a configuration of the chunk
-    cond_dim: int  # of the conditioning vector: the environment and the history of positions
-    history_length: int  # configurations of the history
-    execution_horizon: int  # control periods the first jerks of the chunk are executed for before the next policy call
-    prediction_horizon: int
-    unet_dim: int
-    unet_dim_mults: tuple[int, ...]
-    num_inference_steps: int
-    action_scale: tuple[float, ...]  # the positions are scaled by half the range of their joint, to the order of the unit-scale noise prior
-
-
-PolicyBuilder = Callable[[PolicySpec, TripleIntegratorBase, Mapping[str, Any] | None], ActionPolicy]
-
-
-def _projection_config(planner_config: Mapping[str, Any] | None, policy_type: str) -> ProjectionConfig:
-    if planner_config is None:
-        raise ValueError(f"policy_type '{policy_type}' requires a planner config to build its TrajectoryProjector.")
-    return ProjectionConfig.from_mapping(planner_config)
-
-
-def _flow_policy(spec: PolicySpec, simulator: TripleIntegratorBase, tracker: TrajectoryProjector | None) -> FlowPolicy:
-    return FlowPolicy(
+    inner = FlowPolicy(
         action_dim=spec.action_dim,
         cond_dim=spec.cond_dim,
         history_length=spec.history_length,
@@ -51,38 +61,14 @@ def _flow_policy(spec: PolicySpec, simulator: TripleIntegratorBase, tracker: Tra
         unet_dim_mults=spec.unet_dim_mults,
         num_inference_steps=spec.num_inference_steps,
         action_scale=spec.action_scale,
+        manifold=manifold,
     )
+    return SafeFlowMPCPolicy(inner, projector) if projector is not None else inner
 
 
-def build_flow_policy(spec: PolicySpec, simulator: TripleIntegratorBase, planner_config: Mapping[str, Any] | None) -> FlowPolicy:
-    """A flow policy whose flow is guided toward the goal pose of ``simulator``, executed by the tracking within the plant's
-    limits."""
-    tracker = TrajectoryProjector(
-        simulator,
-        _projection_config(planner_config, spec.policy_type),
-        horizon=spec.prediction_horizon,
-        safe=False,
-        tick_steps=spec.execution_horizon,
-    )
-    return _flow_policy(spec, simulator, tracker)
-
-
-def build_safe_flow_policy(
-    spec: PolicySpec, simulator: TripleIntegratorBase, planner_config: Mapping[str, Any] | None
-) -> SafeFlowMPCPolicy:
-    """A flow policy with the projection of ``TrajectoryProjector``, built from the validated expert config
-    ``planner_config``. The projector reads no goal of the simulator (its dynamics, limits and obstacles come from the
-    system), so the simulator is shared with it and not copied."""
-    projector = TrajectoryProjector(
-        simulator, _projection_config(planner_config, spec.policy_type), horizon=spec.prediction_horizon, tick_steps=spec.execution_horizon
-    )
-    return SafeFlowMPCPolicy(_flow_policy(spec, simulator, None), projector)
-
-
-# The policies the config can choose (``model.policy_type``)
 POLICY_REGISTRY: dict[str, PolicyBuilder] = {
-    "flow": build_flow_policy,
-    "safeflow": build_safe_flow_policy,
+    name: functools.partial(build_policy_variant, variant=variant)
+    for name, variant in POLICY_VARIANTS.items()
 }
 
 
@@ -94,8 +80,16 @@ class PolicyFactory:
         return tuple(POLICY_REGISTRY.keys())
 
     @staticmethod
+    def requires_safe_paths(policy_type: str) -> bool:
+        """Whether ``policy_type`` trains along safe paths from ``SafePairs``."""
+        try:
+            return POLICY_VARIANTS[policy_type].use_safety_filter
+        except KeyError as exc:
+            raise ValueError(f"Unknown policy type '{policy_type}'. Available: {sorted(POLICY_VARIANTS)}") from exc
+
+    @staticmethod
     def create(
-        spec: PolicySpec, simulator: TripleIntegratorBase, planner_config: Mapping[str, Any] | None = None
+        spec: PolicySpec, simulator: TripleIntegratorBase, planner_config: Mapping[str, Any]
     ) -> ActionPolicy:
         try:
             builder = POLICY_REGISTRY[spec.policy_type]

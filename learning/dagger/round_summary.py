@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -7,8 +8,12 @@ from typing import Any
 
 import yaml
 
-from .coverage import CoverageMetrics
-from .metrics import DaggerEvalMetrics
+from .dagger_eval_metrics import DaggerEvalMetrics
+from .dataset_coverage import CoverageMetrics
+
+
+def _rounded(seconds: float) -> float:
+    return round(float(seconds), 1)
 
 
 @dataclass
@@ -44,10 +49,6 @@ class RoundTiming:
         return timing
 
 
-def _rounded(seconds: float) -> float:
-    return round(float(seconds), 1)
-
-
 def append_round_summary(
     summary_path: Path,
     round_index: int,
@@ -59,9 +60,7 @@ def append_round_summary(
     timing: RoundTiming | None = None,
     coverage: CoverageMetrics | None = None,
 ) -> None:
-    """Add the round to the YAML summary at ``summary_path`` (created if missing): its success and failure stats, the
-    best round so far and the totals of the collection. How well the data covers the evaluation starts goes under
-    ``coverage`` and the wall-clock time of the phases under ``timing_seconds``."""
+    """Atomically append the round entry to the YAML summary at ``summary_path``."""
     summary: dict[str, Any]
     if summary_path.exists():
         with summary_path.open("r") as f:
@@ -109,13 +108,29 @@ def append_round_summary(
     summary["latest_round"] = int(round_index)
     collection_rounds = [r["aggregation_failures"] for r in rounds if "aggregation_failures" in r]
     summary["total_aggregation_failures"] = {
-        key: sum(r[key] for r in collection_rounds)
-        for key in ("attempted_episodes", "discarded_episodes", "truncated_episodes", "planner_failures", "policy_solve_fallbacks")
+        key: sum(r.get(key, 0) for r in collection_rounds)
+        for key in (
+            "attempted_episodes",
+            "discarded_episodes",
+            "truncated_episodes",
+            "planner_failures",
+            "policy_solve_fallbacks",
+            "skipped_fallback_frames",
+        )
     }
     total_expert_statistics = Counter()
     for round_entry in rounds:
         total_expert_statistics.update(round_entry.get("expert_statistics", {}))
     if total_expert_statistics:
         summary["total_expert_statistics"] = dict(total_expert_statistics)
-    with summary_path.open("w") as f:
-        yaml.safe_dump(summary, f, sort_keys=False)
+
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = summary_path.parent / f".{summary_path.name}.tmp.{os.getpid()}"
+    try:
+        with tmp_path.open("w") as f:
+            yaml.safe_dump(summary, f, sort_keys=False)
+        os.replace(tmp_path, summary_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import math
 import random
 from typing import Mapping
@@ -7,8 +8,9 @@ from typing import Mapping
 import numpy as np
 import torch
 
-from .metrics import DaggerEvalMetrics
-from systems.system import SystemSimulator
+from systems.system_simulator import SystemSimulator
+
+from .dagger_eval_metrics import DaggerEvalMetrics
 
 
 def set_seed(seed: int) -> None:
@@ -16,6 +18,22 @@ def set_seed(seed: int) -> None:
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.use_deterministic_algorithms(True, warn_only=True)
+
+
+@contextlib.contextmanager
+def isolated_torch_rng_state():
+    """Snapshots/restores torch's global RNG state(s) around a block so evaluation/collection never perturbs training RNG."""
+    cpu_state = torch.get_rng_state()
+    cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    mps_state = torch.mps.get_rng_state() if torch.backends.mps.is_available() else None
+    try:
+        yield
+    finally:
+        torch.set_rng_state(cpu_state)
+        if cuda_states is not None:
+            torch.cuda.set_rng_state_all(cuda_states)
+        if mps_state is not None:
+            torch.mps.set_rng_state(mps_state)
 
 
 def with_seeded_initial_state_config(
@@ -108,6 +126,15 @@ def print_rollout_metrics(label: str, prefix: str, metrics: DaggerEvalMetrics) -
         )
     if metrics.mean_inference_ms is not None:
         print(f"  {prefix}_mean_inference_time: {metrics.mean_inference_ms:.1f} ms per policy call")
+    if metrics.surface is not None:
+        s = metrics.surface
+        print(
+            f"  {prefix}_surface: strict_success={s.strict_successes}/{metrics.num_episodes} "
+            f"({100.0 * s.strict_success_rate:.1f}%), sum={s.mean_sum_standoff_mm:.1f} mm "
+            f"({s.mean_integrated_standoff_mm_s:.2f} mm*s), mean={s.mean_standoff_mm:.2f} mm, "
+            f"mean_max={s.mean_max_standoff_mm:.2f} mm, worst={s.worst_standoff_mm:.2f} mm, "
+            f"tilt_mean={s.mean_tilt_deg:.2f} deg, tilt_worst={s.worst_tilt_deg:.2f} deg"
+        )
 
 
 def evaluation_seed_specs(

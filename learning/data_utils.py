@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import torch
 
-from systems.system import SystemSimulator
+from systems.system_simulator import SystemSimulator
 
 if TYPE_CHECKING:
     from learning.dagger.safe_pairs import SafePairs

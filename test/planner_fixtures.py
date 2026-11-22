@@ -10,7 +10,7 @@ import os
 import numpy as np
 import yaml
 
-from systems.franka_system import Q_READY, FrankaSystem
+from systems.franka.franka_system import Q_READY, FrankaSystem
 from planning.config import validate_system_config
 from planning.ompl_planner import initialize_ompl
 
@@ -26,9 +26,10 @@ PINNED_EXPERT_SETTINGS = {
     "ompl_seed": 0,
     "replan_distance": 0.5,
     "progress_window": 1.5,
-    "totg_velocity_scale": 0.8,
-    "totg_acceleration_scale": 0.5,
-    "totg_max_deviation": 0.05,
+    "path_velocity_scale": 0.8,
+    "path_acceleration_scale": 0.7,
+    "path_jerk_scale": 0.8,
+    "path_max_deviation": 0.05,
     "pos_tol": 0.005,
     "rot_tol": 0.20,
     "vel_tol": 0.05,
