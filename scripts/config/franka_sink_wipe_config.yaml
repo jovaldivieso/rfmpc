@@ -1,0 +1,60 @@
+# Expert (surface-constrained geodesic path + continuous IK + 3rd-order path timing + acados) config for the Franka FR3 arm
+# Concave superellipsoid sink wiping with a gooseneck faucet obstacle mounted on the far rim: starts and goals are
+# sampled inside the basin at a fixed inward standoff distance with the tool pointing into the sink wall/floor.
+system: franka
+dt: 0.1
+# Limits of the arm [rad/s^2, rad/s^3]; joint position and velocity limits come from the URDF
+max_acceleration: 5.0
+max_jerk: 15.0
+
+# The expert planner (planning/planner_factory.py): surface_casadi
+expert: surface_casadi
+horizon: 16
+
+# Path timing and replanning settings
+replan_distance: 0.5            # rad from the timed path (the learner drove the arm away): plan a new path
+progress_window: 1.5            # rad of path length ahead of the arm's progress searched for its nearest point on the path
+path_velocity_scale: 0.8        # fractions of the velocity, acceleration, and jerk limits the path is timed within
+path_acceleration_scale: 0.7
+path_jerk_scale: 0.8
+path_max_deviation: 0.05        # rad the timed path may cut the corner of a waypoint
+
+# Success: TCP within pos_tol [m] of goal position, rot_tol [rad] of goal orientation, and at rest (vel_tol [rad/s])
+pos_tol: 0.03
+rot_tol: 0.30
+vel_tol: 0.01
+
+# TrajectoryProjector weights (position difference weighs 1)
+projection_velocity_weight: 0.001
+projection_acceleration_weight: 0.001
+projection_jerk_weight: 0.0001
+terminal_velocity_weight: 10.0
+
+min_start_goal_distance: 0.25
+
+# Gooseneck faucet mounted on the far rim (x ~ 0.78, y = 0.0) arching forward over the basin
+obstacles:
+  - position: [0.78, 0.0, 0.47]
+    radius: 0.035
+  - position: [0.78, 0.0, 0.53]
+    radius: 0.032
+  - position: [0.76, 0.0, 0.59]
+    radius: 0.032
+  - position: [0.71, 0.0, 0.61]
+    radius: 0.032
+  - position: [0.67, 0.0, 0.58]
+    radius: 0.032
+
+surface:
+  type: sink
+  center: [0.54, 0.0, 0.43]
+  radii: [0.23, 0.32, 0.22]
+  exponent: 3.0
+  rim_margin: 0.0
+  standoff_distance: 0.06
+  surface_tolerance: 0.005
+  max_tilt_angle: 0.15
+  sphere_margin: 0.005
+
+initial_state_seed: 0
+action_noise_seed: 0

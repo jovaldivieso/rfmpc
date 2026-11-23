@@ -74,7 +74,7 @@ def linearize_surface_constraints(
             lb_blocks.append(lb_lat)
             ub_blocks.append(ub_lat)
 
-    d_sph, n_sph = surface.signed_distance_and_normal(sphere_centers)
+    d_sph, n_sph = surface.body_clearance_and_normal(sphere_centers)
     a_sph = np.einsum("hsc,hscn->hsn", n_sph, sphere_jacobians)
     lb_sph = (
         (np.asarray(sphere_radii, dtype=float)[None, :] + surface.sphere_margin)

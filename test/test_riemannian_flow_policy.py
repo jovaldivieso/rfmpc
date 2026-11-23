@@ -36,11 +36,13 @@ from planning.surface_path_generator import SurfacePathGenerator
 from scripts.evaluate_policy import resolve_checkpoint_observation_dimensions
 from systems.franka.franka_system import FrankaSystem
 from systems.manifolds.plane_surface import PlaneSurface
+from systems.manifolds.sink_surface import SinkSurface
 from systems.position_history import PositionHistory
 from systems.manifolds.sphere_surface import SphereSurface
 
 WINDOW_WIPE_CONFIG = os.path.join(PROJECT_ROOT, "scripts", "config", "franka_window_wipe_config.yaml")
 SPHERE_WIPE_CONFIG = os.path.join(PROJECT_ROOT, "scripts", "config", "franka_sphere_wipe_config.yaml")
+SINK_WIPE_CONFIG = os.path.join(PROJECT_ROOT, "scripts", "config", "franka_sink_wipe_config.yaml")
 HORIZON = 16
 HISTORY = 4
 EXECUTION = 1
@@ -52,6 +54,10 @@ def _wipe_config() -> dict:
 
 def _sphere_config() -> dict:
     return load_and_validate_system_config(SPHERE_WIPE_CONFIG)
+
+
+def _sink_config() -> dict:
+    return load_and_validate_system_config(SINK_WIPE_CONFIG)
 
 
 def _policy_spec(
@@ -584,6 +590,45 @@ class SphereManifoldAndEnforceSurfaceTests(unittest.TestCase):
             loaded = load_policy("safemaniflow", str(ckpt_path), self.simulator, self.config, torch.device("cpu"))
             assert isinstance(loaded, SafeFlowMPCPolicy)
             self.assertFalse(loaded.projector.enforce_surface)
+
+
+class SinkManifoldPolicyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.config = _sink_config()
+        cls.simulator = FrankaSystem(cls.config)
+        assert isinstance(cls.simulator.surface, SinkSurface)
+        cls.surface = cls.simulator.surface
+        cls.manifold = build_manifold_for_system(cls.simulator)
+        assert isinstance(cls.manifold, SurfaceConstraintManifold)
+        cls.planner = PathTrackingExpert(
+            cls.simulator, ExpertConfig.from_mapping(cls.config), ProjectionConfig.from_mapping(cls.config), SurfacePathGenerator(cls.simulator)
+        )
+        cls.obs_batch, cls.pos_batch = _policy_batch(cls.simulator, cls.planner, (0, 3))
+
+    def test_sink_retraction_maniflow_and_safemaniflow_actions(self) -> None:
+        scale = torch.tensor(self.simulator.position_scale, dtype=torch.float32)
+        rng = torch.Generator().manual_seed(5)
+        perturbed = self.pos_batch[:1] / scale + 0.05 * torch.randn(1, HORIZON, self.simulator.n, generator=rng)
+        retracted = self.manifold.retract(perturbed, scale)
+        h_ret, _ = self.manifold.constraint_and_jacobian(retracted * scale)
+        self.assertLess(float(h_ret.abs().max()), 1e-4)
+
+        single_obs = {k: v[:1] for k, v in self.obs_batch.items()}
+        maniflow = PolicyFactory.create(_policy_spec(self.simulator, "maniflow"), self.simulator, self.config).eval()
+        loss = maniflow.compute_loss(single_obs, self.pos_batch[:1])
+        self.assertTrue(torch.isfinite(loss))
+        actions = maniflow.select_action(single_obs)
+        self.assertEqual(tuple(actions.shape), (1, HORIZON, self.simulator.nu))
+        self.assertTrue(torch.isfinite(actions).all())
+
+        safemaniflow = PolicyFactory.create(_policy_spec(self.simulator, "safemaniflow"), self.simulator, self.config).eval()
+        state0 = self.obs_batch["observation.state"][0].numpy().astype(float)
+        safe_actions = safemaniflow.select_action(single_obs)
+        positions = self.simulator.rollout_positions(state0, safe_actions[0].numpy().astype(float))[1:]
+        self.assertFalse(self.simulator.surface_violated(positions, extra_pos_tol=2e-3, extra_tilt_tol=0.02))
+        for q_row in positions:
+            self.assertTrue(self.simulator.collision.is_collision_free(q_row))
 
 
 if __name__ == "__main__":

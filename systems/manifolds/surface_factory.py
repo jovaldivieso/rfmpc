@@ -6,11 +6,13 @@ from typing import Any, Mapping
 
 from systems.configuration_error import ConfigurationError
 from .plane_surface import PlaneSurface
+from .sink_surface import SinkSurface
 from .sphere_surface import SphereSurface
 from .surface_model import SurfaceModel
 
 SURFACE_REGISTRY: dict[str, type[SurfaceModel]] = {
     "plane": PlaneSurface,
+    "sink": SinkSurface,
     "sphere": SphereSurface,
 }
 

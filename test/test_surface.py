@@ -6,6 +6,7 @@ import unittest
 from unittest import mock
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
@@ -16,15 +17,18 @@ from learning.models.surface_constraint_manifold import SurfaceConstraintManifol
 from planning.config import load_and_validate_system_config, validate_system_config
 from planning.expert_config import ExpertConfig
 from planning.path_tracking_expert import PathTrackingExpert
+from planning.planner_solve_error import PlannerSolveError
 from planning.projector.acados_kinematic_graph import SLACK_TOLERANCE, AcadosKinematicGraph
 from planning.projector.projection_config import ProjectionConfig
 from planning.projector.surface_constraints import TILT_CONSTRAINT_SCALE
 from planning.projector.tracking_cost import TrackingCost
 from planning.projector.trajectory_projector import TrajectoryProjector
 from planning.surface_path_generator import SurfacePathGenerator
+from planning.timing.trajectory_error import TrajectoryError
 from systems.configuration_error import ConfigurationError
 from systems.franka.franka_system import FrankaSystem
 from systems.manifolds.plane_surface import PlaneSurface
+from systems.manifolds.sink_surface import SINK_WALL_THICKNESS, SinkSurface
 from systems.rollout_termination_tracker import RolloutTerminationTracker
 from systems.manifolds.sphere_surface import SphereSurface
 from systems.manifolds.surface_factory import SurfaceFactory
@@ -33,6 +37,7 @@ import torch
 
 WINDOW_WIPE_CONFIG = os.path.join(PROJECT_ROOT, "scripts", "config", "franka_window_wipe_config.yaml")
 SPHERE_WIPE_CONFIG = os.path.join(PROJECT_ROOT, "scripts", "config", "franka_sphere_wipe_config.yaml")
+SINK_WIPE_CONFIG = os.path.join(PROJECT_ROOT, "scripts", "config", "franka_sink_wipe_config.yaml")
 COST = TrackingCost(velocity_weight=1e-3, acceleration_weight=1e-3, jerk_weight=1e-4, terminal_weight=10.0)
 
 
@@ -42,6 +47,10 @@ def _wipe_config() -> dict:
 
 def _sphere_config() -> dict:
     return load_and_validate_system_config(SPHERE_WIPE_CONFIG)
+
+
+def _sink_config() -> dict:
+    return load_and_validate_system_config(SINK_WIPE_CONFIG)
 
 
 class PlaneSurfaceGeometryTests(unittest.TestCase):
@@ -473,7 +482,7 @@ class SphereSurfacePlannerTests(unittest.TestCase):
             planner.reset()
             try:
                 first_plan = planner.plan(simulator.observe(state))
-            except Exception:
+            except (PlannerSolveError, TrajectoryError):
                 continue
             termination = RolloutTerminationTracker(simulator)
             states = [state.copy()]
@@ -752,6 +761,223 @@ class SurfaceResidualGeometryAndGoalTests(unittest.TestCase):
         start_err = simulator.goal_errors(state, goal=obs_goal)[0]
         end_err = simulator.goal_errors(final_state, goal=obs_goal)[0]
         self.assertLess(end_err, start_err)
+
+
+def _basin_brute_force_distance(surface: SinkSurface, points: np.ndarray) -> np.ndarray:
+    """Distance from ``points`` to the nearest of a dense sample of the basin (sub-millimetre spacing)."""
+    theta, phi = np.meshgrid(np.linspace(0.5 * np.pi, np.pi, 500), np.linspace(0.0, 2.0 * np.pi, 2000), indexing="ij")
+    directions = np.stack([np.sin(theta) * np.cos(phi), np.sin(theta) * np.sin(phi), np.cos(theta)], -1)
+    basin, _ = surface.surface_point_and_normal(directions.reshape(-1, 3))
+    return cKDTree(basin).query(points)[0]
+
+
+class SinkSurfaceGeometryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.surface = SurfaceFactory.create(_sink_config()["surface"])
+        self.assertIsInstance(self.surface, SinkSurface)
+
+    def test_signed_distance_normal_bounds_and_body_clearance(self) -> None:
+        assert isinstance(self.surface, SinkSurface)
+        c, r = self.surface.center, self.surface.radii
+        st = self.surface.standoff_distance
+
+        floor_pt = c + np.array([0.0, 0.0, -r[2]])
+        floor_standoff = floor_pt + np.array([0.0, 0.0, st])
+        side_wall_pt = c + np.array([0.0, r[1], 0.0])
+        pts = np.stack([floor_pt, floor_standoff, side_wall_pt])
+        d, n = self.surface.signed_distance_and_normal(pts)
+        np.testing.assert_allclose(d, [0.0, st, 0.0], atol=1e-12)
+        np.testing.assert_allclose(n[0], [0.0, 0.0, 1.0], atol=1e-12)
+        np.testing.assert_allclose(n[1], [0.0, 0.0, 1.0], atol=1e-12)
+        np.testing.assert_allclose(n[2], [0.0, -1.0, 0.0], atol=1e-12)
+
+        z_max = c[2] - self.surface.rim_margin
+        bound_pts = np.array([[c[0], c[1], z_max - 0.02], [c[0], c[1], z_max + 0.02]])
+        np.testing.assert_array_equal(self.surface.in_bounds(bound_pts), [True, False])
+        np.testing.assert_array_equal(self.surface.in_bounds(bound_pts, margin=0.03), [True, True])
+
+        # Body clearance handles cavity interior, inner ceramic wall, exterior beside the basin, and above-rim lip.
+        gap = 0.2
+        in_cavity = floor_standoff
+        in_wall = floor_pt - np.array([0.0, 0.0, 0.25 * SINK_WALL_THICKNESS])
+        exterior = c - np.array([r[0] + SINK_WALL_THICKNESS + gap, 0.0, 0.0])
+        above_rim_lip = c + np.array([r[0] + 0.5 * SINK_WALL_THICKNESS, 0.0, 0.05])
+        clr, clr_n = self.surface.body_clearance_and_normal(np.stack([in_cavity, in_wall, exterior, above_rim_lip]))
+        self.assertAlmostEqual(float(clr[0]), st, places=10)
+        np.testing.assert_allclose(clr_n[0], [0.0, 0.0, 1.0], atol=1e-10)
+        self.assertAlmostEqual(float(clr[1]), -0.25 * SINK_WALL_THICKNESS, places=10)
+        np.testing.assert_allclose(clr_n[1], [0.0, 0.0, 1.0], atol=1e-10)
+        self.assertAlmostEqual(float(clr[2]), gap, places=10)
+        np.testing.assert_allclose(clr_n[2], [-1.0, 0.0, 0.0], atol=1e-10)
+        self.assertAlmostEqual(float(clr[3]), 0.05, places=10)
+        np.testing.assert_allclose(clr_n[3], [0.0, 0.0, 1.0], atol=1e-10)
+
+    def test_clearance_over_the_opening_of_a_shallow_basin_matches_brute_force(self) -> None:
+        shallow = SinkSurface(
+            center=[0.5, 0.0, 0.4],
+            radii=[0.30, 0.25, 0.06],
+            exponent=3.0,
+            rim_margin=0.0,
+            standoff_distance=0.03,
+            surface_tolerance=0.005,
+            max_tilt_angle=0.15,
+            sphere_margin=0.005,
+        )
+        rng = np.random.default_rng(3)
+        u_xy = rng.uniform(-0.7, 0.7, size=(200, 2))
+        points = np.column_stack(
+            [shallow.center[:2] + u_xy * shallow.radii[:2], shallow.center[2] + rng.uniform(0.005, 0.06, 200)]
+        )
+        brute = _basin_brute_force_distance(shallow, points)
+
+        clearance, normals = shallow.body_clearance_and_normal(points)
+        np.testing.assert_allclose(clearance, brute, atol=2e-3)
+        self.assertTrue(np.all(clearance <= brute + 1e-9))
+        np.testing.assert_allclose(np.linalg.norm(normals, axis=-1), 1.0, atol=1e-12)
+
+    def test_interior_distance_matches_brute_force_nearest_basin_point(self) -> None:
+        assert isinstance(self.surface, SinkSurface)
+        c, r = self.surface.center, self.surface.radii
+        points = c + np.random.default_rng(4).uniform(-1.0, 1.0, size=(20000, 3)) * r
+        points[:, 2] = np.minimum(points[:, 2], c[2])
+        inside = np.sum(np.abs((points - c) / r) ** self.surface.exponent, axis=-1) < 1.0
+        points = points[inside][:3000]
+        brute = _basin_brute_force_distance(self.surface, points)
+        distances, _ = self.surface.signed_distance_and_normal(points)
+        self.assertLess(float(np.max(distances - brute)), 0.01)
+        near = brute < 0.5 * float(np.min(r))
+        np.testing.assert_allclose(distances[near], brute[near], atol=1e-3)
+
+    def test_equality_and_lateral_jacobians_match_finite_differences(self) -> None:
+        simulator = FrankaSystem(_sink_config())
+        assert isinstance(simulator.surface, SinkSurface)
+        q_off = sample_initial_state(simulator, 0)[: simulator.n].copy()
+        q_off[0] += 0.03
+        q_off[3] -= 0.02
+        q_batch = q_off[None]
+
+        positions, rotations, pos_jac, z_jac = simulator.tcp_kinematics_along(q_batch)
+        h_np, j_h = simulator.surface.equality_constraint_and_jacobian(positions, rotations, pos_jac, z_jac)
+        h_pt, j_pt = simulator.surface.equality_constraint_and_jacobian(
+            torch.tensor(positions, dtype=torch.float64),
+            torch.tensor(rotations, dtype=torch.float64),
+            torch.tensor(pos_jac, dtype=torch.float64),
+            torch.tensor(z_jac, dtype=torch.float64),
+            xp=torch,
+        )
+        np.testing.assert_allclose(h_pt.numpy(), h_np, atol=1e-12)
+        np.testing.assert_allclose(j_pt.numpy(), j_h, atol=1e-12)
+
+        A_lat, lb_lat, ub_lat = simulator.surface.lateral_constraints(positions, pos_jac, q_batch)
+        self.assertEqual(simulator.surface.num_lateral_constraints, 1)
+        self.assertEqual(A_lat.shape, (1, 1, simulator.n))
+        self.assertTrue(np.all(np.isneginf(lb_lat)))
+
+        eps = 1e-6
+        fd_h = np.zeros((3, simulator.n))
+        fd_lat = np.zeros(simulator.n)
+        for joint in range(simulator.n):
+            dq = np.zeros(simulator.n)
+            dq[joint] = eps
+            p_p, r_p, jp_p, jz_p = simulator.tcp_kinematics_along((q_off + dq)[None])
+            p_m, r_m, jp_m, jz_m = simulator.tcp_kinematics_along((q_off - dq)[None])
+            h_p, _ = simulator.surface.equality_constraint_and_jacobian(p_p, r_p, jp_p, jz_p)
+            h_m, _ = simulator.surface.equality_constraint_and_jacobian(p_m, r_m, jp_m, jz_m)
+            fd_h[:, joint] = (h_p[0] - h_m[0]) / (2.0 * eps)
+            fd_lat[joint] = (p_p[0, 2] - p_m[0, 2]) / (2.0 * eps)
+        np.testing.assert_allclose(j_h[0], fd_h, atol=1e-6)
+        np.testing.assert_allclose(A_lat[0, 0], fd_lat, atol=1e-6)
+        z_max = simulator.surface.center[2] - simulator.surface.rim_margin
+        np.testing.assert_allclose(float(ub_lat[0, 0] - A_lat[0, 0] @ q_off), z_max - float(positions[0, 2]), atol=1e-12)
+
+    def test_pose_sampling_and_interpolation_stay_on_standoff_basin(self) -> None:
+        assert isinstance(self.surface, SinkSurface)
+        rng = np.random.default_rng(17)
+        p0, R0 = self.surface.sample_pose(rng)
+        p1, R1 = self.surface.sample_pose(rng)
+        positions, rotations = self.surface.interpolate_poses(p0, R0, p1, R1, spacing=0.03)
+        pos_errs, tilt_errs = self.surface.tcp_surface_errors(positions, rotations)
+        np.testing.assert_allclose(positions[0], p0, atol=1e-10)
+        np.testing.assert_allclose(positions[-1], p1, atol=1e-10)
+        np.testing.assert_allclose(rotations[0], R0, atol=1e-10)
+        np.testing.assert_allclose(rotations[-1], R1, atol=1e-10)
+        np.testing.assert_allclose(pos_errs, 0.0, atol=1e-10)
+        np.testing.assert_allclose(tilt_errs, 0.0, atol=1e-6)
+        self.assertTrue(self.surface.in_bounds(positions).all())
+
+
+class SinkSurfaceValidationTests(unittest.TestCase):
+    def _base(self) -> dict:
+        return {
+            "type": "sink",
+            "center": [0.54, 0.0, 0.43],
+            "radii": [0.23, 0.32, 0.22],
+        }
+
+    def test_accepts_valid_and_rejects_invalid_sink_configs(self) -> None:
+        validated = SurfaceFactory.validate_config(self._base())
+        self.assertEqual(validated["type"], "sink")
+        self.assertAlmostEqual(validated["exponent"], 4.0)
+        self.assertAlmostEqual(validated["rim_margin"], 0.04)
+
+        bad_configs = [
+            {**self._base(), "radii": [0.23, 0.0, 0.22]},
+            {**self._base(), "radii": [0.23, -0.1, 0.22]},
+            {**self._base(), "exponent": 1.5},
+            {**self._base(), "rim_margin": -0.01},
+            {**self._base(), "rim_margin": 0.22},
+            {**self._base(), "standoff_distance": 0.22},
+            {**self._base(), "unknown_key": 1.0},
+            {"type": "sink", "center": [0.54, 0.0, 0.43]},
+        ]
+        for cfg in bad_configs:
+            with self.subTest(cfg=cfg), self.assertRaises(ConfigurationError):
+                SurfaceFactory.validate_config(cfg)
+
+
+class SinkSurfacePlannerTests(unittest.TestCase):
+    def test_surface_planner_reaches_goals_in_sink_avoiding_faucet_and_basin(self) -> None:
+        config = _sink_config()
+        simulator = FrankaSystem(config)
+        projection = ProjectionConfig.from_mapping(config)
+        planner = PathTrackingExpert(
+            simulator, ExpertConfig.from_mapping(config), projection, SurfacePathGenerator(simulator)
+        )
+        assert isinstance(simulator.surface, SinkSurface)
+        self.assertGreater(len(simulator.collision.obstacles), 0)
+
+        solved = 0
+        for seed in (0, 3, 5, 6, 7):
+            initial = sample_initial_state(simulator, seed)
+            state = simulator.reset(initial)
+            planner.reset()
+            try:
+                first_plan = planner.plan(simulator.observe(state))
+            except (PlannerSolveError, TrajectoryError):
+                continue
+            termination = RolloutTerminationTracker(simulator)
+            states = [state.copy()]
+            action = first_plan.actions[0]
+            for step in range(150):
+                if step > 0:
+                    plan = planner.plan(simulator.observe(state))
+                    np.testing.assert_allclose(
+                        plan.positions, simulator.rollout_positions(state, plan.actions)[1:], atol=1e-5
+                    )
+                    action = plan.actions[0]
+                state = simulator.step(state, action)
+                states.append(state.copy())
+                self.assertFalse(simulator.collides(state))
+                if termination.update(state):
+                    break
+            self.assertTrue(simulator.is_done(state))
+            pos_errs, tilt_errs = simulator.surface_errors_along(np.asarray(states)[:, : simulator.n])
+            self.assertLessEqual(float(pos_errs.max()), simulator.surface.surface_tolerance + SLACK_TOLERANCE)
+            self.assertLessEqual(
+                float(tilt_errs.max()), simulator.surface.max_tilt_angle + SLACK_TOLERANCE / TILT_CONSTRAINT_SCALE
+            )
+            solved += 1
+        self.assertGreaterEqual(solved, 3)
 
 
 if __name__ == "__main__":

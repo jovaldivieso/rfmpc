@@ -1,6 +1,6 @@
-# flow-mpc-examples
+# rfmpc
 
-Imitation learning of an OMPL + time-optimal-trajectory-generation expert on the Franka FR3 arm with flow-matching policies over chunks of joint positions (`flow`, `safeflow`), trained with DAgger.
+**Riemannian Flow Matching Model Predictive Control (RFMPC)** — imitation learning of OMPL and surface-constrained time-optimal trajectory generation experts on the Franka FR3 arm with Euclidean and Riemannian flow-matching policies over chunks of joint positions (`flow`, `maniflow`, `safeflow`, `safemaniflow`), trained with DAgger.
 
 The system is the 7-joint FR3 arm (the gripper is fixed geometry), modelled as a kinematic triple integrator per joint (jerk as the plant's input) with the TCP pose as the goal. The policy outputs joint positions, like SafeFlowMPC: a safety projection (or, without one, a tracking within the limits) turns them into the jerks. It is conditioned directly on the goal pose as seen from the end effector, where the arm's body is and the history of its last positions, with no observation encoder and no velocity or acceleration.
 
@@ -49,7 +49,7 @@ Both systems inherit from the abstract `TripleIntegratorBase` (`systems/triple_i
 ## Core file structure
 
 ```text
-flow-mpc-examples/
+rfmpc/
 ├── systems/
 │   ├── system_simulator.py             # SystemSimulator: the plant, goal, observations and the policy's view of them
 │   ├── plant_limits.py                 # PlantLimits: dimension and kinematic box limits dataclass
@@ -77,6 +77,7 @@ flow-mpc-examples/
 │   └── manifolds/                      # Surface manifold geometries and factory
 │       ├── surface_model.py            # SurfaceModel base geometry and Weingarten curvature residual/Jacobian logic
 │       ├── plane_surface.py            # PlaneSurface: rectangular planar patch geometry and geodesic interpolation
+│       ├── sink_surface.py             # SinkSurface: concave open-top superellipsoid basin geometry and shell clearance
 │       ├── sphere_surface.py           # SphereSurface: sphere/spherical cap geometry, parallel-transport basis, SLERP
 │       └── surface_factory.py          # SurfaceFactory: registry and validator for surface manifold models
 ├── planning/
@@ -116,7 +117,7 @@ flow-mpc-examples/
 │   ├── dagger/                         # One public class per file, with the settings, records and helpers only it uses: DaggerConfig, DaggerTrainer, DatasetRepository, CheckpointStore, DatasetCoverage (CoverageMetrics), SafePairs, PooledPairs, RolloutPool (RolloutWorker, RolloutWorkerSpec, RunnerSettings), RolloutCollector (CollectionSettings, CollectionEpisode, CollectionAttemptResult), RolloutEvaluator (EvaluationSettings, EvalEpisodeResult), EpisodeSurfaceStats (SurfaceEvalMetrics), DaggerEvalMetrics, EpisodeStarts, plus function modules (collection with CollectionTally, evaluation, round_summary with RoundTiming, policy_action, utils)
 │   └── train_dagger.py                 # CLI: parses args, builds DaggerConfig, runs DaggerTrainer
 ├── scripts/
-│   ├── config/                         # Expert configs (free space, obstacles, table, window/sphere wipe)
+│   ├── config/                         # Expert configs (free space, obstacles, table, window/sphere/sink wipe)
 │   ├── evaluate_policy.py              # Expert vs policy rollouts and metrics
 │   ├── analyze_failures.py             # Evaluation replay and failure-mode diagnostics
 │   ├── meshcat_expert.py               # Expert check before DAgger: random rollouts, statistics, Meshcat playback

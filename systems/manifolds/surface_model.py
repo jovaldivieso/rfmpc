@@ -203,10 +203,15 @@ class SurfaceModel(ABC):
         tilt_angles = np.arccos(cos_tilt)
         return pos_errors, tilt_angles
 
+    def body_clearance_and_normal(self, sphere_centers: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Clearance ``(...,)`` and outward push normal ``(..., 3)`` of the arm's spheres in the projection's rows; the
+        penetration check (``body_clearances``) reads it unless a surface refines it."""
+        return self.signed_distance_and_normal(sphere_centers)
+
     def body_clearances(self, sphere_centers: np.ndarray) -> np.ndarray:
         """Distance ``(...,)`` from each sphere center to the surface body (negative behind it)."""
-        distances, _ = self.signed_distance_and_normal(sphere_centers)
-        return distances
+        clearances, _ = self.body_clearance_and_normal(sphere_centers)
+        return clearances
 
     def penetrating_rows(self, sphere_centers: np.ndarray, sphere_radii: np.ndarray) -> np.ndarray:
         """For each of the H rows of ``sphere_centers`` (H, S, 3), whether a sphere of ``sphere_radii`` (S,) penetrates

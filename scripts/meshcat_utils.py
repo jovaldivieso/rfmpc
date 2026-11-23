@@ -196,6 +196,49 @@ def draw_surface(viz, surface) -> None:
                     tube_geometry(arc[:-1], arc[1:], 0.0015),
                     g.MeshBasicMaterial(color=0x40E0FF),
                 )
+    elif spec["type"] == "sink":
+        n_lat, n_lon = 18, 48
+        thetas = np.linspace(0.0, 0.5 * np.pi, n_lat)
+        phis = np.linspace(0.0, 2.0 * np.pi, n_lon, endpoint=False)
+        tt, pp = np.meshgrid(thetas, phis, indexing="ij")
+        dirs = np.stack([np.sin(tt) * np.cos(pp), np.sin(tt) * np.sin(pp), -np.cos(tt)], axis=-1).reshape(-1, 3)
+        verts, _ = surface.surface_point_and_normal(dirs)
+        faces = []
+        for i in range(n_lat - 1):
+            for j in range(n_lon):
+                jn = (j + 1) % n_lon
+                a, b = i * n_lon + j, i * n_lon + jn
+                c, d = (i + 1) * n_lon + jn, (i + 1) * n_lon + j
+                faces.extend(([a, b, c], [a, c, d], [a, c, b], [a, d, c]))
+        viz.viewer["surface"]["bowl"].set_object(
+            g.TriangularMeshGeometry(verts, np.asarray(faces, dtype=np.int32)),
+            g.MeshLambertMaterial(color=0x60B8FF, opacity=0.35),
+        )
+
+        # Basin lip, the highest standoff ring the TCP may reach, and two standoff meridians through the floor.
+        horizontal = np.stack([np.cos(phis), np.sin(phis), np.zeros_like(phis)], axis=-1)
+        rim_pts, _ = surface.surface_point_and_normal(horizontal)
+        viz.viewer["surface"]["rim"].set_object(
+            tube_geometry(rim_pts, np.roll(rim_pts, -1, axis=0), 0.0025),
+            g.MeshBasicMaterial(color=0x3090E0),
+        )
+        standoff_rim, _ = surface.standoff_point_and_normal(
+            np.stack([surface.clamp_direction_to_rim(direction) for direction in horizontal])
+        )
+        viz.viewer["surface"]["standoff_rim"].set_object(
+            tube_geometry(standoff_rim, np.roll(standoff_rim, -1, axis=0), 0.002),
+            g.MeshBasicMaterial(color=0x40E0FF),
+        )
+        arc_t = np.linspace(-0.5 * np.pi, 0.5 * np.pi, 37)
+        for name, axis in (("meridian_x", np.array([1.0, 0.0, 0.0])), ("meridian_y", np.array([0.0, 1.0, 0.0]))):
+            m_dirs = np.sin(arc_t)[:, None] * axis[None, :] + np.cos(arc_t)[:, None] * np.array([[0.0, 0.0, -1.0]])
+            m_standoff, _ = surface.standoff_point_and_normal(m_dirs)
+            arc = m_standoff[surface.in_bounds(m_standoff, margin=1e-3)]
+            if len(arc) >= 2:
+                viz.viewer["surface"][name].set_object(
+                    tube_geometry(arc[:-1], arc[1:], 0.0015),
+                    g.MeshBasicMaterial(color=0x40E0FF),
+                )
 
 
 def draw_workspace_box(viz) -> None:
