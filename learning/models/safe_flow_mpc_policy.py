@@ -17,13 +17,13 @@ class SafeFlowMPCPolicy(ActionPolicy):
     """Wraps a ``FlowPolicy`` (Euclidean or Riemannian) with safety projection at every inference step (SafeFlowMPC).
 
     Loss and reset delegate to the inner ``FlowPolicy``. ``select_action`` integrates the flow over the chunk of
-    positions with ``FlowPolicy.integrate``: after every flow step (tangent-projected and retracted onto its manifold),
-    the proposal is guided toward the goal and projected onto the safe set by ``TrajectoryProjector``. When
-    ``projector.enforce_surface`` is False, the initial chunk and the guided proposals are retracted onto
-    ``inner_policy.manifold`` before the projection, so they stay on the surface the projector does not enforce.
+    positions with ``FlowPolicy.integrate``: after every flow step (tangent-projected and projected onto its manifold),
+    the proposal is guided toward the goal, projected onto ``inner_policy.manifold``, and projected onto the safe set
+    by ``TrajectoryProjector``.
 
     The integration starts from the previous tick's safe positions shifted forward by ``execution_horizon`` control
-    periods, or on the first tick from the safe projection nearest to the coasting arm.
+    periods (projected onto ``inner_policy.manifold``), or on the first tick from the safe projection nearest to the
+    coasting arm.
     """
 
     def __init__(self, inner_policy: FlowPolicy, projector: TrajectoryProjector) -> None:
@@ -45,9 +45,17 @@ class SafeFlowMPCPolicy(ActionPolicy):
         self.projector.reset()
 
     def compute_loss(
-        self, observation_dict: Mapping[str, torch.Tensor], positions: torch.Tensor, paths: torch.Tensor | None = None
+        self,
+        observation_dict: Mapping[str, torch.Tensor],
+        positions: torch.Tensor,
+        paths: torch.Tensor | None = None,
+        conditional_knots: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return self.inner_policy.compute_loss(observation_dict, positions, paths)
+        return self.inner_policy.compute_loss(observation_dict, positions, paths, conditional_knots)
+
+    @property
+    def requires_conditional_samples(self) -> bool:
+        return self.inner_policy.requires_conditional_samples
 
     def _initial_chunk(self, state: np.ndarray) -> np.ndarray:
         """The safe positions the flow integration starts from."""
@@ -82,9 +90,7 @@ class SafeFlowMPCPolicy(ActionPolicy):
         state = inner.state(observation_dict)
 
         def on_surface(positions: np.ndarray) -> np.ndarray:
-            if self.projector.enforce_surface:
-                return positions
-            return inner.manifold.retract_positions(positions, inner.velocity_net.action_scale)
+            return inner.manifold.project_positions(positions, inner.velocity_net.action_scale)
 
         def project(proposal: np.ndarray) -> CorrectionResult:
             projection = self.projector.project(state, on_surface(inner.guide(observation_dict, proposal)))

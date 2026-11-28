@@ -151,7 +151,7 @@ class PathLossTests(unittest.TestCase):
             if flow_times is None:
                 self.net.compute_loss(torch.zeros(4, COND_DIM), self.actions, paths)
             else:
-                with mock.patch.object(self.net._flow_time_distribution, "sample", return_value=1.0 - flow_times):
+                with mock.patch.object(self.net._flow_time_distribution, "sample", return_value=(1.0 - flow_times).unsqueeze(1)):
                     self.net.compute_loss(torch.zeros(4, COND_DIM), self.actions, paths)
         return shown[0][0], shown[0][1], targets[0]
 

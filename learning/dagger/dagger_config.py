@@ -58,7 +58,6 @@ class DaggerConfig:
     eval_tolerance_overrides: dict[str, float] | None = None
     num_workers: int = 1
     init_checkpoint: Path | None = None  # weights and optimizer state the run starts from
-    enforce_surface: bool = True
 
     def __post_init__(self) -> None:
         if self.dagger_iterations < 0:

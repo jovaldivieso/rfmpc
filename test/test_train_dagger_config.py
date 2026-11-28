@@ -621,14 +621,16 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
                     self.assertEqual(value.device.type, "cpu")
                     torch.testing.assert_close(value, expected[name].cpu())
 
-    def _batch(self, size: int, fill, paths: torch.Tensor | None = None) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor | None]:
-        """An (observations, positions, paths) batch as the dataset loader yields it; no paths means Gaussian noise."""
+    def _batch(
+        self, size: int, fill, paths: torch.Tensor | None = None
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor | None, None]:
+        """An (observations, positions, paths, conditional) batch as the dataset loader yields it; no paths means Gaussian noise."""
         observations = {
             "observation.environment_state": fill(size, 81),
             "observation.state": fill(size, 21),
             "observation.history": fill(size, self.HISTORY_LENGTH * 7),
         }
-        return observations, fill(size, self.PREDICTION_HORIZON, 7), paths
+        return observations, fill(size, self.PREDICTION_HORIZON, 7), paths, None
 
     def _saved_checkpoint(self) -> tuple[DaggerTrainer, Path]:
         """A trainer that has taken optimizer steps, and the checkpoint it saved."""
@@ -787,12 +789,12 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             trainer.train_on_aggregate("retrain", 3, 1.0)
 
-        collate.assert_called_once_with(self.PREDICTION_HORIZON, pairs)
+        collate.assert_called_once_with(self.PREDICTION_HORIZON, pairs, None)
 
     def test_a_safeflow_round_without_any_frame_with_a_path_is_rejected(self) -> None:
         trainer = self._setup_trainer("safeflow", flow_config=FlowConfig(num_inference_steps=2, history_length=self.HISTORY_LENGTH))
 
-        with self.assertRaisesRegex(RuntimeError, "No frame of the dataset has a safe path"):
+        with self.assertRaisesRegex(RuntimeError, "No valid frame of the dataset"):
             self._train_safeflow_round(trainer, [False, False])
 
     def test_a_finished_round_reports_the_time_since_it_started(self) -> None:
@@ -861,7 +863,7 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
                     {
                         "iteration", "model_state_dict", "ema_model_state_dict", "optimizer_state_dict",
                         "cond_dim", "action_dim", "prediction_horizon", "history_length", "execution_horizon", "unet",
-                        "obs_feature_names", "policy_type", "enforce_surface", "flow_config",
+                        "obs_feature_names", "policy_type", "flow_config",
                     },
                 )
                 self.assertEqual(checkpoint["iteration"], 2)
@@ -978,12 +980,10 @@ class _FakePooledPairs(_FakeSafeSource):
         workers: int,
         *,
         reuse_safe_targets: bool = False,
-        enforce_surface: bool = True,
     ) -> None:
         super().__init__(horizon, 2)
         self.workers = workers
         self.reuse_safe_targets = reuse_safe_targets
-        self.enforce_surface = enforce_surface
         _FakePooledPairs.instances.append(self)
 
     def __enter__(self) -> _FakePooledPairs:
@@ -1154,20 +1154,6 @@ class DaggerTrainerSafePairsTests(unittest.TestCase):
                 safe_cls.return_value = _FakeSafeSource(self.HORIZON, self.ACTION_DIM)
                 self._pairs(trainer, 2)
             self.assertEqual(safe_cls.call_args.kwargs["reuse_safe_targets"], expected)
-
-    def test_enforce_surface_flag_forwarded_to_safe_source_and_pooled_pairs(self) -> None:
-        trainer_serial, _ = self._trainer(num_workers=1, enforce_surface=False)
-        trainer_serial._safe_source = None
-        with mock.patch("learning.dagger.dagger_trainer.SafeSource") as safe_cls:
-            safe_cls.return_value = _FakeSafeSource(self.HORIZON, self.ACTION_DIM)
-            self._pairs(trainer_serial, 2)
-        self.assertFalse(safe_cls.call_args.kwargs["enforce_surface"])
-
-        trainer_pool, _ = self._trainer(num_workers=4, enforce_surface=False)
-        _FakePooledPairs.instances.clear()
-        with mock.patch("learning.dagger.dagger_trainer.PooledPairs", _FakePooledPairs):
-            self._pairs(trainer_pool, _FakePooledPairs.CHUNK + 1)
-        self.assertFalse(_FakePooledPairs.instances[0].enforce_surface)
 
     def test_round_zero_offline_training_records_finite_train_loss(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

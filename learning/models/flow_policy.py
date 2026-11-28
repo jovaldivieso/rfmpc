@@ -33,8 +33,8 @@ class FlowPolicy(ActionPolicy):
     (``SurfaceConstraintManifold``) via the injected ``manifold`` (Chen & Lipman, 2023, Sec. 3.2). Non-persistent
     manifold buffers ensure ``flow`` and ``maniflow`` share identical ``state_dict()`` parameter keys.
 
-    Every Euler step of inference projects the velocity onto ``T_x M``, retracts onto ``M``, and moves the proposal toward
-    the goal pose (``guidance``), retracted again (identities in Euclidean space). The jerks that execute it come from
+    Every Euler step of inference projects the velocity onto ``T_x M``, projects the point onto ``M`` (App. H), and moves
+    the proposal toward the goal pose (``guidance``), projected again (identities in Euclidean space). The jerks that execute it come from
     ``tracker``; the inner policy of a safe flow policy has no tracker (``None``).
     """
 
@@ -71,12 +71,25 @@ class FlowPolicy(ActionPolicy):
         )
 
     def compute_loss(
-        self, observation_dict: Mapping[str, torch.Tensor], positions: torch.Tensor, paths: torch.Tensor | None = None
+        self,
+        observation_dict: Mapping[str, torch.Tensor],
+        positions: torch.Tensor,
+        paths: torch.Tensor | None = None,
+        conditional_knots: torch.Tensor | None = None,
     ) -> torch.Tensor:
         anchor_q = self._joint_positions(observation_dict).to(device=positions.device, dtype=positions.dtype)
         return self.velocity_net.compute_loss(
-            observation_features(observation_dict), positions, paths, manifold=self.manifold, anchor_q=anchor_q
+            observation_features(observation_dict),
+            positions,
+            paths,
+            manifold=self.manifold,
+            anchor_q=anchor_q,
+            conditional_knots=conditional_knots,
         )
+
+    @property
+    def requires_conditional_samples(self) -> bool:
+        return not self.manifold.simulation_free
 
     def _joint_positions(self, observation_dict: Mapping[str, torch.Tensor]) -> torch.Tensor:
         return observation_dict["observation.state"][:, : self.velocity_net.action_dim]
@@ -144,7 +157,7 @@ class FlowPolicy(ActionPolicy):
         for step in range(net.num_inference_steps):
             t = torch.full((1,), step * dt, device=obs_cond.device, dtype=obs_cond.dtype)
             velocity = net.predict_velocity(x.flatten(1), obs_cond, t).view_as(x)
-            x_step = self.manifold.retract(x + dt * self.manifold.project_tangent(x, velocity, scale_t), scale_t)
+            x_step = self.manifold.project(x + dt * self.manifold.project_tangent(x, velocity, scale_t), scale_t)
             corrected = correct(x_step[0].detach().cpu().numpy() * scale_np)
             if isinstance(corrected, CorrectionResult):
                 last_actions = corrected.actions
@@ -160,7 +173,7 @@ class FlowPolicy(ActionPolicy):
             )
 
         def guided(proposal: np.ndarray) -> np.ndarray:
-            return self.manifold.retract_positions(self.guide(observation_dict, proposal), self.velocity_net.action_scale)
+            return self.manifold.project_positions(self.guide(observation_dict, proposal), self.velocity_net.action_scale)
 
         positions = self.integrate(observation_dict, guided).positions
         self.tracker.begin_tick()

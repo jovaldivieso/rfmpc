@@ -419,20 +419,20 @@ class SafeSourceCutLineTests(unittest.TestCase):
 
         self.assertIsNone(self._path_with_failing_filter(failure))
 
-    def test_enforce_surface_false_allows_off_surface_chunk_while_blocking_body_penetration(self) -> None:
+    def test_surface_safe_source_allows_off_surface_chunk_while_blocking_body_penetration(self) -> None:
         from planning.config import load_and_validate_system_config
 
         wipe_cfg = load_and_validate_system_config(os.path.join(PROJECT_ROOT, "scripts", "config", "franka_window_wipe_config.yaml"))
         surf_sim = FrankaSystem(wipe_cfg)
         assert surf_sim.surface is not None
         surf_horizon = 16
-        source = SafeSource(surf_sim, ProjectionConfig.from_mapping(wipe_cfg), surf_horizon, seed=0, enforce_surface=False)
+        source = SafeSource(surf_sim, ProjectionConfig.from_mapping(wipe_cfg), surf_horizon, seed=0)
         q0 = rest_state(surf_sim)[: surf_sim.n]
         tcp0, _, jp0, _ = surf_sim.tcp_kinematics_along(q0[None])
         _, n0 = surf_sim.surface.signed_distance_and_normal(tcp0[0])
         dq_away = np.linalg.lstsq(jp0[0], n0, rcond=None)[0]
         dq_away /= max(float(np.linalg.norm(dq_away)), 1e-6)
-        # Chunk floating in free air well off the glass is accepted when enforce_surface=False.
+        # Chunk floating in free air well off the glass is accepted by the safety-only projector.
         off_surface = np.tile(q0, (surf_horizon, 1)) + np.linspace(0.05, 0.25, surf_horizon)[:, None] * dq_away[None, :]
         self.assertTrue(source._is_trajectory_within_safety_tolerance(off_surface))
         # A chunk whose TCP or arm spheres penetrate the glass is still rejected.
@@ -460,7 +460,7 @@ class SafePairsTests(unittest.TestCase):
         """The loader of a dataset of ``total`` frames: the states and labels of the frames from ``start`` on."""
         return lambda start: (np.zeros((total - start, 4)), np.zeros((total - start, HORIZON, 3)))
 
-    META = {"enforce_surface": True, "seed": 7}
+    META = {"seed": 7}
 
     def test_a_new_folder_has_no_paths(self) -> None:
         pairs = SafePairs(self.root, HORIZON, self.N, metadata=self.META)
@@ -516,13 +516,13 @@ class SafePairsTests(unittest.TestCase):
             SafePairs(self.root, HORIZON, self.N + 1, metadata=self.META)
 
     def test_metadata_mismatch_raises_and_matching_reloads(self) -> None:
-        meta = {"enforce_surface": True, "seed": 7}
+        meta = {"seed": 7}
         SafePairs(self.root, HORIZON, self.N, metadata=meta).update(2, self._load_of(2), self._paths_of)
 
         reloaded = SafePairs(self.root, HORIZON, self.N, metadata=meta)
         self.assertEqual(len(reloaded), 2)
         with self.assertRaises(ValueError):
-            SafePairs(self.root, HORIZON, self.N, metadata={"enforce_surface": False, "seed": 7})
+            SafePairs(self.root, HORIZON, self.N, metadata={"seed": 8})
 
 
 class PooledPairsTests(unittest.TestCase):

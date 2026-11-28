@@ -15,7 +15,6 @@ from learning.config_loaders import (
     default_dataset_root,
     default_repo_id,
     load_dagger_training_config,
-    load_enforce_surface,
     load_execution_horizon,
     load_flow_config,
     load_policy_type,
@@ -207,15 +206,6 @@ class LoadModelSectionTests(unittest.TestCase):
         for value in ("0", "-1", "11", "2.5", "true"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 load_execution_horizon(self._write(f"execution_horizon: {value}"), 10)
-
-    def test_enforce_surface_defaults_to_true_and_rejects_non_booleans(self) -> None:
-        self.assertTrue(load_enforce_surface(None))
-        self.assertTrue(load_enforce_surface(self._write("policy_type: safemaniflow")))
-        self.assertTrue(load_enforce_surface(self._write("enforce_surface: true")))
-        self.assertFalse(load_enforce_surface(self._write("enforce_surface: false")))
-        for value in ("1", '"false"', "[]"):
-            with self.subTest(value=value), self.assertRaises(ValueError):
-                load_enforce_surface(self._write(f"enforce_surface: {value}"))
 
 
 class DefaultPathHelperTests(unittest.TestCase):

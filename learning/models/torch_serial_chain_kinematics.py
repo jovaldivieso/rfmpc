@@ -10,26 +10,6 @@ from torch import nn
 _AXIS_INDEX = {"X": 0, "Y": 1, "Z": 2}
 
 
-def _axis_rotation_batch(axis: int, theta: torch.Tensor) -> torch.Tensor:
-    """Batched homogeneous ``4x4`` rotation matrices about coordinate axis ``0`` (X), ``1`` (Y), or ``2`` (Z)."""
-    c, s = torch.cos(theta), torch.sin(theta)
-    out = torch.zeros((*theta.shape, 4, 4), dtype=theta.dtype, device=theta.device)
-    out[..., 3, 3] = 1.0
-    if axis == 0:
-        out[..., 0, 0] = 1.0
-        out[..., 1, 1], out[..., 1, 2] = c, -s
-        out[..., 2, 1], out[..., 2, 2] = s, c
-    elif axis == 1:
-        out[..., 1, 1] = 1.0
-        out[..., 0, 0], out[..., 0, 2] = c, s
-        out[..., 2, 0], out[..., 2, 2] = -s, c
-    else:
-        out[..., 2, 2] = 1.0
-        out[..., 0, 0], out[..., 0, 1] = c, -s
-        out[..., 1, 0], out[..., 1, 1] = s, c
-    return out
-
-
 class TorchSerialChainKinematics(nn.Module):
     """Differentiable batched forward kinematics and geometric TCP Jacobians from a Pinocchio serial chain."""
 
@@ -56,6 +36,18 @@ class TorchSerialChainKinematics(nn.Module):
         self._idx_q: tuple[int, ...] = tuple(idx_q_list)
         self._joint_transforms_f64 = np.stack(joint_transforms)
         self._tcp_transform_f64 = frame.placement.homogeneous.astype(np.float64)
+        jt_f64 = torch.as_tensor(self._joint_transforms_f64, dtype=torch.float64)
+        tcp_f64 = torch.as_tensor(self._tcp_transform_f64, dtype=torch.float64)
+        self._joint_rotations_f64 = jt_f64[:, :3, :3].contiguous()
+        self._joint_translations_f64 = jt_f64[:, :3, 3].contiguous()
+        self._tcp_rotation_f64 = tcp_f64[:3, :3].contiguous()
+        self._tcp_translation_f64 = tcp_f64[:3, 3].contiguous()
+        jt_f32 = torch.as_tensor(self._joint_transforms_f64.astype(np.float32), dtype=torch.float32)
+        tcp_f32 = torch.as_tensor(self._tcp_transform_f64.astype(np.float32), dtype=torch.float32)
+        self._joint_rotations_f32 = jt_f32[:, :3, :3].contiguous()
+        self._joint_translations_f32 = jt_f32[:, :3, 3].contiguous()
+        self._tcp_rotation_f32 = tcp_f32[:3, :3].contiguous()
+        self._tcp_translation_f32 = tcp_f32[:3, 3].contiguous()
         self.register_buffer(
             "joint_transforms",
             torch.tensor(self._joint_transforms_f64.astype(np.float32), dtype=torch.float32),
@@ -71,24 +63,47 @@ class TorchSerialChainKinematics(nn.Module):
         """Return ``(positions (..., 3), rotations (..., 3, 3), pos_jacobians (..., 3, n), z_jacobians (..., 3, n))``."""
         dtype = q.dtype
         if dtype == torch.float64:
-            joint_transforms = torch.as_tensor(self._joint_transforms_f64, dtype=torch.float64, device=q.device)
-            tcp_transform = torch.as_tensor(self._tcp_transform_f64, dtype=torch.float64, device=q.device)
+            jt_r = self._joint_rotations_f64.to(device=q.device)
+            jt_t = self._joint_translations_f64.to(device=q.device)
+            tcp_r = self._tcp_rotation_f64.to(device=q.device)
+            tcp_t = self._tcp_translation_f64.to(device=q.device)
+        elif dtype == torch.float32 and q.device.type == "cpu":
+            jt_r = self._joint_rotations_f32
+            jt_t = self._joint_translations_f32
+            tcp_r = self._tcp_rotation_f32
+            tcp_t = self._tcp_translation_f32
         else:
-            joint_transforms = self.joint_transforms.to(device=q.device, dtype=dtype)
-            tcp_transform = self.tcp_transform.to(device=q.device, dtype=dtype)
-        transform = torch.eye(4, dtype=dtype, device=q.device).expand(*q.shape[:-1], 4, 4)
+            jt = self.joint_transforms.to(device=q.device, dtype=dtype)
+            tcp = self.tcp_transform.to(device=q.device, dtype=dtype)
+            jt_r, jt_t, tcp_r, tcp_t = jt[:, :3, :3], jt[:, :3, 3], tcp[:3, :3], tcp[:3, 3]
+
+        batch_shape = q.shape[:-1]
+        rot = torch.eye(3, dtype=dtype, device=q.device).expand(*batch_shape, 3, 3)
+        pos = torch.zeros((*batch_shape, 3), dtype=dtype, device=q.device)
+        cos_q, sin_q = torch.cos(q), torch.sin(q)
 
         origins: list[torch.Tensor] = []
         axes: list[torch.Tensor] = []
         for idx, axis in enumerate(self._axes):
-            transform = transform @ joint_transforms[idx]
-            transform = transform @ _axis_rotation_batch(axis, q[..., self._idx_q[idx]])
-            origins.append(transform[..., :3, 3])
-            axes.append(transform[..., :3, axis])
+            pos = pos + torch.matmul(rot, jt_t[idx])
+            rot = torch.matmul(rot, jt_r[idx])
+            j_idx = self._idx_q[idx]
+            c = cos_q[..., j_idx].unsqueeze(-1)
+            s = sin_q[..., j_idx].unsqueeze(-1)
+            if axis == 0:
+                c1, c2 = rot[..., :, 1], rot[..., :, 2]
+                rot = torch.stack([rot[..., :, 0], c * c1 + s * c2, -s * c1 + c * c2], dim=-1)
+            elif axis == 1:
+                c0, c2 = rot[..., :, 0], rot[..., :, 2]
+                rot = torch.stack([c * c0 - s * c2, rot[..., :, 1], s * c0 + c * c2], dim=-1)
+            else:
+                c0, c1 = rot[..., :, 0], rot[..., :, 1]
+                rot = torch.stack([c * c0 + s * c1, -s * c0 + c * c1, rot[..., :, 2]], dim=-1)
+            origins.append(pos)
+            axes.append(rot[..., :, axis])
 
-        transform = transform @ tcp_transform
-        positions = transform[..., :3, 3]
-        rotations = transform[..., :3, :3]
+        positions = pos + torch.matmul(rot, tcp_t)
+        rotations = torch.matmul(rot, tcp_r)
         z_axis = rotations[..., :, 2]
 
         pos_jac = torch.stack([torch.linalg.cross(axes[j], positions - origins[j], dim=-1) for j in range(self.n)], dim=-1)

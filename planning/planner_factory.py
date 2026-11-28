@@ -7,6 +7,8 @@ from planning.ompl_planner import OmplPlanner
 from planning.path_tracking_expert import PathTrackingExpert
 from planning.planner import Planner
 from planning.projector.projection_config import ProjectionConfig
+from planning.projector.surface_trajectory_projector import SurfaceTrajectoryProjector
+from planning.projector.trajectory_projector import TrajectoryProjector
 from planning.surface_path_generator import SurfacePathGenerator
 from systems.triple_integrator_base import TripleIntegratorBase
 
@@ -16,22 +18,15 @@ PlannerBuilder = Callable[[TripleIntegratorBase, Mapping[str, Any]], Planner]
 def build_ompl_casadi_planner(simulator: TripleIntegratorBase, config: Mapping[str, Any]) -> Planner:
     """The expert that follows an OMPL RRT-Connect path timed by 3rd-order jerk-limited trajectory generation."""
     expert_cfg = ExpertConfig.from_mapping(config)
-    return PathTrackingExpert(
-        simulator,
-        expert_cfg,
-        ProjectionConfig.from_mapping(config),
-        OmplPlanner(simulator, expert_cfg),
-    )
+    tracker = TrajectoryProjector(simulator, ProjectionConfig.from_mapping(config), horizon=expert_cfg.horizon)
+    return PathTrackingExpert(simulator, expert_cfg, OmplPlanner(simulator, expert_cfg), tracker)
 
 
 def build_surface_planner(simulator: TripleIntegratorBase, config: Mapping[str, Any]) -> Planner:
     """The expert that follows a smooth surface-constrained wiping/painting path timed with 3rd-order jerk-limited path timing."""
-    return PathTrackingExpert(
-        simulator,
-        ExpertConfig.from_mapping(config),
-        ProjectionConfig.from_mapping(config),
-        SurfacePathGenerator(simulator),
-    )
+    expert_cfg = ExpertConfig.from_mapping(config)
+    tracker = SurfaceTrajectoryProjector(simulator, ProjectionConfig.from_mapping(config), horizon=expert_cfg.horizon)
+    return PathTrackingExpert(simulator, expert_cfg, SurfacePathGenerator(simulator), tracker)
 
 
 # The experts the config can choose (``expert``)

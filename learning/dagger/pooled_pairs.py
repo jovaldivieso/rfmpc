@@ -18,7 +18,6 @@ def _init_pair_worker(
     horizon: int,
     seed: int,
     reuse_safe_targets: bool = False,
-    enforce_surface: bool = True,
 ) -> None:
     global _worker_source
     _worker_source = SafeSource(
@@ -27,7 +26,6 @@ def _init_pair_worker(
         horizon,
         seed,
         reuse_safe_targets=reuse_safe_targets,
-        enforce_surface=enforce_surface,
     )
 
 
@@ -52,9 +50,8 @@ class PooledPairs:
         workers: int,
         *,
         reuse_safe_targets: bool = False,
-        enforce_surface: bool = True,
     ) -> None:
-        self._initargs = (dict(config), int(horizon), int(seed), bool(reuse_safe_targets), bool(enforce_surface))
+        self._initargs = (dict(config), int(horizon), int(seed), bool(reuse_safe_targets))
         self._workers = int(workers)
         self._pool: Any = None
 

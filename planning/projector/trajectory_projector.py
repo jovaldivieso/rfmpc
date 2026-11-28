@@ -5,11 +5,10 @@ import warnings
 import numpy as np
 
 from planning.planner_solve_error import PlannerSolveError
-from planning.projector.acados_kinematic_graph import SLACK_TOLERANCE, AcadosKinematicGraph
+from planning.projector.acados_kinematic_graph import AcadosKinematicGraph
 from planning.projector.graph_solution import GraphSolution
 from planning.projector.projection import Projection
 from planning.projector.projection_config import ProjectionConfig
-from planning.projector.surface_constraints import TILT_CONSTRAINT_SCALE
 from planning.projector.tracking_cost import TrackingCost
 from systems.triple_integrator_base import TripleIntegratorBase
 
@@ -30,11 +29,13 @@ class TrajectoryProjector:
     Problem (Direct Multiple Shooting, Horizon N = H)
     -------------------------------------------------
     State & Action           x_k = [q_k, v_k, a_k] (positions, velocities, accelerations), u_k = j_k (jerks).
-    Decision variables       X = [x_0 .. x_N] (nx, N + 1), U = [u_0 .. u_{N-1}] (nu, N), and (when obstacles are
-                             present) slack S = [s_1 .. s_N] (n_spheres, N), one per sphere shared by its free-space half-spaces.
+    Decision variables       X = [x_0 .. x_N] (nx, N + 1), U = [u_0 .. u_{N-1}] (nu, N), and (when obstacles or a
+                             surface are present) slack S = [s_1 .. s_N] (num_slacks, N), one per sphere shared by its
+                             free-space half-spaces plus one per arm sphere for surface clearance.
     Parameters               x_init, q_ref, and the linearized free-space half-spaces (A_coll, b_coll): at every node
                              the set of each bounding sphere around its last step of ``q_ref`` from x_init, linearized
-                             along ``q_ref`` (``SphereCollisionModel.linearized_sets``).
+                             along ``q_ref`` (``SphereCollisionModel.linearized_sets``), together with linearized
+                             arm-body surface clearances when a surface is attached.
 
     Cost                     min_{X, U, S}  sum_{k=1..N} ( ||q_k - q_ref,k||^2 + w_v ||v_k||^2 + w_a ||a_k||^2 )
                                             + w_u sum_{k=0..N-1} ||u_k||^2 + beta ||[v_N, a_N]||^2 + w_1 sum(S) + w_2 ||S||_F^2
@@ -46,14 +47,16 @@ class TrajectoryProjector:
                              x_{k+1} = A_d x_k + B_d u_k                 triple integrator (``sim.discrete_dynamics_matrices``)
                              -u_max <= u_k <= u_max                      action limits, k = 0 .. N-1
                              x_lower <= x_k <= x_upper                   position, velocity, acceleration limits, k = 1 .. N
-                             A_coll,k q_k + s_k >= b_coll,k,  s_k >= 0   linearized free-space half-spaces, k = 1 .. N
+                             A_coll,k q_k + s_k >= b_coll,k,  s_k >= 0   linearized free-space half-spaces and surface
+                                                                         sphere clearances, k = 1 .. N
 
     With ``safe=False`` the problem has neither the half-spaces nor the terminal rest: it is the tracking of the reference
     within the plant's limits alone, what a policy without safety filter executes its proposal with. Safe is on or off, with
-    nothing in between: a plan is safe when it is clear of the obstacles and comes to rest.
+    nothing in between: a plan is safe when it is clear of the obstacles and surface body and comes to rest.
 
     The task goal is not part of the problem: the projector never reads the goal of its ``simulator`` (only the dynamics,
-    the limits and the obstacles), so it can share the simulator of the rollout instead of holding a copy of its own.
+    the limits, the obstacles, and any surface geometry), so it can share the simulator of the rollout instead of holding
+    a copy of its own.
 
     Solver Choice (acados, SQP-RTI with HPIPM)
     ------------------------------------------
@@ -63,12 +66,10 @@ class TrajectoryProjector:
     structure of an optimal control problem, solved by acados with **HPIPM** (see ``AcadosKinematicGraph``).
 
     Every Euler step of a tick is one such solve to convergence, linearized along its own reference; on a system with a
-    surface the problem also holds the linearized TCP standoff, tilt and patch rows and the sphere clearances above the
-    surface. The rows are first-order, so a solution that still penetrates, leaves the surface, or has a slack above the
-    tolerance is linearized again around itself and solved again (once without a surface, up to ``SURFACE_SQP_PASSES``
-    times with one, ``AcadosKinematicGraph.solve``); if it is still rejected, the projection has
-    failed, as it does in SafeFlowMPC when the slack of its filter exceeds a tolerance (see above for what a failed
-    projection does).
+    surface the problem also holds the linearized arm-body sphere clearances above the surface. The rows are first-order,
+    so a solution that still penetrates or has a slack above the tolerance is linearized again around itself and solved
+    once more (``AcadosKinematicGraph.solve``); if it is still rejected, the projection has failed, as it does in
+    SafeFlowMPC when the slack of its filter exceeds a tolerance (see above for what a failed projection does).
 
     Initial guess strategy
     ----------------------
@@ -88,7 +89,6 @@ class TrajectoryProjector:
         horizon: int,
         safe: bool = True,
         tick_steps: int = 1,
-        enforce_surface: bool = True,
     ):
         if int(horizon) < 1:
             raise ValueError("'horizon' must be at least 1.")
@@ -97,7 +97,6 @@ class TrajectoryProjector:
         self.tick_steps = int(tick_steps)
         self.config = config
         self.safe = bool(safe)
-        self.enforce_surface = bool(self.safe and enforce_surface)
         self.sim = simulator
         self.tracked_horizon = self.N = int(horizon)
         self._graph: AcadosKinematicGraph = self._problem()
@@ -111,7 +110,7 @@ class TrajectoryProjector:
             config.velocity_weight, config.acceleration_weight, config.jerk_weight,
             config.terminal_velocity_weight if self.safe else 0.0,
         )
-        return AcadosKinematicGraph(self.sim, self.N, cost, with_obstacles=self.safe, enforce_surface=self.enforce_surface)
+        return AcadosKinematicGraph(self.sim, self.N, cost, with_obstacles=self.safe)
 
     def reset(self) -> None:
         """Signals the start of a new episode: nothing of the last one is reused."""
@@ -161,16 +160,8 @@ class TrajectoryProjector:
         collision_free = self.sim.collision.trajectory_is_collision_free(q_traj)
         if not (within_limits and collision_free):
             return None
-        if self.sim.surface is not None:
-            if self.enforce_surface:
-                if self.sim.surface_violated(
-                    q_traj,
-                    extra_pos_tol=SLACK_TOLERANCE,
-                    extra_tilt_tol=SLACK_TOLERANCE / TILT_CONSTRAINT_SCALE,
-                ):
-                    return None
-            elif self.sim.surface_body_penetrates(q_traj):
-                return None
+        if self.sim.surface is not None and self.sim.surface_body_penetrates(q_traj):
+            return None
         return states
 
     def _linearize(self, x0: np.ndarray, q_ref: np.ndarray) -> None:
@@ -178,12 +169,10 @@ class TrajectoryProjector:
         self._graph.update_collision_halfspaces(q_ref)
 
     def _solve(self) -> GraphSolution:
-        """The converged solution of the problem set, clear of obstacles and respecting any surface."""
+        """The converged solution of the problem set, clear of obstacles and surface bodies."""
         solution = self._graph.solve()
         if self.safe and solution.penetrates:
             raise RuntimeError("The projection penetrates an obstacle.")
-        if self.enforce_surface and solution.violates_surface:
-            raise RuntimeError("The projection leaves the surface.")
         return solution
 
     @staticmethod

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Sequence
 
 import torch
 from torch import nn
@@ -18,65 +17,16 @@ TIME_BETA_ALPHA = 1.5
 TIME_BETA_BETA = 1.0
 
 
-@dataclass(frozen=True)
-class ConditionalPathSample:
-    """Sampled conditional flow iterate ``x_t``, its target velocity, and the tangent projector at ``x_t``."""
-
-    x_t: torch.Tensor
-    target_velocity: torch.Tensor
-    projector: Callable[[torch.Tensor], torch.Tensor]
-
-
 def sample_flow_time(
     distribution: torch.distributions.Distribution,
-    batch_size: int,
+    shape: tuple[int, ...],
     device: torch.device,
     dtype: torch.dtype,
-    *,
-    clamp_eps: float = 0.0,
 ) -> torch.Tensor:
-    """Sample rectified flow times ``t = 1 - Beta(1.5, 1)`` on CPU and block-transfer to ``device``."""
+    """Sample rectified flow times ``t = 1 - Beta(1.5, 1)`` in ``[0, 1]`` on CPU and block-transfer to ``device``."""
     # Sampled on the CPU because the Dirichlet sampler behind Beta is not implemented on MPS; the copy must
     # block (never non_blocking=True) so temporary host memory is not freed before transfer completes.
-    t = 1.0 - distribution.sample((batch_size,)).to(device=device, dtype=dtype)
-    if clamp_eps > 0.0:
-        t = t.clamp(0.0, 1.0 - clamp_eps)
-    return t
-
-
-@torch.no_grad()
-def sample_conditional_path(
-    positions: torch.Tensor,
-    scale: torch.Tensor,
-    t: torch.Tensor,
-    manifold: EmbeddedManifold,
-    *,
-    paths: torch.Tensor | None = None,
-    anchor_q: torch.Tensor | None = None,
-) -> ConditionalPathSample:
-    """Sample ``(x_t, target_velocity)`` on ``manifold`` along the path from a base sample around ``anchor_q`` (the
-    first row of ``positions`` if None) to ``positions``, or along the piecewise linear ``paths`` (SafeFlowMPC Eq. 7)."""
-    batch_size = positions.shape[0]
-    if paths is not None:
-        path_points = paths / scale
-        segments = path_points.shape[1] - 1
-        position = t * segments
-        segment = position.floor().clamp(max=segments - 1).long()
-        along = (position - segment).view(batch_size, 1, 1)
-        rows = torch.arange(batch_size, device=positions.device)
-        start, end = path_points[rows, segment], path_points[rows, segment + 1]
-        x_t = manifold.retract((1.0 - along) * start + along * end, scale, iters=2)
-        projector = manifold.tangent_projector_at(x_t, scale)
-        return ConditionalPathSample(x_t=x_t, target_velocity=projector((end - start) * segments), projector=projector)
-
-    q_anchor = positions[:, 0, :] if anchor_q is None else anchor_q
-    x_0 = manifold.sample_base((q_anchor / scale).unsqueeze(1).expand_as(positions), scale)
-    x_1 = manifold.retract(positions / scale, scale, iters=3)
-    t_exp = t.view(batch_size, 1, 1)
-    x_t = manifold.retract(t_exp * x_1 + (1.0 - t_exp) * x_0, scale, iters=4)
-    projector = manifold.tangent_projector_at(x_t, scale)
-    target_velocity = manifold.conditional_velocity(x_0, x_t, x_1, t, scale, projector)
-    return ConditionalPathSample(x_t=x_t, target_velocity=target_velocity, projector=projector)
+    return 1.0 - distribution.sample(shape).to(device=device, dtype=dtype)
 
 
 class FlowVelocityNet(nn.Module):
@@ -171,27 +121,31 @@ class FlowVelocityNet(nn.Module):
         *,
         manifold: EmbeddedManifold | None = None,
         anchor_q: torch.Tensor | None = None,
+        conditional_knots: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Conditional flow-matching loss on ``manifold`` (Euclidean space if None).
+        """Conditional flow-matching loss along discrete geodesics on ``manifold`` (Euclidean space if None).
 
-        Without ``paths`` the chunks ``actions`` (B, H, action_dim) are learned from base samples of the manifold
-        (Gaussian noise in Euclidean space) around ``anchor_q`` toward the chunk. With ``paths`` (B, S + 1, H, action_dim),
-        the flow is learned along the piecewise linear interpolation of its S + 1 values (SafeFlowMPC Eq. 7). Predicted and
-        target velocities are compared in the tangent space at ``x_t``.
+        Geodesic knots come from ``conditional_knots (B, K + 1, H, action_dim)`` when given, else from
+        ``paths (B, S + 1, H, action_dim)`` via ``geodesic_knots_along_path``, else from base samples around
+        ``anchor_q`` toward ``actions``. At a fresh flow time ``t ~ 1 - Beta(1.5, 1)``, the predicted velocity in
+        ``T_{x_t} M`` is regressed against the geodesic velocity in ``T_{x_t}^{cone} M``.
         """
         active_manifold = _EUCLIDEAN_MANIFOLD if manifold is None else manifold
-        t = sample_flow_time(
-            self._flow_time_distribution,
-            actions.shape[0],
-            actions.device,
-            actions.dtype,
-            clamp_eps=active_manifold.flow_time_eps,
-        )
         scale = self.action_scale.to(device=actions.device, dtype=actions.dtype)
-        sample = sample_conditional_path(actions, scale, t, active_manifold, paths=paths, anchor_q=anchor_q)
-        pred_velocity = self.predict_velocity(sample.x_t.flatten(1), obs_cond, t)
-        pred_velocity = sample.projector(pred_velocity.view_as(sample.x_t)).flatten(1)
-        return F.mse_loss(pred_velocity, sample.target_velocity.flatten(1))
+        t = sample_flow_time(self._flow_time_distribution, (actions.shape[0], 1), actions.device, actions.dtype)[:, 0]
+        if conditional_knots is not None:
+            knots = conditional_knots
+        elif paths is not None:
+            knots = active_manifold.geodesic_knots_along_path(paths / scale, scale)
+        else:
+            q_anchor = actions[:, 0, :] if anchor_q is None else anchor_q
+            x_0 = active_manifold.sample_base((q_anchor / scale).unsqueeze(1).expand_as(actions), scale)
+            x_1 = active_manifold.project(actions / scale, scale)
+            knots = active_manifold.geodesic_knots(x_0, x_1, scale)
+        x_t, target_velocity, projector = active_manifold.evaluate_geodesic(knots, t, scale)
+        pred_velocity = self.predict_velocity(x_t.flatten(1), obs_cond, t)
+        pred_velocity = projector(pred_velocity.view_as(x_t)).flatten(1)
+        return F.mse_loss(pred_velocity, target_velocity.flatten(1))
 
     @staticmethod
     def require_one_system(obs_cond: torch.Tensor) -> None:

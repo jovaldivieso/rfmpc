@@ -20,4 +20,3 @@ class PolicySpec:
     unet_dim_mults: tuple[int, ...]
     num_inference_steps: int
     action_scale: tuple[float, ...]  # the positions are scaled by half the range of their joint, to the order of the unit-scale noise prior
-    enforce_surface: bool = True

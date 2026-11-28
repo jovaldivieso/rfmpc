@@ -127,11 +127,6 @@ def main() -> None:
     parser.add_argument("--device", choices=["cpu", "cuda", "mps"], default="cpu", help="device of the policy (default: %(default)s)")
     parser.add_argument("--show-collision-geometry", action="store_true", help="draw the bounding spheres the planners and the safety filter keep clear of the obstacles, on the robot")
     parser.add_argument("--show-workspace", action="store_true", help="draw the box of TCP positions the starts and goals are sampled in (Franka only)")
-    parser.add_argument(
-        "--no-projector-surface",
-        action="store_true",
-        help="disable TCP surface constraints in safe projectors (keep only obstacle/body-penetration safety)",
-    )
     parser.add_argument("--no-viewer", action="store_true", help="print the outcomes only")
     parser.add_argument("--speed", type=float, default=1.0, help="playback speed relative to real time (default: %(default)s)")
     args = parser.parse_args()
@@ -152,7 +147,6 @@ def main() -> None:
         config,
         device,
         policy_config=args.policy_config,
-        enforce_surface=False if args.no_projector_surface else None,
     )
     planner = PlannerFactory.create(config["expert"], dyn, config) if args.show_expert else None
     seeds = [int(s) for s in ast.literal_eval(args.seeds)]

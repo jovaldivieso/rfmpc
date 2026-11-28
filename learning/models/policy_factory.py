@@ -36,7 +36,6 @@ def build_policy_variant(
             proj_cfg,
             horizon=spec.prediction_horizon,
             tick_steps=spec.execution_horizon,
-            enforce_surface=spec.enforce_surface,
         )
         tracker: TrajectoryProjector | None = None
     else:

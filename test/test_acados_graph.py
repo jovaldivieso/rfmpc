@@ -220,12 +220,11 @@ class AcadosKinematicGraphTests(unittest.TestCase):
             mock.patch.object(graph, "_penetrates", side_effect=[False, True]),
             mock.patch.object(graph, "_solve_once", return_value=(worse_states, worse_actions, worse_slack)),
         ):
-            states, actions, slack, penetrates, violates = graph._refine_if_rejected(
+            states, actions, slack, penetrates = graph._refine_if_rejected(
                 baseline.states, baseline.actions, SLACK_TOLERANCE + 0.01, slack_tolerance=SLACK_TOLERANCE
             )
 
         self.assertFalse(penetrates)
-        self.assertFalse(violates)
         self.assertAlmostEqual(slack, SLACK_TOLERANCE + 0.01)
         np.testing.assert_allclose(actions, baseline.actions, atol=1e-12)
 

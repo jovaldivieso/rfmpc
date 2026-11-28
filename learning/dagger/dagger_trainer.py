@@ -16,6 +16,7 @@ from learning.models.exponential_moving_average import ExponentialMovingAverage
 from learning.models.policy_factory import PolicyFactory
 from learning.models.policy_spec import PolicySpec
 from learning.models.safe_source import SafeSource
+from learning.models.surface_constraint_manifold import build_manifold_for_system
 from planning.config import validate_system_config
 from planning.planner_factory import PlannerFactory
 from planning.projector.projection_config import ProjectionConfig
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
 
 from .checkpoint_store import CheckpointStore
 from .collection import collect_dagger_rollouts
+from .conditional_samples import ConditionalSamples, simulate_conditional_samples
 from .dataset_coverage import CoverageMetrics, DatasetCoverage
 from .dagger_config import DaggerConfig
 from .dagger_eval_metrics import DaggerEvalMetrics
@@ -37,6 +39,7 @@ from .dataset_repository import DatasetRepository
 from .episode_starts import EpisodeStarts
 from .evaluation import evaluate_policy_rollouts
 from .policy_action import build_policy_actions
+from .pooled_conditional_samples import PooledConditionalSamples
 from .pooled_pairs import PooledPairs
 from .round_summary import RoundTiming, append_round_summary
 from .rollout_pool import RolloutWorkerSpec
@@ -187,12 +190,14 @@ class DaggerTrainer:
                 except StopIteration:
                     iterator = iter(dataloader)
                     batch = next(iterator)
-                observations, actions, paths = batch
+                observations, actions, paths, conditional_knots = batch
                 observations = {key: value.to(self.device) for key, value in observations.items()}
                 actions = actions.to(self.device)
                 paths = paths.to(self.device) if paths is not None else None
+                if conditional_knots is not None and self.device.type != "mps":
+                    conditional_knots = conditional_knots.to(self.device)
                 self.optimizer.zero_grad()
-                loss = self.policy.compute_loss(observations, actions, paths)
+                loss = self.policy.compute_loss(observations, actions, paths, conditional_knots)
                 loss.backward()
                 self.optimizer.step()
                 scheduler.step()
@@ -213,12 +218,14 @@ class DaggerTrainer:
         repo = self._dataset_repo()
         dataset = repo.open_dataset()
         pairs = self._safe_pairs(dataset)
+        samples = self._conditional_samples(dataset, pairs)
         loader, num_training_frames = repo.build_train_loader(
             dataset,
             batch_size=self.cfg.batch_size,
             seed=self.cfg.seed + training_round,
             policy_type=self.cfg.policy_type,
             pairs=pairs,
+            samples=samples,
         )
         steps, approx = resolve_round_steps(
             num_training_frames,
@@ -239,12 +246,11 @@ class DaggerTrainer:
         if not self.policy.requires_safe_paths:
             return None
         assert self.simulator is not None and self.seeded_config is not None
-        enforce_surface = bool(self.cfg.enforce_surface)
         pairs = SafePairs(
             self.cfg.dataset_root,
             self.prediction_horizon,
             self.action_dim,
-            metadata={"enforce_surface": enforce_surface, "seed": int(self.cfg.seed)},
+            metadata={"seed": int(self.cfg.seed)},
         )
         repo = self._dataset_repo()
         load = lambda start: repo.load_state_action_slice(dataset, start)
@@ -258,7 +264,6 @@ class DaggerTrainer:
                 self.cfg.seed,
                 self.cfg.num_workers,
                 reuse_safe_targets=reuse_safe_targets,
-                enforce_surface=enforce_surface,
             ) as pairs_of:
                 pairs.update(len(dataset), load, pairs_of)
         else:
@@ -269,7 +274,6 @@ class DaggerTrainer:
                     self.prediction_horizon,
                     self.cfg.seed,
                     reuse_safe_targets=reuse_safe_targets,
-                    enforce_surface=enforce_surface,
                 )
             pairs.update(len(dataset), load, self._safe_source.paths)
         usable = float(np.isfinite(pairs.paths).reshape(len(pairs), -1).all(axis=1).mean())
@@ -278,6 +282,50 @@ class DaggerTrainer:
             f"{time.perf_counter() - started:.0f} s"
         )
         return pairs
+
+    def _conditional_samples(self, dataset: LeRobotDataset, pairs: SafePairs | None) -> ConditionalSamples | None:
+        """Simulate or resume the conditional samples of ``dataset`` when the policy's conditional paths are simulated."""
+        assert self.policy is not None and self.simulator is not None and self.seeded_config is not None
+        if not self.policy.requires_conditional_samples:
+            return None
+
+        samples = ConditionalSamples(
+            self.cfg.dataset_root,
+            self.prediction_horizon,
+            self.action_dim,
+            safe_paths=pairs is not None,
+            metadata={"seed": int(self.cfg.seed)},
+        )
+        repo = self._dataset_repo()
+        load = lambda start: repo.load_state_action_slice(dataset, start)
+        started, before = time.perf_counter(), len(samples)
+        paths_array = None if pairs is None else pairs.paths
+        if self.cfg.num_workers > 1 and len(dataset) - before > PooledConditionalSamples.TASK_CHUNK:
+            with PooledConditionalSamples(
+                self.seeded_config,
+                self.cfg.seed,
+                self.cfg.num_workers,
+                paths=paths_array,
+            ) as samples_of:
+                samples.update(len(dataset), load, samples_of)
+        else:
+            manifold = build_manifold_for_system(self.simulator)
+            action_scale = torch.as_tensor(self.simulator.position_scale, dtype=torch.float32)
+
+            def samples_of(states: np.ndarray, labels: np.ndarray, first_index: int) -> np.ndarray:
+                chunk_paths = None if paths_array is None else paths_array[first_index : first_index + len(states)]
+                return simulate_conditional_samples(
+                    manifold, action_scale, states, labels, chunk_paths, first_index, self.cfg.seed
+                )
+
+            samples.update(len(dataset), load, samples_of)
+
+        usable = float(np.isfinite(samples.knots).reshape(len(samples), -1).all(axis=1).mean())
+        print(
+            f"Conditional samples: {len(samples) - before} new frames, {len(samples)} in all ({100 * usable:.0f}% finite), "
+            f"{time.perf_counter() - started:.0f} s"
+        )
+        return samples
 
     def _policy_spec(self, policy_type: str) -> PolicySpec:
         assert self.simulator is not None
@@ -292,7 +340,6 @@ class DaggerTrainer:
             unet_dim_mults=tuple(self.cfg.unet.dim_mults),
             num_inference_steps=self.cfg.flow_config.num_inference_steps,
             action_scale=tuple(self.simulator.position_scale.tolist()),
-            enforce_surface=self.cfg.enforce_surface,
         )
 
     def _build_policy(
@@ -445,7 +492,6 @@ class DaggerTrainer:
             "unet": {"dim": self.cfg.unet.dim, "dim_mults": list(self.cfg.unet.dim_mults)},
             "obs_feature_names": self.obs_feature_names,
             "policy_type": self.cfg.policy_type,
-            "enforce_surface": bool(self.cfg.enforce_surface),
             "flow_config": {
                 "num_inference_steps": self.cfg.flow_config.num_inference_steps,
                 "action_scale": self.simulator.position_scale.tolist(),

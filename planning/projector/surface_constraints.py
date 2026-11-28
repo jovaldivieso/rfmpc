@@ -1,4 +1,4 @@
-"""Linearized surface-manifold and arm-body clearance constraints for ``AcadosKinematicGraph``."""
+"""Linearized TCP surface-manifold and arm-body clearance constraints for ``AcadosKinematicGraph``."""
 
 from __future__ import annotations
 
@@ -20,25 +20,65 @@ def num_tcp_slacks(surface: SurfaceModel) -> int:
     return 2 + (1 if surface.num_lateral_constraints > 0 else 0)
 
 
-def surface_slack_indices(surface: SurfaceModel, num_spheres: int, include_tcp: bool = True) -> np.ndarray:
-    """Local slack index for each row of ``linearize_surface_constraints``."""
-    if not include_tcp:
-        return np.arange(num_spheres, dtype=int)
-    indices = [0, 1, 1] + [2] * surface.num_lateral_constraints
-    offset = num_tcp_slacks(surface)
-    return np.concatenate([np.array(indices, dtype=int), offset + np.arange(num_spheres, dtype=int)])
+def tcp_slack_indices(surface: SurfaceModel) -> np.ndarray:
+    """Local slack index for each row of ``linearize_tcp_surface_constraints``."""
+    return np.array([0, 1, 1] + [2] * surface.num_lateral_constraints, dtype=int)
 
 
-def linearize_surface_constraints(
+def linearize_tcp_surface_constraints(
     simulator: TripleIntegratorBase,
     q_trajectory: np.ndarray,
-    include_tcp: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """First-order Taylor linearization ``lb <= A q <= ub`` across ``H`` nodes around ``q_trajectory``.
+    """First-order Taylor linearization ``lb <= A q <= ub`` of TCP surface rows across ``H`` nodes.
 
-    When ``include_tcp`` is True, returns ``(A (H, P_surf, n), lb, ub)`` with TCP standoff, scaled half-angle tilt,
-    and lateral patch rows followed by ``S`` arm-sphere clearances; when False, returns only the ``S`` one-sided
-    arm-sphere clearances.
+    Linearizes standoff ``|h_0| <= tol``, scaled half-angle tilt ``|h_{1,2}| <= 2 sin(max_tilt / 2) / sqrt(2)``,
+    and any lateral patch bounds around ``q_trajectory`` (``H, n``), returning ``(A (H, P_tcp, n), lb, ub)``.
+    """
+    surface = simulator.surface
+    if surface is None:
+        raise RuntimeError("Surface constraints requested on a system without an attached surface.")
+
+    q_traj = np.asarray(q_trajectory, dtype=float)[:, : simulator.n]
+    tcp_positions, tcp_rotations, tcp_pos_jacobians, tcp_z_jacobians = simulator.tcp_kinematics_along(q_traj)
+    h, j_h = surface.equality_constraint_and_jacobian(
+        tcp_positions, tcp_rotations, tcp_pos_jacobians, tcp_z_jacobians
+    )
+    a_standoff = j_h[:, 0, :]
+    shift_standoff = np.einsum("hn,hn->h", a_standoff, q_traj) - h[:, 0]
+    A_blocks = [a_standoff[:, None, :]]
+    lb_blocks = [(-surface.surface_tolerance + shift_standoff)[:, None]]
+    ub_blocks = [(surface.surface_tolerance + shift_standoff)[:, None]]
+
+    tilt_bound = 2.0 * np.sin(0.5 * surface.max_tilt_angle) / np.sqrt(2.0)
+    for idx in (1, 2):
+        a_t = j_h[:, idx, :]
+        shift_t = np.einsum("hn,hn->h", a_t, q_traj) - h[:, idx]
+        A_blocks.append((TILT_CONSTRAINT_SCALE * a_t)[:, None, :])
+        lb_blocks.append((TILT_CONSTRAINT_SCALE * (-tilt_bound + shift_t))[:, None])
+        ub_blocks.append((TILT_CONSTRAINT_SCALE * (tilt_bound + shift_t))[:, None])
+
+    if surface.num_lateral_constraints > 0:
+        a_lat, lb_lat, ub_lat = surface.lateral_constraints(tcp_positions, tcp_pos_jacobians, q_traj)
+        A_blocks.append(a_lat)
+        lb_blocks.append(lb_lat)
+        ub_blocks.append(ub_lat)
+
+    return (
+        np.concatenate(A_blocks, axis=1),
+        np.concatenate(lb_blocks, axis=1),
+        np.concatenate(ub_blocks, axis=1),
+    )
+
+
+def linearize_surface_body_constraints(
+    simulator: TripleIntegratorBase,
+    q_trajectory: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """First-order Taylor linearization ``lb <= A q <= ub`` of arm-body surface clearances across ``H`` nodes.
+
+    Linearizes the signed clearance of each of the ``S`` bounding spheres above ``simulator.surface`` around
+    ``q_trajectory`` (``H, n``), returning ``(a_sph (H, S, n), lb_sph (H, S), ub_sph (H, S))`` with
+    ``ub_sph = +inf``.
     """
     surface = simulator.surface
     if surface is None:
@@ -48,32 +88,6 @@ def linearize_surface_constraints(
     horizon = len(q_traj)
     sphere_centers, sphere_jacobians, sphere_radii = simulator.collision_spheres_along(q_traj)
 
-    A_blocks, lb_blocks, ub_blocks = [], [], []
-    if include_tcp:
-        tcp_positions, tcp_rotations, tcp_pos_jacobians, tcp_z_jacobians = simulator.tcp_kinematics_along(q_traj)
-        h, j_h = surface.equality_constraint_and_jacobian(
-            tcp_positions, tcp_rotations, tcp_pos_jacobians, tcp_z_jacobians
-        )
-        a_standoff = j_h[:, 0, :]
-        shift_standoff = np.einsum("hn,hn->h", a_standoff, q_traj) - h[:, 0]
-        A_blocks.append(a_standoff[:, None, :])
-        lb_blocks.append((-surface.surface_tolerance + shift_standoff)[:, None])
-        ub_blocks.append((surface.surface_tolerance + shift_standoff)[:, None])
-
-        tilt_bound = 2.0 * np.sin(0.5 * surface.max_tilt_angle) / np.sqrt(2.0)
-        for idx in (1, 2):
-            a_t = j_h[:, idx, :]
-            shift_t = np.einsum("hn,hn->h", a_t, q_traj) - h[:, idx]
-            A_blocks.append((TILT_CONSTRAINT_SCALE * a_t)[:, None, :])
-            lb_blocks.append((TILT_CONSTRAINT_SCALE * (-tilt_bound + shift_t))[:, None])
-            ub_blocks.append((TILT_CONSTRAINT_SCALE * (tilt_bound + shift_t))[:, None])
-
-        if surface.num_lateral_constraints > 0:
-            a_lat, lb_lat, ub_lat = surface.lateral_constraints(tcp_positions, tcp_pos_jacobians, q_traj)
-            A_blocks.append(a_lat)
-            lb_blocks.append(lb_lat)
-            ub_blocks.append(ub_lat)
-
     d_sph, n_sph = surface.body_clearance_and_normal(sphere_centers)
     a_sph = np.einsum("hsc,hscn->hsn", n_sph, sphere_jacobians)
     lb_sph = (
@@ -82,13 +96,4 @@ def linearize_surface_constraints(
         + np.einsum("hsn,hn->hs", a_sph, q_traj)
     )
     ub_sph = np.full((horizon, sphere_centers.shape[1]), np.inf)
-
-    A_blocks.append(a_sph)
-    lb_blocks.append(lb_sph)
-    ub_blocks.append(ub_sph)
-
-    return (
-        np.concatenate(A_blocks, axis=1),
-        np.concatenate(lb_blocks, axis=1),
-        np.concatenate(ub_blocks, axis=1),
-    )
+    return a_sph, lb_sph, ub_sph

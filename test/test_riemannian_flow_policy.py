@@ -11,20 +11,29 @@ from unittest import mock
 
 import numpy as np
 import torch
+from scipy.optimize import minimize
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
+from learning.dagger.conditional_samples import (
+    TRAJECTORIES_PER_FRAME,
+    ConditionalSamples,
+    simulate_conditional_samples,
+)
 from learning.dagger.dagger_config import DaggerConfig
 from learning.dagger.dagger_trainer import DaggerTrainer
+from learning.dagger.dataset_repository import DatasetRepository
+from learning.dagger.pooled_conditional_samples import PooledConditionalSamples
 from learning.dagger.utils import sample_initial_state
 from learning.flow_config import FlowConfig
+from learning.models.embedded_manifold import GEODESIC_SEGMENTS, SAFE_GEODESIC_SUBSEGMENTS
 from learning.models.euclidean_manifold import EuclideanManifold
 from learning.models.flow_policy import FlowPolicy
 from learning.models.policy_factory import PolicyFactory
 from learning.models.policy_spec import PolicySpec
 from learning.models.safe_flow_mpc_policy import SafeFlowMPCPolicy
-from learning.models.safe_source import SafeSource
+from learning.models.safe_source import PATH_SEGMENTS, SafeSource
 from learning.models.surface_constraint_manifold import SurfaceConstraintManifold, build_manifold_for_system
 from learning.models.torch_serial_chain_kinematics import TorchSerialChainKinematics
 from learning.unet_config import UnetConfig
@@ -32,6 +41,7 @@ from planning.config import load_and_validate_system_config
 from planning.expert_config import ExpertConfig
 from planning.path_tracking_expert import PathTrackingExpert
 from planning.projector.projection_config import ProjectionConfig
+from planning.projector.surface_trajectory_projector import SurfaceTrajectoryProjector
 from planning.surface_path_generator import SurfacePathGenerator
 from scripts.evaluate_policy import resolve_checkpoint_observation_dimensions
 from systems.franka.franka_system import FrankaSystem
@@ -64,8 +74,6 @@ def _policy_spec(
     simulator: FrankaSystem,
     policy_type: str,
     num_inference_steps: int = 4,
-    *,
-    enforce_surface: bool = True,
 ) -> PolicySpec:
     cond_dim = simulator.environment_dim + HISTORY * simulator.n
     return PolicySpec(
@@ -79,7 +87,6 @@ def _policy_spec(
         unet_dim_mults=(1, 2),
         num_inference_steps=num_inference_steps,
         action_scale=tuple(simulator.position_scale.tolist()),
-        enforce_surface=enforce_surface,
     )
 
 
@@ -114,8 +121,12 @@ class TorchKinematicsAndManifoldTests(unittest.TestCase):
         cls.surface = cls.simulator.surface
         cls.manifold = build_manifold_for_system(cls.simulator)
         assert isinstance(cls.manifold, SurfaceConstraintManifold)
+        expert_cfg = ExpertConfig.from_mapping(cls.config)
         cls.planner = PathTrackingExpert(
-            cls.simulator, ExpertConfig.from_mapping(cls.config), ProjectionConfig.from_mapping(cls.config), SurfacePathGenerator(cls.simulator)
+            cls.simulator,
+            expert_cfg,
+            SurfacePathGenerator(cls.simulator),
+            SurfaceTrajectoryProjector(cls.simulator, ProjectionConfig.from_mapping(cls.config), horizon=expert_cfg.horizon),
         )
 
     def test_torch_kinematics_matches_casadi(self) -> None:
@@ -169,50 +180,281 @@ class TorchKinematicsAndManifoldTests(unittest.TestCase):
         residual = torch.einsum("...mn,...n->...m", j_h * scale, pu)
         self.assertLess(float(residual.abs().max()), 1e-5)
 
-    def test_retract_restores_perturbed_configurations_onto_manifold_within_limits(self) -> None:
+    def test_projection_restores_perturbed_configurations_onto_manifold_within_limits(self) -> None:
         scale = torch.tensor(self.simulator.position_scale, dtype=torch.float32)
         q_phys = torch.tensor(sample_initial_state(self.simulator, 2)[: self.simulator.n], dtype=torch.float32)
         q_norm = (q_phys / scale).unsqueeze(0).unsqueeze(0).expand(3, 5, self.simulator.n)
         rng = torch.Generator().manual_seed(3)
         perturbed = q_norm + 0.08 * torch.randn(3, 5, self.simulator.n, generator=rng)
 
-        retracted = self.manifold.retract(perturbed, scale)
-        q_ret = retracted * scale
+        projected = self.manifold.project(perturbed, scale)
+        q_ret = projected * scale
         h, _ = self.manifold.constraint_and_jacobian(q_ret)
         self.assertLess(float(h.abs().max()), 1e-5)
         self.assertTrue(bool((q_ret >= self.manifold.lower - 1e-6).all()))
         self.assertTrue(bool((q_ret <= self.manifold.upper + 1e-6).all()))
 
-    def test_conditional_velocity_integrates_to_target_on_manifold(self) -> None:
-        scale = torch.tensor(self.simulator.position_scale, dtype=torch.float32)
-        _, targets = _policy_batch(self.simulator, self.planner, (0, 1))
+    def test_projection_is_the_closest_point_on_the_manifold_within_joint_limits(self) -> None:
+        scale = torch.tensor(self.simulator.position_scale, dtype=torch.float64)
+        on_manifold = self.manifold.project(
+            torch.tensor(sample_initial_state(self.simulator, 2)[: self.simulator.n], dtype=torch.float64)[None] / scale,
+            scale,
+        )[0]
+        lower = self.simulator.state_lower_bounds[: self.simulator.n].copy()
+        upper = self.simulator.state_upper_bounds[: self.simulator.n].copy()
+        upper[3] = float(on_manifold[3] * scale[3]) - 0.03  # a joint limit that cuts the manifold next to the point
+        limited = SurfaceConstraintManifold(self.simulator.model, self.simulator.tcp_id, self.simulator.surface, lower, upper)
+        rng = np.random.default_rng(4)
+        offset = torch.as_tensor(0.05 * rng.standard_normal(self.simulator.n))
+
+        for manifold in (self.manifold, limited):
+            x = (on_manifold + offset).numpy()
+            lo, hi = (bound.numpy() / scale.numpy() for bound in manifold._bounds(torch.float64, torch.device("cpu")))
+
+            def constraint(y: np.ndarray, manifold=manifold) -> np.ndarray:
+                return manifold.constraint_and_jacobian(torch.as_tensor(y)[None] * scale)[0][0].numpy()
+
+            def constraint_jacobian(y: np.ndarray, manifold=manifold) -> np.ndarray:
+                return (manifold.constraint_and_jacobian(torch.as_tensor(y)[None] * scale)[1][0] * scale).numpy()
+
+            reference = minimize(
+                lambda y, x=x: 0.5 * float(np.sum((y - x) ** 2)),
+                np.clip(x, lo, hi),
+                jac=lambda y, x=x: y - x,
+                constraints=[{"type": "eq", "fun": constraint, "jac": constraint_jacobian}],
+                bounds=list(zip(lo, hi)),
+                method="SLSQP",
+                options={"ftol": 1e-15, "maxiter": 500},
+            )
+            self.assertTrue(reference.success, reference.message)
+            projected = manifold.project(torch.as_tensor(x)[None], scale)[0].numpy()
+            np.testing.assert_allclose(projected, reference.x, atol=1e-7)
+            # KKT optimality: feasibility h(y) = 0, free-joint stationarity, and dual sign on active bounds.
+            y_t = torch.as_tensor(projected, dtype=torch.float64)[None]
+            x_t = torch.as_tensor(x, dtype=torch.float64)[None]
+            h_y, j_h = manifold.constraint_and_jacobian(y_t * scale)
+            self.assertLess(float(h_y.abs().max()), 1e-8)
+            j_tilde = j_h * scale
+            lo_t, hi_t = torch.as_tensor(lo, dtype=torch.float64), torch.as_tensor(hi, dtype=torch.float64)
+            at_lo = y_t[0] <= lo_t + 1e-9
+            at_hi = y_t[0] >= hi_t - 1e-9
+            free = ~(at_lo | at_hi)
+            j_free = j_tilde[0] * free.to(dtype=torch.float64).unsqueeze(0)
+            lam = torch.linalg.lstsq(j_free.T, ((y_t - x_t)[0] * free.to(dtype=torch.float64)).unsqueeze(-1)).solution[:, 0]
+            stationarity = (y_t - x_t)[0] - j_tilde[0].T @ lam
+            self.assertLess(float(stationarity[free].abs().max()), 1e-7)
+            if bool(at_lo.any()):
+                self.assertTrue(bool((stationarity[at_lo] >= -1e-7).all()))
+            if bool(at_hi.any()):
+                self.assertTrue(bool((stationarity[at_hi] <= 1e-7).all()))
+        self.assertAlmostEqual(float(projected[3]), float(hi[3]), places=10)
+
+    def test_geodesic_knots_minimize_energy_and_have_uniform_speed_on_manifold(self) -> None:
+        """Chen & Lipman (ICLR 2024), Sec. 3.1, Eq. (10): discrete geodesic knots minimize curve energy on M."""
+        scale = torch.tensor(self.simulator.position_scale, dtype=torch.float64)
+        _, targets = _policy_batch(self.simulator, self.planner, (0,))
         state0 = sample_initial_state(self.simulator, 0)[: self.simulator.n]
-        anchor = torch.tensor(state0, dtype=torch.float32).unsqueeze(0).expand(1, HORIZON, self.simulator.n) / scale
-        x_1 = self.manifold.retract(targets[:1] / scale, scale, iters=4)
+        anchor = torch.tensor(state0, dtype=torch.float64).unsqueeze(0).expand(3, HORIZON, self.simulator.n) / scale
         torch.manual_seed(0)
-        x = x_0 = self.manifold.sample_base(anchor, scale)
+        x_0 = self.manifold.sample_base(anchor, scale)
+        x_0_snapshot = x_0.clone()
+        x_1 = self.manifold.project(targets[:1].to(torch.float64).expand(3, -1, -1) / scale, scale)
 
-        steps = 10
-        dt = 1.0 / steps
-        for step in range(steps):
-            t_val = torch.tensor([step * dt], dtype=torch.float32)
-            proj = self.manifold.tangent_projector_at(x, scale)
-            u_t = self.manifold.conditional_velocity(x_0, x, x_1, t_val, scale, proj)
-            self.assertTrue(torch.isfinite(u_t).all())
-            x = self.manifold.retract(x + dt * u_t, scale, iters=4)
+        knots = self.manifold.geodesic_knots(x_0, x_1, scale)
+        torch.testing.assert_close(x_0, x_0_snapshot)
+        self.assertEqual(tuple(knots.shape), (3, GEODESIC_SEGMENTS + 1, HORIZON, self.simulator.n))
+        torch.testing.assert_close(knots[:, 0], x_0, atol=1e-12, rtol=0.0)
+        torch.testing.assert_close(knots[:, -1], x_1, atol=1e-12, rtol=0.0)
 
-        endpoint_err = float(torch.linalg.norm((x - x_1) * scale, dim=-1).max())
-        h_end, _ = self.manifold.constraint_and_jacobian(x * scale)
-        self.assertLess(endpoint_err, 0.05)
-        self.assertLess(float(h_end.abs().max()), 1e-5)
+        h, _ = self.manifold.constraint_and_jacobian(knots * scale)
+        self.assertLess(float(h.abs().max()), 1e-6)
+        lo_phys, hi_phys = self.manifold._bounds(torch.float64, torch.device("cpu"))
+        self.assertTrue(bool((knots * scale >= lo_phys - 1e-9).all()))
+        self.assertTrue(bool((knots * scale <= hi_phys + 1e-9).all()))
 
-        # Near t -> 1 remains bounded and tangent
-        proj_near = self.manifold.tangent_projector_at(x, scale)
-        u_near = self.manifold.conditional_velocity(x_0, x, x_1, torch.tensor([0.999]), scale, proj_near)
-        self.assertTrue(torch.isfinite(u_near).all())
-        _, j_h = self.manifold.constraint_and_jacobian(x * scale)
-        tangency = float(torch.einsum("...mn,...n->...m", j_h * scale, u_near).abs().max())
-        self.assertLess(tangency, 1e-5)
+        diffs = knots[:, 1:] - knots[:, :-1]
+        geo_energy = 0.5 * GEODESIC_SEGMENTS * (diffs * diffs).sum(dim=(1, -1))
+        alpha = torch.linspace(0.0, 1.0, GEODESIC_SEGMENTS + 1, dtype=torch.float64).view(1, -1, 1, 1)
+        chord_knots = self.manifold.project((1.0 - alpha) * x_0.unsqueeze(1) + alpha * x_1.unsqueeze(1), scale)
+        chord_diffs = chord_knots[:, 1:] - chord_knots[:, :-1]
+        chord_energy = 0.5 * GEODESIC_SEGMENTS * (chord_diffs * chord_diffs).sum(dim=(1, -1))
+        self.assertTrue(bool((geo_energy <= chord_energy + 1e-9).all()))
+
+        # Interior curves stay away from joint limits on this scene, so segment lengths are nearly uniform and
+        # discrete covariant acceleration P(q_{k+1} - 2 q_k + q_{k-1}) is small.
+        seg_lens = torch.linalg.norm(diffs, dim=-1)
+        significant = seg_lens.sum(dim=1) > 0.05
+        self.assertTrue(bool(significant.any()))
+        cv = seg_lens.std(dim=1) / seg_lens.mean(dim=1).clamp(min=1e-12)
+        self.assertLess(float(cv[significant].median()), 0.05)
+
+        cov_accel = self.manifold.project_tangent(knots[:, 1:-1], knots[:, 2:] - 2.0 * knots[:, 1:-1] + knots[:, :-2], scale)
+        self.assertLess(float(torch.linalg.norm(cov_accel, dim=-1).max()), 1e-2)
+
+        # EuclideanManifold reproduces exact straight-line and piecewise-linear flows.
+        euclidean = EuclideanManifold()
+        e_knots = euclidean.geodesic_knots(x_0, x_1, scale)
+        self.assertEqual(tuple(e_knots.shape), (3, 2, HORIZON, self.simulator.n))
+        t_eu = torch.tensor([0.25, 0.5, 1.0], dtype=torch.float64)
+        x_eu, v_eu, proj_eu = euclidean.evaluate_geodesic(e_knots, t_eu, scale)
+        t_view = t_eu.view(3, 1, 1)
+        torch.testing.assert_close(x_eu, (1.0 - t_view) * x_0 + t_view * x_1)
+        torch.testing.assert_close(v_eu, x_1 - x_0)
+        torch.testing.assert_close(proj_eu(v_eu), v_eu)
+
+    def test_evaluate_geodesic_respects_boundary_tangent_cone_and_matches_finite_differences(self) -> None:
+        """Verify tangent-cone boundary property (Chen & Lipman, App. G.2), finite t = 1.0, and FD consistency."""
+        scale = torch.tensor(self.simulator.position_scale, dtype=torch.float64)
+        _, targets = _policy_batch(self.simulator, self.planner, (1,))
+        x_1 = self.manifold.project(targets[:1].to(torch.float64) / scale, scale)
+        torch.manual_seed(1)
+        x_0 = self.manifold.sample_base(x_1[:, :1].expand_as(x_1), scale)
+        knots = self.manifold.geodesic_knots(x_0, x_1, scale)
+
+        for t_val in (0.0, 0.35, 0.7, 1.0):
+            t_t = torch.tensor([t_val], dtype=torch.float64)
+            x_t, u_t, proj = self.manifold.evaluate_geodesic(knots, t_t, scale)
+            self.assertTrue(torch.isfinite(x_t).all() and torch.isfinite(u_t).all())
+            h, j_h = self.manifold.constraint_and_jacobian(x_t * scale)
+            self.assertLess(float(h.abs().max()), 1e-6)
+            self.assertLess(float(torch.einsum("...mn,...n->...m", j_h * scale, u_t).abs().max()), 1e-5)
+            torch.testing.assert_close(proj(u_t), u_t, atol=1e-6, rtol=1e-6)
+
+        # Central finite differences of x(t) along a smooth interior segment match the target velocity.
+        t_mid = torch.tensor([0.3125], dtype=torch.float64)
+        eps = 1e-4
+        x_mid, u_mid, _ = self.manifold.evaluate_geodesic(knots, t_mid, scale)
+        x_plus, _, _ = self.manifold.evaluate_geodesic(knots, t_mid + eps, scale)
+        x_minus, _, _ = self.manifold.evaluate_geodesic(knots, t_mid - eps, scale)
+        dx_dt = (x_plus - x_minus) / (2.0 * eps)
+        torch.testing.assert_close(u_mid, dx_dt, atol=5e-3, rtol=5e-2)
+
+        # Active-bound tangent-cone projection against SLSQP reference and non-outward geodesic boundary velocity.
+        lower = self.simulator.state_lower_bounds[: self.simulator.n].copy()
+        upper = self.simulator.state_upper_bounds[: self.simulator.n].copy()
+        q_anchor = x_1[0, 0].clone()
+        upper[3] = float(q_anchor[3] * scale[3]) - 0.02
+        limited = SurfaceConstraintManifold(self.simulator.model, self.simulator.tcp_id, self.simulator.surface, lower, upper)
+        lo_l, hi_l = (b / scale for b in limited._bounds(torch.float64, torch.device("cpu")))
+        x_bound = limited.project((q_anchor + torch.tensor([0.0, 0.0, 0.0, 0.05, 0.0, 0.0, 0.0], dtype=torch.float64))[None], scale)
+        self.assertAlmostEqual(float(x_bound[0, 3]), float(hi_l[3]), places=9)
+
+        # SLSQP optimality of project_tangent_cone on an outward-pushing vector at x_bound.
+        v_out = torch.tensor([[0.2, -0.3, 0.1, 0.8, -0.1, 0.4, -0.2]], dtype=torch.float64)
+        u_cone = limited.project_tangent_cone(x_bound, v_out, scale)
+        self.assertLessEqual(float(u_cone[0, 3]), 1e-9)
+        _, j_b = limited.constraint_and_jacobian(x_bound * scale)
+        j_b_tilde = (j_b[0] * scale).numpy()
+        v_np = v_out[0].numpy()
+        ref_cone = minimize(
+            lambda u: 0.5 * float(np.sum((u - v_np) ** 2)),
+            np.zeros(self.simulator.n),
+            jac=lambda u: u - v_np,
+            constraints=[{"type": "eq", "fun": lambda u: j_b_tilde @ u, "jac": lambda u: j_b_tilde}],
+            bounds=[(-10.0, 0.0 if i == 3 else 10.0) for i in range(self.simulator.n)],
+            method="SLSQP",
+            options={"ftol": 1e-14, "maxiter": 200},
+        )
+        self.assertTrue(ref_cone.success, ref_cone.message)
+        np.testing.assert_allclose(u_cone[0].numpy(), ref_cone.x, atol=1e-6)
+
+        # Geodesic touching the active bound has zero outward boundary flux across t in [0, 1].
+        x_b0 = limited.project(x_bound + torch.tensor([[0.12, 0.04, -0.05, 0.02, 0.06, -0.03, 0.02]], dtype=torch.float64), scale)
+        x_b1 = limited.project(x_bound + torch.tensor([[-0.12, -0.04, 0.05, 0.02, -0.06, 0.03, -0.02]], dtype=torch.float64), scale)
+        b_knots = limited.geodesic_knots(x_b0, x_b1, scale)
+        for t_check in (0.05, 0.25, 0.5, 0.75, 0.95):
+            xb_t, ub_t, _ = limited.evaluate_geodesic(b_knots, torch.tensor([t_check], dtype=torch.float64), scale)
+            at_lo = xb_t[0] <= lo_l + 1e-6
+            at_hi = xb_t[0] >= hi_l - 1e-6
+            if bool(at_lo.any()):
+                self.assertTrue(bool((ub_t[0][at_lo] >= -1e-6).all()))
+            if bool(at_hi.any()):
+                self.assertTrue(bool((ub_t[0][at_hi] <= 1e-6).all()))
+
+    def test_conditional_samples_diversity_pooling_and_nan_filtering(self) -> None:
+        obs_batch, pos_batch = _policy_batch(self.simulator, self.planner, (0, 1))
+        states = obs_batch["observation.state"].numpy().astype(float)
+        labels = pos_batch.numpy().astype(float)
+        scale = torch.as_tensor(self.simulator.position_scale, dtype=torch.float32)
+
+        torch.manual_seed(123)
+        expected_after = torch.randn(4)
+        torch.manual_seed(123)
+        knots_s = simulate_conditional_samples(self.manifold, scale, states, labels, None, first_index=0, seed=7)
+        torch.testing.assert_close(torch.randn(4), expected_after)
+        self.assertEqual(knots_s.shape, (2, TRAJECTORIES_PER_FRAME, GEODESIC_SEGMENTS + 1, HORIZON, self.simulator.n))
+        self.assertTrue(np.isfinite(knots_s).all())
+
+        # Independent base draws per frame have distinct starting knots x_0.
+        self.assertGreater(float(np.linalg.norm(knots_s[0, 0, 0] - knots_s[0, 1, 0])), 1e-3)
+
+        # Safe-path geodesic knots pin projected waypoints across S * SAFE_GEODESIC_SUBSEGMENTS + 1 knots.
+        state0 = obs_batch["observation.state"][0].numpy().astype(float)
+        label0 = pos_batch[0].numpy().astype(float)
+        source = SafeSource(self.simulator, ProjectionConfig.from_mapping(self.config), HORIZON, seed=0)
+        safe_path = source.path(state0, label0, index=1)
+        assert safe_path is not None
+        safe_knots = simulate_conditional_samples(
+            self.manifold, scale, states[:1], labels[:1], safe_path[None], first_index=0, seed=7
+        )
+        self.assertEqual(
+            safe_knots.shape,
+            (1, 1, PATH_SEGMENTS * SAFE_GEODESIC_SUBSEGMENTS + 1, HORIZON, self.simulator.n),
+        )
+        self.assertTrue(np.isfinite(safe_knots).all())
+
+        # Pooled worker output matches single-process geodesic computation.
+        with PooledConditionalSamples(self.config, seed=7, workers=2) as pooled:
+            knots_p = pooled(states, labels, first_index=0)
+        np.testing.assert_allclose(knots_p, knots_s, atol=1e-6)
+
+        # DatasetRepository.build_train_loader drops frames with non-finite ConditionalSamples.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            samples = ConditionalSamples(
+                Path(tmpdir), HORIZON, self.simulator.n, safe_paths=False, metadata={"seed": 7}
+            )
+            samples.knots = knots_s.copy()
+            samples.knots[1] = np.nan
+            fake_dataset = [
+                {
+                    "observation.environment_state": obs_batch["observation.environment_state"][i],
+                    "observation.state": obs_batch["observation.state"][i],
+                    "observation.history": obs_batch["observation.history"][i],
+                    "action": pos_batch[i].reshape(-1),
+                    "index": torch.tensor([i]),
+                }
+                for i in range(2)
+            ]
+            repo = DatasetRepository("local/test", Path(tmpdir), HORIZON, self.simulator.n)
+            _, num_usable = repo.build_train_loader(
+                fake_dataset, batch_size=2, seed=0, policy_type="maniflow", pairs=None, samples=samples
+            )
+            self.assertEqual(num_usable, 1)
+
+    def test_evaluate_geodesic_matches_cpu_when_called_from_accelerator(self) -> None:
+        device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+        scale_cpu = torch.tensor(self.simulator.position_scale, dtype=torch.float32)
+        _, targets = _policy_batch(self.simulator, self.planner, (0, 1))
+        x_1 = self.manifold.project(targets / scale_cpu, scale_cpu)
+        torch.manual_seed(4)
+        x_0 = self.manifold.sample_base(x_1[:, :1].expand_as(x_1), scale_cpu)
+        knots_cpu = self.manifold.geodesic_knots(x_0, x_1, scale_cpu)
+        t_cpu = torch.tensor([0.22, 0.78], dtype=torch.float32)
+
+        x_ref, v_ref, _ = self.manifold.evaluate_geodesic(knots_cpu, t_cpu, scale_cpu)
+
+        manifold_dev = build_manifold_for_system(self.simulator).to(device)
+        assert isinstance(manifold_dev, SurfaceConstraintManifold)
+        scale_dev = scale_cpu.to(device)
+        x_dev, v_dev, proj_dev = manifold_dev.evaluate_geodesic(knots_cpu, t_cpu.to(device), scale_dev)
+        self.assertEqual(x_dev.device.type, device.type)
+        self.assertEqual(v_dev.device.type, device.type)
+        self.assertEqual(proj_dev(v_dev).device.type, device.type)
+        self.assertTrue(torch.isfinite(x_dev).all() and torch.isfinite(v_dev).all())
+        torch.testing.assert_close(x_dev.cpu(), x_ref, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(v_dev.cpu(), v_ref, atol=1e-4, rtol=1e-4)
+        h_dev, _ = self.manifold.constraint_and_jacobian(x_dev.cpu() * scale_cpu)
+        self.assertLess(float(h_dev.abs().max()), 1e-3)
 
 
 class RiemannianFlowMatchingTests(unittest.TestCase):
@@ -220,8 +462,12 @@ class RiemannianFlowMatchingTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.config = _wipe_config()
         cls.simulator = FrankaSystem(cls.config)
+        expert_cfg = ExpertConfig.from_mapping(cls.config)
         cls.planner = PathTrackingExpert(
-            cls.simulator, ExpertConfig.from_mapping(cls.config), ProjectionConfig.from_mapping(cls.config), SurfacePathGenerator(cls.simulator)
+            cls.simulator,
+            expert_cfg,
+            SurfacePathGenerator(cls.simulator),
+            SurfaceTrajectoryProjector(cls.simulator, ProjectionConfig.from_mapping(cls.config), horizon=expert_cfg.horizon),
         )
         cls.obs_batch, cls.pos_batch = _policy_batch(cls.simulator, cls.planner, (0, 1, 2, 3))
 
@@ -282,13 +528,13 @@ class RiemannianFlowMatchingTests(unittest.TestCase):
         state0 = self.obs_batch["observation.state"][0].numpy().astype(float)
 
         assert isinstance(maniflow, FlowPolicy)
-        retracted_proposals: list[np.ndarray] = []
+        projected_proposals: list[np.ndarray] = []
         orig_integrate = maniflow.integrate
 
         def spy_integrate(observation_dict, correct, *args, **kwargs):
             def wrapped(prop):
                 out = correct(prop)
-                retracted_proposals.append(out.copy())
+                projected_proposals.append(out.copy())
                 return out
 
             return orig_integrate(observation_dict, wrapped, *args, **kwargs)
@@ -297,16 +543,18 @@ class RiemannianFlowMatchingTests(unittest.TestCase):
             maniflow_actions = maniflow.select_action(single_obs)
         self.assertEqual(tuple(maniflow_actions.shape), (1, HORIZON, self.simulator.nu))
         self.assertTrue(torch.isfinite(maniflow_actions).all())
-        self.assertEqual(len(retracted_proposals), maniflow.velocity_net.num_inference_steps)
+        self.assertEqual(len(projected_proposals), maniflow.velocity_net.num_inference_steps)
         assert isinstance(maniflow.manifold, SurfaceConstraintManifold)
-        for prop in retracted_proposals:
+        for prop in projected_proposals:
             h_prop, _ = maniflow.manifold.constraint_and_jacobian(torch.tensor(prop, dtype=torch.float32))
             self.assertLess(float(h_prop.abs().max()), 1e-4)
 
         safe_actions = safemaniflow.select_action(single_obs)
         self.assertEqual(tuple(safe_actions.shape), (1, HORIZON, self.simulator.nu))
+        self.assertTrue(torch.isfinite(safe_actions).all())
         positions = self.simulator.rollout_positions(state0, safe_actions[0].numpy().astype(float))[1:]
-        self.assertFalse(self.simulator.surface_violated(positions, extra_pos_tol=2e-3, extra_tilt_tol=0.02))
+        self.assertTrue(self.simulator.collision.trajectory_is_collision_free(positions))
+        self.assertFalse(self.simulator.surface_body_penetrates(positions))
 
     def test_safemaniflow_loss_uses_safe_source_paths(self) -> None:
         state0 = self.obs_batch["observation.state"][0].numpy().astype(float)
@@ -399,7 +647,7 @@ class RiemannianFlowMatchingTests(unittest.TestCase):
                 self.assertEqual((cond_dim, action_dim, history_len), (self.simulator.environment_dim + HISTORY * 7, 7, HISTORY))
 
 
-class SphereManifoldAndEnforceSurfaceTests(unittest.TestCase):
+class SphereManifoldAndPolicyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.config = _sphere_config()
@@ -408,12 +656,16 @@ class SphereManifoldAndEnforceSurfaceTests(unittest.TestCase):
         cls.surface = cls.simulator.surface
         cls.manifold = build_manifold_for_system(cls.simulator)
         assert isinstance(cls.manifold, SurfaceConstraintManifold)
+        expert_cfg = ExpertConfig.from_mapping(cls.config)
         cls.planner = PathTrackingExpert(
-            cls.simulator, ExpertConfig.from_mapping(cls.config), ProjectionConfig.from_mapping(cls.config), SurfacePathGenerator(cls.simulator)
+            cls.simulator,
+            expert_cfg,
+            SurfacePathGenerator(cls.simulator),
+            SurfaceTrajectoryProjector(cls.simulator, ProjectionConfig.from_mapping(cls.config), horizon=expert_cfg.horizon),
         )
         cls.obs_batch, cls.pos_batch = _policy_batch(cls.simulator, cls.planner, (0, 1))
 
-    def test_sphere_torch_constraint_jacobian_retraction_and_maniflow_action(self) -> None:
+    def test_sphere_torch_constraint_jacobian_projection_and_maniflow_action(self) -> None:
         q_np = sample_initial_state(self.simulator, 0)[: self.simulator.n].copy()
         q_np[0] += 0.04
         q_batch = q_np[None]
@@ -436,32 +688,32 @@ class SphereManifoldAndEnforceSurfaceTests(unittest.TestCase):
         scale = torch.tensor(self.simulator.position_scale, dtype=torch.float32)
         rng = torch.Generator().manual_seed(3)
         perturbed = self.pos_batch[:1] / scale + 0.06 * torch.randn(1, HORIZON, self.simulator.n, generator=rng)
-        retracted = self.manifold.retract(perturbed, scale)
-        h_ret, _ = self.manifold.constraint_and_jacobian(retracted * scale)
+        projected = self.manifold.project(perturbed, scale)
+        h_ret, _ = self.manifold.constraint_and_jacobian(projected * scale)
         self.assertLess(float(h_ret.abs().max()), 1e-4)
 
         maniflow = PolicyFactory.create(_policy_spec(self.simulator, "maniflow"), self.simulator, self.config).eval()
         single_obs = {k: v[:1] for k, v in self.obs_batch.items()}
         loss = maniflow.compute_loss(single_obs, self.pos_batch[:1])
         self.assertTrue(torch.isfinite(loss))
+        knots = self.manifold.geodesic_knots(
+            self.manifold.sample_base((self.pos_batch[:1, :1] / scale.to(torch.float64)).expand_as(self.pos_batch[:1]).to(torch.float64), scale.to(torch.float64)),
+            self.manifold.project((self.pos_batch[:1] / scale).to(torch.float64), scale.to(torch.float64)),
+            scale.to(torch.float64),
+        )
+        h_knots, _ = self.manifold.constraint_and_jacobian(knots * scale.to(torch.float64))
+        self.assertLess(float(h_knots.abs().max()), 1e-6)
         actions = maniflow.select_action(single_obs)
         self.assertEqual(tuple(actions.shape), (1, HORIZON, self.simulator.nu))
         self.assertTrue(torch.isfinite(actions).all())
 
-    def test_safemaniflow_respects_enforce_surface_flag(self) -> None:
+    def test_safemaniflow_projector_enforces_body_safety_only(self) -> None:
         num_spheres = len(self.simulator.collision_spheres(np.zeros(self.simulator.n))[2])
-        safe_surface = PolicyFactory.create(
-            _policy_spec(self.simulator, "safemaniflow", enforce_surface=True), self.simulator, self.config
-        ).eval()
         safe_only = PolicyFactory.create(
-            _policy_spec(self.simulator, "safemaniflow", enforce_surface=False), self.simulator, self.config
+            _policy_spec(self.simulator, "safemaniflow"), self.simulator, self.config
         ).eval()
-        assert isinstance(safe_surface, SafeFlowMPCPolicy)
         assert isinstance(safe_only, SafeFlowMPCPolicy)
 
-        self.assertTrue(safe_surface.projector.enforce_surface)
-        self.assertFalse(safe_only.projector.enforce_surface)
-        self.assertGreater(safe_surface.projector._graph.num_halfspaces, num_spheres)
         self.assertEqual(safe_only.projector._graph.num_halfspaces, num_spheres)
 
         single_obs = {k: v[:1] for k, v in self.obs_batch.items()}
@@ -470,16 +722,16 @@ class SphereManifoldAndEnforceSurfaceTests(unittest.TestCase):
         positions = self.simulator.rollout_positions(state0, actions[0].numpy().astype(float))[1:]
         self.assertFalse(self.simulator.surface_body_penetrates(positions))
 
-    def test_retract_uses_normalized_metric_orthogonal_to_tangent_space(self) -> None:
+    def test_projection_uses_normalized_metric_orthogonal_to_tangent_space(self) -> None:
         q_phys = sample_initial_state(self.simulator, 0)[: self.simulator.n].copy()
         q_t = torch.tensor(q_phys, dtype=torch.float64).unsqueeze(0)
         scale = torch.tensor([2.0, 0.5, 1.5, 0.4, 1.2, 0.7, 1.1], dtype=torch.float64)
-        q_tilde = self.manifold.retract(q_t / scale, scale, iters=16)
+        q_tilde = self.manifold.project(q_t / scale, scale)
 
         _, j_h = self.manifold.constraint_and_jacobian(q_tilde * scale)
         j_tilde = j_h * scale
         dn = torch.einsum("...mn,...m->...n", j_tilde, torch.full((1, 3), 2e-3, dtype=torch.float64))
-        q_ret = self.manifold.retract(q_tilde + dn, scale, iters=16)
+        q_ret = self.manifold.project(q_tilde + dn, scale)
         proj = self.manifold.tangent_projector_at(q_tilde, scale)
         tangent_drift = float(torch.linalg.norm(proj(q_ret - q_tilde)))
         self.assertLess(tangent_drift, 1e-4)
@@ -490,9 +742,9 @@ class SphereManifoldAndEnforceSurfaceTests(unittest.TestCase):
         np.testing.assert_allclose(lo_f64.numpy(), self.simulator.state_lower_bounds[: self.simulator.n], atol=1e-15)
         np.testing.assert_allclose(hi_f64.numpy(), self.simulator.state_upper_bounds[: self.simulator.n], atol=1e-15)
 
-    def test_safemaniflow_enforce_surface_false_retracts_guided_proposals_onto_manifold(self) -> None:
+    def test_safemaniflow_projects_guided_proposals_onto_manifold(self) -> None:
         safe_only = PolicyFactory.create(
-            _policy_spec(self.simulator, "safemaniflow", num_inference_steps=3, enforce_surface=False),
+            _policy_spec(self.simulator, "safemaniflow", num_inference_steps=3),
             self.simulator,
             self.config,
         ).eval()
@@ -505,23 +757,23 @@ class SphereManifoldAndEnforceSurfaceTests(unittest.TestCase):
             recorded_refs.append(ref.copy())
             return real_project(state, ref)
 
-        retract_calls = 0
-        real_retract = safe_only.inner_policy.manifold.retract
+        manifold_project_calls = 0
+        real_manifold_project = safe_only.inner_policy.manifold.project
 
-        def spying_retract(*args, **kwargs):
-            nonlocal retract_calls
-            retract_calls += 1
-            return real_retract(*args, **kwargs)
+        def spying_manifold_project(*args, **kwargs):
+            nonlocal manifold_project_calls
+            manifold_project_calls += 1
+            return real_manifold_project(*args, **kwargs)
 
         single_obs = {k: v[:1] for k, v in self.obs_batch.items()}
         with (
             mock.patch.object(safe_only.projector, "project", side_effect=recording_project),
-            mock.patch.object(safe_only.inner_policy.manifold, "retract", side_effect=spying_retract),
+            mock.patch.object(safe_only.inner_policy.manifold, "project", side_effect=spying_manifold_project),
         ):
             safe_only.select_action(single_obs)
 
-        # 1 initial chunk retraction + 3 ODE step retractions (each step calls once inside integrate and once in project)
-        self.assertGreaterEqual(retract_calls, 7)
+        # 1 initial chunk projection + 3 ODE step projections (each step projects once inside integrate and once before the safety projection)
+        self.assertGreaterEqual(manifold_project_calls, 7)
         for ref in recorded_refs:
             pos_errs, tilt_errs = self.simulator.surface_errors_along(ref)
             self.assertLess(float(pos_errs.max()), 5e-3)
@@ -533,64 +785,6 @@ class SphereManifoldAndEnforceSurfaceTests(unittest.TestCase):
             with self.subTest(policy_type=policy_type), self.assertRaises(ValueError):
                 PolicyFactory.create(_policy_spec(no_surface_sim, policy_type), no_surface_sim, self.config)
 
-    def test_checkpoint_persists_enforce_surface_when_loaded_without_policy_config(self) -> None:
-        from scripts.evaluate_policy import load_policy
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            cfg = DaggerConfig(
-                experiment_config=self.config,
-                dataset_root=root / "ds",
-                checkpoint_dir=root / "ckpt",
-                repo_id="local/test_enforce_surface",
-                start_with_aggregation=True,
-                dagger_iterations=1,
-                trajectories_per_iteration=(1,),
-                steps_per_trajectory=2,
-                action_noise_std=0.0,
-                expert_beta_per_iteration=(1.0,),
-                target_epochs_per_round=(1.0,),
-                eval_episodes=1,
-                eval_steps=2,
-                eval_seed_start=100,
-                eval_action_noise_std=0.0,
-                batch_size=4,
-                learning_rate=1e-4,
-                seed=0,
-                max_train_steps=1,
-                policy_type="safemaniflow",
-                enforce_surface=False,
-                flow_config=FlowConfig(num_inference_steps=2, history_length=HISTORY),
-                unet=UnetConfig(dim=8, dim_mults=(1, 2)),
-                prediction_horizon=HORIZON,
-                execution_horizon=EXECUTION,
-                training_curriculum=None,
-                round_seeds=None,
-                restart_round_seed=False,
-                initial_states=None,
-                goal_states=None,
-                tolerance_overrides=None,
-                eval_tolerance_overrides=None,
-                num_workers=1,
-                init_checkpoint=None,
-            )
-            trainer = DaggerTrainer(cfg)
-            with (
-                mock.patch("torch.cuda.is_available", return_value=False),
-                mock.patch("torch.backends.mps.is_available", return_value=False),
-                contextlib.redirect_stdout(io.StringIO()),
-            ):
-                trainer.setup()
-                trainer.save_checkpoints(training_round=0)
-
-            ckpt_path = trainer.cfg.checkpoint_dir / "flow_dagger_checkpoint.pt"
-            ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
-            self.assertFalse(ckpt["enforce_surface"])
-
-            loaded = load_policy("safemaniflow", str(ckpt_path), self.simulator, self.config, torch.device("cpu"))
-            assert isinstance(loaded, SafeFlowMPCPolicy)
-            self.assertFalse(loaded.projector.enforce_surface)
-
 
 class SinkManifoldPolicyTests(unittest.TestCase):
     @classmethod
@@ -601,23 +795,34 @@ class SinkManifoldPolicyTests(unittest.TestCase):
         cls.surface = cls.simulator.surface
         cls.manifold = build_manifold_for_system(cls.simulator)
         assert isinstance(cls.manifold, SurfaceConstraintManifold)
+        expert_cfg = ExpertConfig.from_mapping(cls.config)
         cls.planner = PathTrackingExpert(
-            cls.simulator, ExpertConfig.from_mapping(cls.config), ProjectionConfig.from_mapping(cls.config), SurfacePathGenerator(cls.simulator)
+            cls.simulator,
+            expert_cfg,
+            SurfacePathGenerator(cls.simulator),
+            SurfaceTrajectoryProjector(cls.simulator, ProjectionConfig.from_mapping(cls.config), horizon=expert_cfg.horizon),
         )
         cls.obs_batch, cls.pos_batch = _policy_batch(cls.simulator, cls.planner, (0, 3))
 
-    def test_sink_retraction_maniflow_and_safemaniflow_actions(self) -> None:
+    def test_sink_projection_maniflow_and_safemaniflow_actions(self) -> None:
         scale = torch.tensor(self.simulator.position_scale, dtype=torch.float32)
         rng = torch.Generator().manual_seed(5)
         perturbed = self.pos_batch[:1] / scale + 0.05 * torch.randn(1, HORIZON, self.simulator.n, generator=rng)
-        retracted = self.manifold.retract(perturbed, scale)
-        h_ret, _ = self.manifold.constraint_and_jacobian(retracted * scale)
+        projected = self.manifold.project(perturbed, scale)
+        h_ret, _ = self.manifold.constraint_and_jacobian(projected * scale)
         self.assertLess(float(h_ret.abs().max()), 1e-4)
 
         single_obs = {k: v[:1] for k, v in self.obs_batch.items()}
         maniflow = PolicyFactory.create(_policy_spec(self.simulator, "maniflow"), self.simulator, self.config).eval()
         loss = maniflow.compute_loss(single_obs, self.pos_batch[:1])
         self.assertTrue(torch.isfinite(loss))
+        knots = self.manifold.geodesic_knots(
+            self.manifold.sample_base((self.pos_batch[:1, :1] / scale.to(torch.float64)).expand_as(self.pos_batch[:1]).to(torch.float64), scale.to(torch.float64)),
+            self.manifold.project((self.pos_batch[:1] / scale).to(torch.float64), scale.to(torch.float64)),
+            scale.to(torch.float64),
+        )
+        h_knots, _ = self.manifold.constraint_and_jacobian(knots * scale.to(torch.float64))
+        self.assertLess(float(h_knots.abs().max()), 1e-6)
         actions = maniflow.select_action(single_obs)
         self.assertEqual(tuple(actions.shape), (1, HORIZON, self.simulator.nu))
         self.assertTrue(torch.isfinite(actions).all())
@@ -625,10 +830,11 @@ class SinkManifoldPolicyTests(unittest.TestCase):
         safemaniflow = PolicyFactory.create(_policy_spec(self.simulator, "safemaniflow"), self.simulator, self.config).eval()
         state0 = self.obs_batch["observation.state"][0].numpy().astype(float)
         safe_actions = safemaniflow.select_action(single_obs)
+        self.assertEqual(tuple(safe_actions.shape), (1, HORIZON, self.simulator.nu))
+        self.assertTrue(torch.isfinite(safe_actions).all())
         positions = self.simulator.rollout_positions(state0, safe_actions[0].numpy().astype(float))[1:]
-        self.assertFalse(self.simulator.surface_violated(positions, extra_pos_tol=2e-3, extra_tilt_tol=0.02))
-        for q_row in positions:
-            self.assertTrue(self.simulator.collision.is_collision_free(q_row))
+        self.assertFalse(self.simulator.surface_body_penetrates(positions))
+        self.assertTrue(self.simulator.collision.trajectory_is_collision_free(positions))
 
 
 if __name__ == "__main__":

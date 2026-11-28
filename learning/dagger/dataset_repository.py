@@ -11,6 +11,7 @@ import torch
 from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata
 from torch.utils.data import DataLoader, Subset
 
+from learning.dagger.conditional_samples import ConditionalSamples
 from learning.dagger.safe_pairs import SafePairs
 from learning.data_utils import create_collate_fn
 
@@ -101,20 +102,26 @@ class DatasetRepository:
         seed: int,
         policy_type: str,
         pairs: SafePairs | None,
+        samples: ConditionalSamples | None = None,
     ) -> tuple[DataLoader, int]:
-        """Filter usable safe-pair frames when ``pairs`` is provided and construct the training ``DataLoader``."""
+        """Filter usable safe-pair / conditional-sample frames and construct the training ``DataLoader``."""
         training_set: Any = dataset
+        valid = np.ones(len(dataset), dtype=bool)
         if pairs is not None:
-            with_path = np.flatnonzero(np.isfinite(pairs.paths).reshape(len(pairs), -1).all(axis=1))
-            if len(with_path) == 0:
-                raise RuntimeError(f"No frame of the dataset has a safe path to train the {policy_type} policy on.")
-            training_set = Subset(dataset, with_path.tolist())
+            valid &= np.isfinite(pairs.paths).reshape(len(pairs), -1).all(axis=1)
+        if samples is not None:
+            valid &= np.isfinite(samples.knots).reshape(len(samples), -1).all(axis=1)
+        if pairs is not None or samples is not None:
+            usable = np.flatnonzero(valid)
+            if len(usable) == 0:
+                raise RuntimeError(f"No valid frame of the dataset is available to train the {policy_type} policy on.")
+            training_set = Subset(dataset, usable.tolist())
         generator = torch.Generator().manual_seed(seed)
         loader = DataLoader(
             training_set,
             batch_size=batch_size,
             shuffle=True,
             generator=generator,
-            collate_fn=create_collate_fn(self.prediction_horizon, pairs),
+            collate_fn=create_collate_fn(self.prediction_horizon, pairs, samples),
         )
         return loader, len(training_set)

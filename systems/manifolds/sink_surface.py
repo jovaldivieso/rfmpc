@@ -16,6 +16,10 @@ SINK_WALL_THICKNESS = 0.03  # [m] ceramic shell thickness for arm body-sphere cl
 DEFAULT_EXPONENT = 4.0
 DEFAULT_RIM_MARGIN = 0.04  # [m] the TCP stays this far below the rim
 NEWTON_ITERS = 12  # diagonal-Schur KKT iterations for exact superellipsoid closest point
+NEWTON_TOL = 1e-13  # step and surface residual tolerance for early exit / active-row masking
+NEWTON_MASK_START_ITER = 3  # begin active-row masking once most points have converged
+NEWTON_HESSIAN_FLOOR = 1e-2  # lower clamp on diagonal Hessian weight 1 + lam * D
+NEWTON_STEP_FLOOR = 1e-12  # guards zero-norm denominators in KKT Newton steps
 RIM_BISECTION_ITERS = 18
 
 
@@ -121,29 +125,67 @@ class SinkSurface(SurfaceModel):
 
         Newton on the KKT system ``y - x + lam g(y) = 0``, ``f(y) = 0`` from ``initial``: with ``W = I + lam D``
         diagonal, the Schur complement gives ``d_lam = (f - g^T W^-1 r) / (g^T W^-1 g)`` and
-        ``d_y = -W^-1 (r + g d_lam)``; ``W`` is clipped at 1e-2 and steps at half the smallest radius.
+        ``d_y = -W^-1 (r + g d_lam)``; ``W`` is clipped at ``NEWTON_HESSIAN_FLOOR`` and steps at half the smallest
+        radius. Uses ``|u|^p = |u|^(p-2) u^2`` and masks out rows whose step and residual are below ``NEWTON_TOL``.
         """
         p = self.exponent
-        y = initial
-        _, g, _ = self._gradient_and_curvature(y, center, radii, xp)
-        lam = -((y - points) * g).sum(-1) / (g * g).sum(-1).clip(min=1e-12)
+        inv_r = 1.0 / radii
+        inv_r2 = inv_r * inv_r
+        orig_shape = points.shape
+        dim = orig_shape[-1]
+        pts_flat = points.reshape(-1, dim)
+        y_flat = initial.reshape(-1, dim) + 0.0
 
-        for _ in range(NEWTON_ITERS):
-            u, g, D = self._gradient_and_curvature(y, center, radii, xp)
-            f_val = ((xp.abs(u) ** p).sum(-1) - 1.0) / p
-            inv_w = 1.0 / (1.0 + lam[..., None] * D).clip(min=1e-2)
-            r_y = (y - points) + lam[..., None] * g
+        def pow_pm2(u: np.ndarray) -> np.ndarray:
+            return xp.ones_like(u) if p == 2.0 else xp.abs(u) ** (p - 2.0)
+
+        u = (y_flat - center) * inv_r
+        g = pow_pm2(u) * u * inv_r
+        lam_flat = -((y_flat - pts_flat) * g).sum(-1) / (g * g).sum(-1).clip(min=NEWTON_STEP_FLOOR)
+
+        active: Any = None
+        for it in range(NEWTON_ITERS):
+            if active is None:
+                y_a, pts_a, lam_a = y_flat, pts_flat, lam_flat
+            else:
+                y_a, pts_a, lam_a = y_flat[active], pts_flat[active], lam_flat[active]
+            u = (y_a - center) * inv_r
+            ap = pow_pm2(u)
+            g = ap * u * inv_r
+            D = (p - 1.0) * ap * inv_r2
+            f_val = ((ap * (u * u)).sum(-1) - 1.0) / p
+            inv_w = 1.0 / (1.0 + lam_a[..., None] * D).clip(min=NEWTON_HESSIAN_FLOOR)
+            r_y = (y_a - pts_a) + lam_a[..., None] * g
             gw = g * inv_w
-            d_lam = (f_val - (gw * r_y).sum(-1)) / (g * gw).sum(-1).clip(min=1e-12)
+            d_lam = (f_val - (gw * r_y).sum(-1)) / (g * gw).sum(-1).clip(min=NEWTON_STEP_FLOOR)
             d_y = -(r_y + g * d_lam[..., None]) * inv_w
 
-            step_norm = xp.sqrt((d_y * d_y).sum(-1)).clip(min=1e-12)
+            step_norm = xp.sqrt((d_y * d_y).sum(-1)).clip(min=NEWTON_STEP_FLOOR)
             scale = (self._max_newton_step / step_norm).clip(max=1.0)
-            y = y + d_y * scale[..., None]
-            lam = lam + d_lam * scale
+            y_new = y_a + d_y * scale[..., None]
+            lam_new = lam_a + d_lam * scale
+            if active is None:
+                y_flat, lam_flat = y_new, lam_new
+            else:
+                y_flat[active] = y_new
+                lam_flat[active] = lam_new
 
-        _, g, D = self._gradient_and_curvature(y, center, radii, xp)
-        g_norm_sq = (g * g).sum(-1).clip(min=1e-12)
+            still = (step_norm >= NEWTON_TOL) | (xp.abs(f_val) >= NEWTON_TOL)
+            if not bool(still.any()):
+                break
+            if it >= NEWTON_MASK_START_ITER:
+                if active is None:
+                    if int(still.sum()) * 2 < len(pts_flat):
+                        active = xp.where(still)[0]
+                else:
+                    active = active[still]
+
+        y = y_flat.reshape(orig_shape)
+        u = (y - center) * inv_r
+        ap = pow_pm2(u)
+        g = ap * u * inv_r
+        D = (p - 1.0) * ap * inv_r2
+        g_norm_sq = (g * g).sum(-1).clip(min=NEWTON_STEP_FLOOR)
         lam = -((y - points) * g).sum(-1) / g_norm_sq
         return y, g, D, lam, xp.sqrt(g_norm_sq)
 

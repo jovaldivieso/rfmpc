@@ -9,31 +9,30 @@ from planning.path_generator import PathGenerator
 from planning.plan import Plan
 from planning.planner import Planner
 from planning.planner_solve_error import PlannerSolveError
-from planning.projector.projection_config import ProjectionConfig
 from planning.projector.trajectory_projector import TrajectoryProjector
 from planning.timing.timed_path_progress import TimedPathProgress
 from systems.triple_integrator_base import TripleIntegratorBase
 
 
 class PathTrackingExpert(Planner):
-    """Unified 3rd-order timed-path tracking + receding-horizon lookahead + safety/surface projection expert.
+    """Unified 3rd-order timed-path tracking + receding-horizon lookahead + projector expert.
 
     Delegates raw geometric waypoint generation and collision/surface-body safety prefix checks to a ``PathGenerator``
-    strategy while owning state-aware TOPP lookahead, goal-set braking hold, reference trimming, and
-    ``TrajectoryProjector`` execution in a single implementation.
+    strategy and trajectory projection to an injected ``TrajectoryProjector``, while owning state-aware TOPP
+    lookahead, goal-set braking hold, and reference trimming.
     """
 
     def __init__(
         self,
         simulator: TripleIntegratorBase,
         config: ExpertConfig,
-        projection: ProjectionConfig,
         generator: PathGenerator,
+        tracker: TrajectoryProjector,
     ) -> None:
         self.sim = simulator
         self.config = config
         self._generator = generator
-        self._tracker = TrajectoryProjector(simulator, projection, horizon=config.horizon)
+        self._tracker = tracker
         self._progress: TimedPathProgress | None = None
         self._paths = self._replans = self._path_failures = self._trimmed_labels = self._goal_labels = self._blocked_replans = 0
 

@@ -22,6 +22,7 @@ from planning.planner import Planner
 from planning.planner_factory import PlannerFactory
 from planning.planner_solve_error import PlannerSolveError
 from planning.projector.projection_config import ProjectionConfig
+from planning.projector.trajectory_projector import TrajectoryProjector
 from systems.franka.franka_system import FrankaSystem
 from test.planner_fixtures import PINNED_EXPERT_SETTINGS, pinned_config, pose_goal, rest_state
 
@@ -50,11 +51,12 @@ def _table_config(**overrides) -> dict:
 
 def _expert(simulator: FrankaSystem, config: dict) -> PathTrackingExpert:
     expert_cfg = ExpertConfig.from_mapping(config)
+    tracker = TrajectoryProjector(simulator, ProjectionConfig.from_mapping(config), horizon=expert_cfg.horizon)
     return PathTrackingExpert(
         simulator,
         expert_cfg,
-        ProjectionConfig.from_mapping(config),
         OmplPlanner(simulator, expert_cfg),
+        tracker,
     )
 
 

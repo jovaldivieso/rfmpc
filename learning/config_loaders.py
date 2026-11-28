@@ -122,17 +122,6 @@ def load_policy_type(policy_config_path: Path | None) -> str:
     return policy_type_raw.strip().lower()
 
 
-def load_enforce_surface(policy_config_path: Path | None) -> bool:
-    """Whether ``TrajectoryProjector`` enforces TCP surface constraints in addition to obstacle/body safety."""
-    if policy_config_path is None:
-        return True
-    _, model_section = _model_section(policy_config_path)
-    value = model_section.get("enforce_surface", True)
-    if not isinstance(value, bool):
-        raise ValueError("'model.enforce_surface' must be a boolean.")
-    return value
-
-
 def load_flow_config(policy_config_path: Path | None) -> FlowConfig:
     if policy_config_path is None:
         return FlowConfig()

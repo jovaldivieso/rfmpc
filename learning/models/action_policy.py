@@ -42,6 +42,11 @@ class ActionPolicy(nn.Module, ABC):
         """Whether training expects precomputed safe paths from ``SafePairs`` instead of raw chunks."""
         return False
 
+    @property
+    def requires_conditional_samples(self) -> bool:
+        """Whether training expects precomputed discrete geodesic knots from ``ConditionalSamples``."""
+        return False
+
     def load_network_state_dict(
         self, state_dict: Mapping[str, torch.Tensor], strict: bool = True
     ) -> Any:
@@ -73,11 +78,15 @@ class ActionPolicy(nn.Module, ABC):
 
     @abstractmethod
     def compute_loss(
-        self, observation_dict: Mapping[str, torch.Tensor], positions: torch.Tensor, paths: torch.Tensor | None = None
+        self,
+        observation_dict: Mapping[str, torch.Tensor],
+        positions: torch.Tensor,
+        paths: torch.Tensor | None = None,
+        conditional_knots: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The training loss of the target chunks of positions ``positions`` (B, H, n); with ``paths`` (B, S + 1, H, n), the safe
-        path of every row, the flow is learned along them (see ``FlowVelocityNet.compute_loss``), else from Gaussian noise
-        towards the chunks."""
+        path of every row, the flow is learned along them (see ``FlowVelocityNet.compute_loss``), else from base samples
+        towards the chunks; ``conditional_knots`` holds one precomputed discrete geodesic per row."""
         raise NotImplementedError
 
 

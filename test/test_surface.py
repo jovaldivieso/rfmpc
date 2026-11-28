@@ -20,7 +20,9 @@ from planning.path_tracking_expert import PathTrackingExpert
 from planning.planner_solve_error import PlannerSolveError
 from planning.projector.acados_kinematic_graph import SLACK_TOLERANCE, AcadosKinematicGraph
 from planning.projector.projection_config import ProjectionConfig
+from planning.projector.surface_acados_kinematic_graph import SurfaceAcadosKinematicGraph
 from planning.projector.surface_constraints import TILT_CONSTRAINT_SCALE
+from planning.projector.surface_trajectory_projector import SurfaceTrajectoryProjector
 from planning.projector.tracking_cost import TrackingCost
 from planning.projector.trajectory_projector import TrajectoryProjector
 from planning.surface_path_generator import SurfacePathGenerator
@@ -39,6 +41,12 @@ WINDOW_WIPE_CONFIG = os.path.join(PROJECT_ROOT, "scripts", "config", "franka_win
 SPHERE_WIPE_CONFIG = os.path.join(PROJECT_ROOT, "scripts", "config", "franka_sphere_wipe_config.yaml")
 SINK_WIPE_CONFIG = os.path.join(PROJECT_ROOT, "scripts", "config", "franka_sink_wipe_config.yaml")
 COST = TrackingCost(velocity_weight=1e-3, acceleration_weight=1e-3, jerk_weight=1e-4, terminal_weight=10.0)
+
+
+def _surface_expert(simulator: FrankaSystem, config: dict) -> PathTrackingExpert:
+    expert_cfg = ExpertConfig.from_mapping(config)
+    tracker = SurfaceTrajectoryProjector(simulator, ProjectionConfig.from_mapping(config), horizon=expert_cfg.horizon)
+    return PathTrackingExpert(simulator, expert_cfg, SurfacePathGenerator(simulator), tracker)
 
 
 def _wipe_config() -> dict:
@@ -153,17 +161,52 @@ class SurfaceProjectionAndPlannerTests(unittest.TestCase):
         cls.simulator = FrankaSystem(cls.config)
         cls.projection = ProjectionConfig.from_mapping(cls.config)
 
-    def test_acados_graph_projects_off_surface_reference_onto_window_manifold(self) -> None:
+    def test_acados_graph_enforces_surface_body_clearance(self) -> None:
         start = sample_initial_state(self.simulator, 0)
         q0 = start[: self.simulator.n]
+        num_spheres = len(self.simulator.collision_spheres(np.zeros(self.simulator.n))[2])
         graph = AcadosKinematicGraph(self.simulator, horizon=8, cost=COST, with_obstacles=True)
         no_surface_sim = FrankaSystem(validate_system_config({k: v for k, v in self.config.items() if k not in ("surface", "expert")}))
         no_surface_graph = AcadosKinematicGraph(no_surface_sim, horizon=8, cost=COST, with_obstacles=True)
         self.assertEqual((no_surface_graph.num_halfspaces, no_surface_graph.num_slacks), (0, 0))
-        self.assertGreater(graph.num_halfspaces, 0)
-        self.assertGreater(graph.num_slacks, 0)
+        self.assertEqual((graph.num_halfspaces, graph.num_slacks), (num_spheres, num_spheres))
 
-        # Pull joint 1 sideways/into glass as an unsafe reference; projector must hold it inside the surface band & tilt cone.
+        # Push into the glass: the graph keeps every arm bounding sphere clear of the surface.
+        tcp0, _, jp0, _ = self.simulator.tcp_kinematics_along(q0[None])
+        assert self.simulator.surface is not None
+        _, n0 = self.simulator.surface.signed_distance_and_normal(tcp0[0])
+        dq_away = np.linalg.lstsq(jp0[0], n0, rcond=None)[0]
+        dq_away /= max(float(np.linalg.norm(dq_away)), 1e-6)
+        reference = np.tile(q0, (8, 1)) - np.linspace(0.04, 0.35, 8)[:, None] * dq_away[None, :]
+        graph.set_state(start)
+        graph.set_reference(reference)
+        graph.set_initial(np.tile(start[:, None], (1, 9)), np.zeros((self.simulator.nu, 8)))
+        graph.update_collision_halfspaces(reference)
+
+        solution = graph.solve()
+        self.assertFalse(solution.penetrates)
+        q_plan = solution.states[: self.simulator.n, 1:].T
+        self.assertFalse(self.simulator.surface_body_penetrates(q_plan))
+
+    def test_projector_enforces_surface_body_clearance(self) -> None:
+        start = sample_initial_state(self.simulator, 1)
+        q0 = start[: self.simulator.n]
+        projector = TrajectoryProjector(self.simulator, self.projection, horizon=16, safe=True)
+        tcp0, _, jp0, _ = self.simulator.tcp_kinematics_along(q0[None])
+        assert self.simulator.surface is not None
+        _, n0 = self.simulator.surface.signed_distance_and_normal(tcp0[0])
+        dq_away = np.linalg.lstsq(jp0[0], n0, rcond=None)[0]
+        dq_away /= max(float(np.linalg.norm(dq_away)), 1e-6)
+        reference = np.tile(q0, (16, 1)) - np.linspace(0.04, 0.35, 16)[:, None] * dq_away[None, :]
+
+        projector.begin_tick()
+        proj = projector.project(start, reference)
+        self.assertFalse(self.simulator.surface_body_penetrates(proj.positions))
+
+    def test_surface_graph_and_projector_hold_tcp_on_window_manifold(self) -> None:
+        start = sample_initial_state(self.simulator, 0)
+        q0 = start[: self.simulator.n]
+        graph = SurfaceAcadosKinematicGraph(self.simulator, horizon=8, cost=COST, with_obstacles=True)
         reference = np.tile(q0, (8, 1))
         reference[:, 1] += np.linspace(0.02, 0.12, 8)
         graph.set_state(start)
@@ -172,7 +215,6 @@ class SurfaceProjectionAndPlannerTests(unittest.TestCase):
         graph.update_collision_halfspaces(reference)
 
         solution = graph.solve()
-        self.assertFalse(solution.violates_surface)
         self.assertFalse(solution.penetrates)
         q_plan = solution.states[: self.simulator.n, 1:].T
         pos_errs, tilt_errs = self.simulator.surface_errors_along(q_plan)
@@ -180,15 +222,12 @@ class SurfaceProjectionAndPlannerTests(unittest.TestCase):
         self.assertLessEqual(float(pos_errs.max()), self.simulator.surface.surface_tolerance + SLACK_TOLERANCE)
         self.assertLessEqual(float(tilt_errs.max()), self.simulator.surface.max_tilt_angle + SLACK_TOLERANCE / TILT_CONSTRAINT_SCALE)
 
-    def test_projector_enforces_surface_on_off_surface_reference(self) -> None:
-        start = sample_initial_state(self.simulator, 1)
-        projector = TrajectoryProjector(self.simulator, self.projection, horizon=16, safe=True)
-        reference = np.tile(start[: self.simulator.n], (16, 1))
-        reference[:, 0] += 0.10
-        reference[:, 3] -= 0.10
-
+        projector = SurfaceTrajectoryProjector(self.simulator, self.projection, horizon=16, safe=True)
+        off_ref = np.tile(q0, (16, 1))
+        off_ref[:, 0] += 0.10
+        off_ref[:, 3] -= 0.10
         projector.begin_tick()
-        proj = projector.project(start, reference)
+        proj = projector.project(start, off_ref)
         self.assertFalse(
             self.simulator.surface_violated(
                 proj.positions,
@@ -198,9 +237,7 @@ class SurfaceProjectionAndPlannerTests(unittest.TestCase):
         )
 
     def test_surface_planner_reaches_goals_without_leaving_surface(self) -> None:
-        planner = PathTrackingExpert(
-            self.simulator, ExpertConfig.from_mapping(self.config), self.projection, SurfacePathGenerator(self.simulator)
-        )
+        planner = _surface_expert(self.simulator, self.config)
         assert self.simulator.surface is not None
         for seed in (0, 1, 2):
             with self.subTest(seed=seed):
@@ -233,10 +270,8 @@ class SurfaceProjectionAndPlannerTests(unittest.TestCase):
                     float(tilt_errs.max()), self.simulator.surface.max_tilt_angle + SLACK_TOLERANCE / TILT_CONSTRAINT_SCALE
                 )
 
-    def test_safe_source_generates_surface_manifold_paths(self) -> None:
-        planner = PathTrackingExpert(
-            self.simulator, ExpertConfig.from_mapping(self.config), self.projection, SurfacePathGenerator(self.simulator)
-        )
+    def test_safe_source_generates_surface_safe_paths(self) -> None:
+        planner = _surface_expert(self.simulator, self.config)
         state = sample_initial_state(self.simulator, 0)
         self.simulator.reset(state)
         planner.reset()
@@ -248,13 +283,8 @@ class SurfaceProjectionAndPlannerTests(unittest.TestCase):
         assert path is not None
         self.assertEqual(path.shape, (PATH_SEGMENTS + 1, self.config["horizon"], self.simulator.n))
         for segment in range(len(path)):
-            self.assertFalse(
-                self.simulator.surface_violated(
-                    path[segment],
-                    extra_pos_tol=SLACK_TOLERANCE,
-                    extra_tilt_tol=SLACK_TOLERANCE / TILT_CONSTRAINT_SCALE,
-                )
-            )
+            self.assertTrue(self.simulator.collision.trajectory_is_collision_free(path[segment]))
+            self.assertFalse(self.simulator.surface_body_penetrates(path[segment]))
 
 
 class SphereSurfaceGeometryTests(unittest.TestCase):
@@ -469,10 +499,7 @@ class SphereSurfacePlannerTests(unittest.TestCase):
     def test_surface_planner_reaches_goals_on_sphere_within_tolerance(self) -> None:
         config = _sphere_config()
         simulator = FrankaSystem(config)
-        projection = ProjectionConfig.from_mapping(config)
-        planner = PathTrackingExpert(
-            simulator, ExpertConfig.from_mapping(config), projection, SurfacePathGenerator(simulator)
-        )
+        planner = _surface_expert(simulator, config)
         assert isinstance(simulator.surface, SphereSurface)
 
         solved = 0
@@ -511,9 +538,7 @@ class SphereSurfacePlannerTests(unittest.TestCase):
     def test_surface_planner_moving_replan_stays_feasible_and_on_surface(self) -> None:
         config = _sphere_config()
         simulator = FrankaSystem(config)
-        planner = PathTrackingExpert(
-            simulator, ExpertConfig.from_mapping(config), ProjectionConfig.from_mapping(config), SurfacePathGenerator(simulator)
-        )
+        planner = _surface_expert(simulator, config)
         initial = sample_initial_state(simulator, 0)
         state = simulator.reset(initial)
         planner.reset()
@@ -543,13 +568,11 @@ class SafetyOnlyProjectorTests(unittest.TestCase):
         cls.simulator = FrankaSystem(cls.config)
         cls.projection = ProjectionConfig.from_mapping(cls.config)
 
-    def test_enforce_surface_false_omits_tcp_rows_but_blocks_body_penetration(self) -> None:
+    def test_projector_omits_tcp_rows_and_blocks_body_penetration(self) -> None:
         num_spheres = len(self.simulator.collision_spheres(np.zeros(self.simulator.n))[2])
-        proj_surface = TrajectoryProjector(self.simulator, self.projection, horizon=16, safe=True, enforce_surface=True)
-        proj_safety_only = TrajectoryProjector(self.simulator, self.projection, horizon=16, safe=True, enforce_surface=False)
+        proj_surface = SurfaceTrajectoryProjector(self.simulator, self.projection, horizon=16, safe=True)
+        proj_safety_only = TrajectoryProjector(self.simulator, self.projection, horizon=16, safe=True)
 
-        self.assertTrue(proj_surface.enforce_surface)
-        self.assertFalse(proj_safety_only.enforce_surface)
         self.assertGreater(proj_surface._graph.num_halfspaces, num_spheres)
         self.assertEqual(proj_safety_only._graph.num_halfspaces, num_spheres)
 
@@ -654,10 +677,10 @@ class SurfaceResidualGeometryAndGoalTests(unittest.TestCase):
         self.assertAlmostEqual(float(np.linalg.norm(h_inv[0, 1:])), 2.0 * np.sin(0.5 * theta_i), places=5)
 
         scale = torch.tensor(simulator.position_scale, dtype=torch.float64)
-        q_ret = (manifold.retract(torch.tensor(q_inv, dtype=torch.float64)[None] / scale, scale, iters=35)[0] * scale).numpy()
+        q_ret = (manifold.project(torch.tensor(q_inv, dtype=torch.float64)[None] / scale, scale)[0] * scale).numpy()
         p_r, r_r, _, _ = simulator.tcp_kinematics_along(q_ret[None])
         _, n_r = simulator.surface.signed_distance_and_normal(p_r[0])
-        # Retracts strictly to the upright standoff sheet (-n . z ~ +1), never the inverted +n sheet.
+        # Projects strictly to the upright standoff sheet (-n . z ~ +1), never the inverted +n sheet.
         self.assertGreater(float((-n_r) @ r_r[0, :, 2]), 0.99)
 
     def test_base_surface_model_equality_jacobian_includes_curvature(self) -> None:
@@ -745,9 +768,7 @@ class SurfaceResidualGeometryAndGoalTests(unittest.TestCase):
     def test_surface_planner_follows_observation_goal_when_sim_goal_differs(self) -> None:
         config = _wipe_config()
         simulator = FrankaSystem(config)
-        planner = PathTrackingExpert(
-            simulator, ExpertConfig.from_mapping(config), ProjectionConfig.from_mapping(config), SurfacePathGenerator(simulator)
-        )
+        planner = _surface_expert(simulator, config)
         state = sample_initial_state(simulator, 0)
         obs = simulator.observe(state)
         obs_goal = obs[: simulator.goal_dim].copy()
@@ -939,10 +960,7 @@ class SinkSurfacePlannerTests(unittest.TestCase):
     def test_surface_planner_reaches_goals_in_sink_avoiding_faucet_and_basin(self) -> None:
         config = _sink_config()
         simulator = FrankaSystem(config)
-        projection = ProjectionConfig.from_mapping(config)
-        planner = PathTrackingExpert(
-            simulator, ExpertConfig.from_mapping(config), projection, SurfacePathGenerator(simulator)
-        )
+        planner = _surface_expert(simulator, config)
         assert isinstance(simulator.surface, SinkSurface)
         self.assertGreater(len(simulator.collision.obstacles), 0)
 
@@ -973,9 +991,7 @@ class SinkSurfacePlannerTests(unittest.TestCase):
             self.assertTrue(simulator.is_done(state))
             pos_errs, tilt_errs = simulator.surface_errors_along(np.asarray(states)[:, : simulator.n])
             self.assertLessEqual(float(pos_errs.max()), simulator.surface.surface_tolerance + SLACK_TOLERANCE)
-            self.assertLessEqual(
-                float(tilt_errs.max()), simulator.surface.max_tilt_angle + SLACK_TOLERANCE / TILT_CONSTRAINT_SCALE
-            )
+            self.assertLessEqual(float(tilt_errs.max()), simulator.surface.max_tilt_angle + SLACK_TOLERANCE / TILT_CONSTRAINT_SCALE)
             solved += 1
         self.assertGreaterEqual(solved, 3)
 

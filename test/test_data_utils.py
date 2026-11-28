@@ -32,6 +32,13 @@ class _Pairs:
         self.paths = paths.astype(np.float32)
 
 
+class _Samples:
+    """Precomputed discrete geodesic knots of a dataset, as ``ConditionalSamples`` holds them."""
+
+    def __init__(self, knots: np.ndarray) -> None:
+        self.knots = knots.astype(np.float32)
+
+
 def _sample(offset: float, index: int = 0) -> dict[str, object]:
     """A synthetic dataset row whose plan row k, joint j holds offset + 10k + j."""
     plan = np.array(
@@ -83,9 +90,10 @@ class FormatSampleTests(unittest.TestCase):
 
 class CollationTests(unittest.TestCase):
     def test_a_batch_stacks_observations_and_plans_in_order(self) -> None:
-        observations, plans, paths = collate_batch_for_policy([_sample(1.0), _sample(2.0)], HORIZON)
+        observations, plans, paths, conditional = collate_batch_for_policy([_sample(1.0), _sample(2.0)], HORIZON)
 
         self.assertIsNone(paths)
+        self.assertIsNone(conditional)
         self.assertEqual(tuple(plans.shape), (2, HORIZON, JOINTS))
         self.assertEqual(plans[1, 0, 0].item(), 2.0)
         self.assertEqual(tuple(observations["observation.state"].shape), (2, 2))
@@ -95,10 +103,11 @@ class CollationTests(unittest.TestCase):
     def test_create_collate_fn_binds_the_prediction_horizon(self) -> None:
         collate = create_collate_fn(HORIZON)
 
-        _, plans, paths = collate([_sample(0.0)])
+        _, plans, paths, conditional = collate([_sample(0.0)])
 
         self.assertEqual(tuple(plans.shape), (1, HORIZON, JOINTS))
         self.assertIsNone(paths)
+        self.assertIsNone(conditional)
 
     def test_an_empty_batch_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
@@ -113,16 +122,17 @@ class CollationWithPairsTests(unittest.TestCase):
         self.batch = [_sample(10.0, index=2), _sample(20.0, index=0)]
 
     def test_the_paths_are_those_of_the_sample_indices_and_the_plans_are_raw(self) -> None:
-        _, plans, paths = collate_batch_for_policy(self.batch, HORIZON, self.pairs)
+        _, plans, paths, conditional = collate_batch_for_policy(self.batch, HORIZON, self.pairs)
 
+        self.assertIsNone(conditional)
         self.assertEqual(tuple(paths.shape), (2, SEGMENTS + 1, HORIZON, JOINTS))
         np.testing.assert_array_equal(paths.numpy(), self.pairs.paths[[2, 0]])
         self.assertEqual(plans[0, 0, 0].item(), 10.0)
         self.assertEqual(plans[1, 0, 0].item(), 20.0)
 
     def test_the_observations_are_the_same_with_and_without_pairs(self) -> None:
-        with_pairs, _, _ = collate_batch_for_policy(self.batch, HORIZON, self.pairs)
-        without, _, _ = collate_batch_for_policy(self.batch, HORIZON)
+        with_pairs, _, _, _ = collate_batch_for_policy(self.batch, HORIZON, self.pairs)
+        without, _, _, _ = collate_batch_for_policy(self.batch, HORIZON)
 
         for name in without:
             torch.testing.assert_close(with_pairs[name], without[name])
@@ -130,8 +140,9 @@ class CollationWithPairsTests(unittest.TestCase):
     def test_create_collate_fn_binds_the_pairs(self) -> None:
         collate = create_collate_fn(HORIZON, self.pairs)
 
-        _, plans, paths = collate(self.batch)
+        _, plans, paths, conditional = collate(self.batch)
 
+        self.assertIsNone(conditional)
         np.testing.assert_array_equal(paths.numpy(), self.pairs.paths[[2, 0]])
         self.assertEqual(plans[0, 0, 0].item(), 10.0)
 
@@ -141,6 +152,20 @@ class CollationWithPairsTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             collate_batch_for_policy([sample], HORIZON, self.pairs)
+
+    def test_with_conditional_samples_every_row_draws_one_trajectory_of_its_index(self) -> None:
+        knots = np.arange(3 * 2 * 5 * HORIZON * JOINTS, dtype=np.float32).reshape(3, 2, 5, HORIZON, JOINTS)
+        samples = _Samples(knots)
+
+        collate = create_collate_fn(HORIZON, self.pairs, samples)
+        _, _, paths, conditional_knots = collate(self.batch)
+
+        assert paths is not None and conditional_knots is not None
+        self.assertEqual(tuple(conditional_knots.shape), (2, 5, HORIZON, JOINTS))
+        valid_0 = {knots[2, 0, 0, 0, 0].item(), knots[2, 1, 0, 0, 0].item()}
+        valid_1 = {knots[0, 0, 0, 0, 0].item(), knots[0, 1, 0, 0, 0].item()}
+        self.assertIn(conditional_knots[0, 0, 0, 0].item(), valid_0)
+        self.assertIn(conditional_knots[1, 0, 0, 0].item(), valid_1)
 
 
 class DatasetFormatTests(unittest.TestCase):

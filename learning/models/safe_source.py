@@ -7,9 +7,7 @@ import scipy.sparse as sp
 from scipy.optimize import linprog
 
 from planning.planner_solve_error import PlannerSolveError
-from planning.projector.acados_kinematic_graph import SLACK_TOLERANCE
 from planning.projector.projection_config import ProjectionConfig
-from planning.projector.surface_constraints import TILT_CONSTRAINT_SCALE
 from planning.projector.trajectory_projector import TrajectoryProjector
 from systems.discrete_integrator import condensed_scalar_matrices
 from systems.triple_integrator_base import TripleIntegratorBase
@@ -72,30 +70,18 @@ class SafeSource:
         seed: int,
         *,
         reuse_safe_targets: bool = False,
-        enforce_surface: bool = True,
     ) -> None:
         self._sim = simulator
         self._horizon = int(horizon)
         self._seed = int(seed)
         self._reuse_safe_targets = bool(reuse_safe_targets)
-        self._enforce_surface = bool(enforce_surface)
-        self._filter = TrajectoryProjector(
-            simulator, projection, horizon=self._horizon, enforce_surface=self._enforce_surface
-        )
+        self._filter = TrajectoryProjector(simulator, projection, horizon=self._horizon)
 
     def _is_trajectory_within_safety_tolerance(self, q_trajectory: np.ndarray) -> bool:
         if not self._sim.collision.trajectory_is_collision_free(q_trajectory):
             return False
-        if self._sim.surface is not None:
-            if self._enforce_surface:
-                if self._sim.surface_violated(
-                    q_trajectory,
-                    extra_pos_tol=SLACK_TOLERANCE,
-                    extra_tilt_tol=SLACK_TOLERANCE / TILT_CONSTRAINT_SCALE,
-                ):
-                    return False
-            elif self._sim.surface_body_penetrates(q_trajectory):
-                return False
+        if self._sim.surface is not None and self._sim.surface_body_penetrates(q_trajectory):
+            return False
         return True
 
     def _is_feasible_safe_target(self, state: np.ndarray, label: np.ndarray) -> bool:

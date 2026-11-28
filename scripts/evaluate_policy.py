@@ -29,7 +29,7 @@ from systems.position_history import PositionHistory
 from systems.rollout_termination_tracker import RolloutTerminationTracker
 from systems.system_factory import SystemFactory
 from systems.system_simulator import SystemSimulator
-from learning.config_loaders import load_enforce_surface, load_execution_horizon, load_flow_config
+from learning.config_loaders import load_execution_horizon, load_flow_config
 from learning.dagger.episode_surface_stats import EpisodeSurfaceStats, aggregate_surface_eval, compute_trajectory_surface_stats
 from learning.dagger.policy_action import apply_execution_noise, build_policy_actions
 from learning.dagger.utils import apply_config_overrides, rng_for_seed_spec, sample_initial_state
@@ -352,7 +352,6 @@ def load_policy(
     planner_config: Mapping[str, Any],
     device: torch.device,
     policy_config: str | Path | None = None,
-    enforce_surface: bool | None = None,
 ):
     """The policy of a DAgger checkpoint (the EMA weights when it has them), in eval mode on ``device``.
 
@@ -371,15 +370,6 @@ def load_policy(
     else:
         execution_horizon = int(checkpoint.get("execution_horizon", 1))  # absent: a run that executed one step per call
         num_inference_steps = int(flow_config["num_inference_steps"])
-    resolved_enforce_surface = (
-        bool(enforce_surface)
-        if enforce_surface is not None
-        else (
-            load_enforce_surface(policy_config_path)
-            if policy_config_path is not None
-            else bool(checkpoint.get("enforce_surface", True))
-        )
-    )
     spec = PolicySpec(
         policy_type=policy_type,
         action_dim=action_dim,
@@ -391,7 +381,6 @@ def load_policy(
         unet_dim_mults=unet.dim_mults,
         num_inference_steps=num_inference_steps,
         action_scale=tuple(flow_config["action_scale"]),
-        enforce_surface=resolved_enforce_surface,
     )
     policy = PolicyFactory.create(spec, simulator, planner_config)
     policy.load_network_state_dict(state_dict)
@@ -421,7 +410,6 @@ def run_evaluation(
     output_path: str | None = None,
     device_override: str | None = None,
     policy_config: str | Path | None = None,
-    enforce_surface: bool | None = None,
 ):
     if tolerance_overrides:
         config = apply_config_overrides(config, tolerance_overrides)
@@ -450,7 +438,6 @@ def run_evaluation(
         validated_config,
         device,
         policy_config=policy_config,
-        enforce_surface=enforce_surface,
     )
 
     # Instantiate expert planner once and reset it for each rollout.
@@ -878,11 +865,6 @@ def main():
         choices=["cpu", "cuda", "mps"],
         help="device of the policy (default: %(default)s)",
     )
-    parser.add_argument(
-        "--no-projector-surface",
-        action="store_true",
-        help="disable TCP surface constraints in safe projectors (keep only obstacle/body-penetration safety)",
-    )
 
     args = parser.parse_args()
     config = load_and_validate_system_config(config_path=args.expert_config)
@@ -910,7 +892,6 @@ def main():
         output_path=args.output_path,
         device_override=args.device,
         policy_config=args.policy_config,
-        enforce_surface=False if args.no_projector_surface else None,
     )
 
 
