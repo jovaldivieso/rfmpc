@@ -17,7 +17,7 @@ import numpy as np
 from planning.projector.graph_solution import GraphSolution
 from planning.projector.surface_constraints import linearize_surface_body_constraints
 from planning.projector.tracking_cost import TrackingCost
-from systems.triple_integrator_base import TripleIntegratorBase
+from systems.dynamics.triple_integrator_base import TripleIntegratorBase
 
 SLACK_LINEAR_WEIGHT = 1e3
 SLACK_QUADRATIC_WEIGHT = 1.0
@@ -387,15 +387,6 @@ class AcadosKinematicGraph:
             self._solver.constraints_set(k, "lg", lb_acados[k - 1])
             self._solver.constraints_set(k, "ug", ub_acados[k - 1])
 
-    def solve(self, slack_tolerance: float = SLACK_TOLERANCE) -> GraphSolution:
-        """Solve the linearized OCP and run SQP relinearization when obstacles/body clearance or slack fail."""
-        states, actions, max_slack, penetrates = self._refine_if_rejected(
-            *self._solve_once(), slack_tolerance=slack_tolerance
-        )
-        if max_slack > slack_tolerance:
-            raise RuntimeError(f"The obstacle slack of the solution exceeds {slack_tolerance} m.")
-        return GraphSolution(states, actions, max_slack, penetrates)
-
     def _solve_once(self) -> tuple[np.ndarray, np.ndarray, float]:
         """Run one QP solve from the current initial guesses and return ``(states, actions, max_slack)``."""
         solver = self._solver
@@ -439,10 +430,37 @@ class AcadosKinematicGraph:
             self._check_surface_body and self.sim.surface_body_penetrates(q)
         )
 
+    def solve(self, slack_tolerance: float = SLACK_TOLERANCE) -> GraphSolution:
+        """Solve the linearized OCP and run SQP relinearization when obstacles/body clearance or slack fail."""
+        states, actions, max_slack, penetrates = self._refine_if_rejected(
+            *self._solve_once(), slack_tolerance=slack_tolerance
+        )
+        if max_slack > slack_tolerance:
+            raise RuntimeError(f"The obstacle slack of the solution exceeds {slack_tolerance} m.")
+        self._validate_refined_solution(states, slack_tolerance)
+        return GraphSolution(states, actions, max_slack, penetrates)
+
+    def _sqp_max_passes(self) -> int:
+        return 1
+
+    def _initial_linearization_trajectory(self, states: np.ndarray) -> np.ndarray:
+        return states[: self.n_joints, 1:].T.copy()
+
+    def _sqp_damping_weight(self, q_next: np.ndarray, q_lin: np.ndarray) -> float:
+        del q_next, q_lin
+        return 1.0
+
+    def _evaluate_candidate(self, states: np.ndarray, slack_tolerance: float) -> tuple[bool, ...]:
+        del slack_tolerance
+        return (self._penetrates(states),)
+
     @staticmethod
-    def _candidate_merit(penetrates: bool, max_slack: float) -> tuple[int, float]:
-        """Lexicographic SQP acceptance key prioritizing collision/body feasibility, then slack depth."""
-        return (int(penetrates), float(max_slack))
+    def _candidate_merit(eval_flags: tuple[bool, ...], max_slack: float) -> tuple[int, ...]:
+        """Lexicographic SQP acceptance key prioritizing feasibility flags, then slack depth."""
+        return (*tuple(int(flag) for flag in eval_flags), float(max_slack))
+
+    def _validate_refined_solution(self, states: np.ndarray, slack_tolerance: float) -> None:
+        del states, slack_tolerance
 
     def _refine_if_rejected(
         self,
@@ -451,19 +469,30 @@ class AcadosKinematicGraph:
         max_slack: float,
         slack_tolerance: float = SLACK_TOLERANCE,
     ) -> tuple[np.ndarray, np.ndarray, float, bool]:
-        """Relinearize and resolve once if the initial solve penetrates or exceeds slack tolerance."""
-        penetrates = self._penetrates(states)
-        if self.num_halfspaces == 0 or not (penetrates or max_slack > slack_tolerance):
-            return states, actions, max_slack, penetrates
-        best = (states, actions, max_slack, penetrates)
-        best_merit = self._candidate_merit(penetrates, max_slack)
-        self.set_initial(states, actions)
-        self._linearize_sets(states[: self.n_joints, 1:].T)
-        try:
-            cand_states, cand_actions, cand_slack = self._solve_once()
-        except RuntimeError:
-            return best
-        cand_penetrates = self._penetrates(cand_states)
-        if self._candidate_merit(cand_penetrates, cand_slack) < best_merit:
-            return cand_states, cand_actions, cand_slack, cand_penetrates
-        return best
+        """Relinearize and resolve up to ``_sqp_max_passes()`` times if the initial solve fails feasibility checks."""
+        best_flags = self._evaluate_candidate(states, slack_tolerance)
+        if self.num_halfspaces == 0 or not (any(best_flags) or max_slack > slack_tolerance):
+            return states, actions, max_slack, best_flags[0]
+        best = (states, actions, max_slack, best_flags)
+        best_merit = self._candidate_merit(best_flags, max_slack)
+        cur_states, cur_actions = states, actions
+        q_lin = self._initial_linearization_trajectory(cur_states)
+        for _ in range(self._sqp_max_passes()):
+            q_next = cur_states[: self.n_joints, 1:].T
+            weight = self._sqp_damping_weight(q_next, q_lin)
+            q_lin = (1.0 - weight) * q_lin + weight * q_next
+            self.set_initial(cur_states, cur_actions)
+            self._linearize_sets(q_lin)
+            try:
+                cand_states, cand_actions, cand_slack = self._solve_once()
+            except RuntimeError:
+                break
+            cur_states, cur_actions = cand_states, cand_actions
+            cand_flags = self._evaluate_candidate(cand_states, slack_tolerance)
+            cand_merit = self._candidate_merit(cand_flags, cand_slack)
+            if cand_merit < best_merit:
+                best = (cand_states, cand_actions, cand_slack, cand_flags)
+                best_merit = cand_merit
+            if not (any(cand_flags) or cand_slack > slack_tolerance):
+                break
+        return best[0], best[1], best[2], best[3][0]

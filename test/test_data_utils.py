@@ -17,7 +17,7 @@ from learning.data_utils import (
     format_dataset_frame,
     format_sample_for_policy,
 )
-from systems.point_mass_system import PointMassSystem
+from systems.dynamics.point_mass_system import PointMassSystem
 
 HORIZON = 4
 JOINTS = 3
@@ -90,10 +90,9 @@ class FormatSampleTests(unittest.TestCase):
 
 class CollationTests(unittest.TestCase):
     def test_a_batch_stacks_observations_and_plans_in_order(self) -> None:
-        observations, plans, paths, conditional = collate_batch_for_policy([_sample(1.0), _sample(2.0)], HORIZON)
+        observations, plans, extras = collate_batch_for_policy([_sample(1.0), _sample(2.0)], HORIZON)
 
-        self.assertIsNone(paths)
-        self.assertIsNone(conditional)
+        self.assertIsNone(extras)
         self.assertEqual(tuple(plans.shape), (2, HORIZON, JOINTS))
         self.assertEqual(plans[1, 0, 0].item(), 2.0)
         self.assertEqual(tuple(observations["observation.state"].shape), (2, 2))
@@ -103,63 +102,76 @@ class CollationTests(unittest.TestCase):
     def test_create_collate_fn_binds_the_prediction_horizon(self) -> None:
         collate = create_collate_fn(HORIZON)
 
-        _, plans, paths, conditional = collate([_sample(0.0)])
+        _, plans, extras = collate([_sample(0.0)])
 
         self.assertEqual(tuple(plans.shape), (1, HORIZON, JOINTS))
-        self.assertIsNone(paths)
-        self.assertIsNone(conditional)
+        self.assertIsNone(extras)
 
     def test_an_empty_batch_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
             collate_batch_for_policy([], HORIZON)
 
 
-class CollationWithPairsTests(unittest.TestCase):
-    """With pairs every row takes the safe path of its sample index; the plans are the raw expert chunks."""
+class CollationWithExtrasTests(unittest.TestCase):
+    """With ``collate_extras`` every row resolves extras by its sample index; plans stay the raw expert chunks."""
 
     def setUp(self) -> None:
         self.pairs = _Pairs(np.arange(3, dtype=np.float32).reshape(3, 1, 1, 1) + np.linspace(0.0, 0.5, SEGMENTS + 1).reshape(1, -1, 1, 1) * np.ones((3, 1, HORIZON, JOINTS)))
         self.batch = [_sample(10.0, index=2), _sample(20.0, index=0)]
+        self.pairs_extras = lambda indices: {"paths": torch.from_numpy(self.pairs.paths[indices])}
 
     def test_the_paths_are_those_of_the_sample_indices_and_the_plans_are_raw(self) -> None:
-        _, plans, paths, conditional = collate_batch_for_policy(self.batch, HORIZON, self.pairs)
+        _, plans, extras = collate_batch_for_policy(self.batch, HORIZON, self.pairs_extras)
 
-        self.assertIsNone(conditional)
+        assert extras is not None
+        self.assertEqual(set(extras), {"paths"})
+        paths = extras["paths"]
         self.assertEqual(tuple(paths.shape), (2, SEGMENTS + 1, HORIZON, JOINTS))
         np.testing.assert_array_equal(paths.numpy(), self.pairs.paths[[2, 0]])
         self.assertEqual(plans[0, 0, 0].item(), 10.0)
         self.assertEqual(plans[1, 0, 0].item(), 20.0)
 
-    def test_the_observations_are_the_same_with_and_without_pairs(self) -> None:
-        with_pairs, _, _, _ = collate_batch_for_policy(self.batch, HORIZON, self.pairs)
-        without, _, _, _ = collate_batch_for_policy(self.batch, HORIZON)
+    def test_the_observations_are_the_same_with_and_without_extras(self) -> None:
+        with_pairs, _, _ = collate_batch_for_policy(self.batch, HORIZON, self.pairs_extras)
+        without, _, _ = collate_batch_for_policy(self.batch, HORIZON)
 
         for name in without:
             torch.testing.assert_close(with_pairs[name], without[name])
 
-    def test_create_collate_fn_binds_the_pairs(self) -> None:
-        collate = create_collate_fn(HORIZON, self.pairs)
+    def test_create_collate_fn_binds_extras_callback(self) -> None:
+        collate = create_collate_fn(HORIZON, self.pairs_extras)
 
-        _, plans, paths, conditional = collate(self.batch)
+        _, plans, extras = collate(self.batch)
 
-        self.assertIsNone(conditional)
-        np.testing.assert_array_equal(paths.numpy(), self.pairs.paths[[2, 0]])
+        assert extras is not None
+        self.assertEqual(set(extras), {"paths"})
+        np.testing.assert_array_equal(extras["paths"].numpy(), self.pairs.paths[[2, 0]])
         self.assertEqual(plans[0, 0, 0].item(), 10.0)
 
-    def test_a_sample_without_an_index_is_rejected_when_pairs_are_used(self) -> None:
+    def test_a_sample_without_an_index_is_rejected_when_extras_are_used(self) -> None:
         sample = _sample(1.0)
         del sample["index"]
 
         with self.assertRaises(ValueError):
-            collate_batch_for_policy([sample], HORIZON, self.pairs)
+            collate_batch_for_policy([sample], HORIZON, self.pairs_extras)
 
     def test_with_conditional_samples_every_row_draws_one_trajectory_of_its_index(self) -> None:
         knots = np.arange(3 * 2 * 5 * HORIZON * JOINTS, dtype=np.float32).reshape(3, 2, 5, HORIZON, JOINTS)
         samples = _Samples(knots)
 
-        collate = create_collate_fn(HORIZON, self.pairs, samples)
-        _, _, paths, conditional_knots = collate(self.batch)
+        def collate_extras(indices: np.ndarray) -> dict[str, torch.Tensor]:
+            drawn = torch.randint(samples.knots.shape[1], (len(indices),)).numpy()
+            return {
+                "paths": torch.from_numpy(self.pairs.paths[indices]),
+                "conditional_knots": torch.from_numpy(samples.knots[indices, drawn]),
+            }
 
+        collate = create_collate_fn(HORIZON, collate_extras)
+        _, _, extras = collate(self.batch)
+
+        assert extras is not None
+        paths = extras.get("paths")
+        conditional_knots = extras.get("conditional_knots")
         assert paths is not None and conditional_knots is not None
         self.assertEqual(tuple(conditional_knots.shape), (2, 5, HORIZON, JOINTS))
         valid_0 = {knots[2, 0, 0, 0, 0].item(), knots[2, 1, 0, 0, 0].item()}

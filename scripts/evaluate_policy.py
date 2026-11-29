@@ -14,19 +14,19 @@ PROJECT_ROOT = os.path.dirname(
 sys.path.insert(0, PROJECT_ROOT)
 
 from planning.config import load_and_validate_system_config, validate_system_config
-from systems.initial_state_utils import (
+from systems.rollout.initial_state_utils import (
     normalize_goal_state_specs,
     normalize_initial_state_specs,
     parse_goal_states_argument,
     parse_initial_states_argument,
 )
-from systems.seed_utils import (
+from systems.rollout.seed_utils import (
     DEFAULT_SINGLE_ROBOT_SEED,
     action_noise_seed_for_rollout,
     default_action_noise_seed_for_config,
 )
-from systems.position_history import PositionHistory
-from systems.rollout_termination_tracker import RolloutTerminationTracker
+from systems.rollout.position_history import PositionHistory
+from systems.rollout.rollout_termination_tracker import RolloutTerminationTracker
 from systems.system_factory import SystemFactory
 from systems.system_simulator import SystemSimulator
 from learning.config_loaders import load_execution_horizon, load_flow_config
@@ -34,14 +34,14 @@ from learning.dagger.episode_surface_stats import EpisodeSurfaceStats, aggregate
 from learning.dagger.policy_action import apply_execution_noise, build_policy_actions
 from learning.dagger.utils import apply_config_overrides, rng_for_seed_spec, sample_initial_state
 from learning.data_utils import build_dataset_features
-from learning.models.action_policy import ActionPolicy
-from learning.models.policy_factory import PolicyFactory
-from learning.models.policy_spec import PolicySpec
-from learning.unet_config import UnetConfig
-from planning.ompl_planner import initialize_ompl
+from learning.action_policy import ActionPolicy
+from learning.policy_factory import PolicyFactory
+from learning.policy_spec import PolicySpec
+from learning.flow.unet_config import UnetConfig
 from planning.planner import Planner
 from planning.planner_factory import PlannerFactory
 from planning.planner_solve_error import PlannerSolveError
+from planning.planners.ompl_path_generator import initialize_ompl
 
 
 def resolve_checkpoint_observation_dimensions(
@@ -372,21 +372,23 @@ def load_policy(
         num_inference_steps = int(flow_config["num_inference_steps"])
     spec = PolicySpec(
         policy_type=policy_type,
-        action_dim=action_dim,
+        position_dim=action_dim,
         cond_dim=cond_dim,
         history_length=history_length,
         execution_horizon=execution_horizon,
         prediction_horizon=prediction_horizon,
-        unet_dim=unet.dim,
-        unet_dim_mults=unet.dim_mults,
-        num_inference_steps=num_inference_steps,
-        action_scale=tuple(flow_config["action_scale"]),
+        position_scale=tuple(flow_config["position_scale"]),
+        policy_params={
+            "unet_dim": unet.dim,
+            "unet_dim_mults": unet.dim_mults,
+            "num_inference_steps": num_inference_steps,
+        },
     )
     policy = PolicyFactory.create(spec, simulator, planner_config)
-    policy.load_network_state_dict(state_dict)
+    policy.network.load_state_dict(state_dict)
 
-    policy.eval()
-    policy.to(device)
+    policy.network.eval()
+    policy.network.to(device)
 
     policy.reset()
     return policy
@@ -572,8 +574,8 @@ def run_evaluation(
         policy_collided = any(simulator.collides(state) for state in policy_trajectory)
         policy_final_state = policy_trajectory[-1]
         expert_final_state = expert_trajectory[-1]
-        policy_goal_position_error, policy_goal_rotation_error = simulator.goal_errors(policy_final_state)
-        expert_goal_position_error, expert_goal_rotation_error = simulator.goal_errors(expert_final_state)
+        policy_goal_position_error, policy_goal_rotation_error = simulator.compute_goal_errors(policy_final_state)
+        expert_goal_position_error, expert_goal_rotation_error = simulator.compute_goal_errors(expert_final_state)
 
         policy_surface = compute_trajectory_surface_stats(simulator, policy_trajectory) if has_surface else None
         expert_surface = compute_trajectory_surface_stats(simulator, expert_trajectory) if has_surface else None

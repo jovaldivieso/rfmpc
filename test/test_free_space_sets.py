@@ -10,8 +10,8 @@ import numpy as np
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
+from systems.collision.free_space_sets import FreeSpaceSets
 from systems.franka.franka_system import FrankaSystem
-from systems.free_space_sets import FreeSpaceSets
 from test.planner_fixtures import pinned_config
 
 OBSTACLES = [

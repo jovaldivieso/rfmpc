@@ -11,39 +11,31 @@ import torch
 from tqdm.auto import tqdm
 
 from learning.data_utils import build_dataset_features
-from learning.models.action_policy import ActionPolicy
-from learning.models.exponential_moving_average import ExponentialMovingAverage
-from learning.models.policy_factory import PolicyFactory
-from learning.models.policy_spec import PolicySpec
-from learning.models.safe_source import SafeSource
-from learning.models.surface_constraint_manifold import build_manifold_for_system
+from learning.action_policy import ActionPolicy
+from learning.dagger.exponential_moving_average import ExponentialMovingAverage
+from learning.policy_factory import PolicyFactory
+from learning.policy_spec import PolicySpec
 from planning.config import validate_system_config
 from planning.planner_factory import PlannerFactory
-from planning.projector.projection_config import ProjectionConfig
-from systems.position_history import PositionHistory
-from systems.seed_utils import default_action_noise_seed_for_config
+from systems.rollout.position_history import PositionHistory
+from systems.rollout.seed_utils import default_action_noise_seed_for_config
 from systems.system_factory import SystemFactory
 from systems.system_simulator import SystemSimulator
 
 if TYPE_CHECKING:
-    from lerobot.datasets.lerobot_dataset import LeRobotDataset
     from torch.utils.data import DataLoader
 
 from .checkpoint_store import CheckpointStore
 from .collection import collect_dagger_rollouts
-from .conditional_samples import ConditionalSamples, simulate_conditional_samples
-from .dataset_coverage import CoverageMetrics, DatasetCoverage
 from .dagger_config import DaggerConfig
 from .dagger_eval_metrics import DaggerEvalMetrics
+from .dataset_coverage import CoverageMetrics, DatasetCoverage
 from .dataset_repository import DatasetRepository
 from .episode_starts import EpisodeStarts
 from .evaluation import evaluate_policy_rollouts
 from .policy_action import build_policy_actions
-from .pooled_conditional_samples import PooledConditionalSamples
-from .pooled_pairs import PooledPairs
-from .round_summary import RoundTiming, append_round_summary
 from .rollout_pool import RolloutWorkerSpec
-from .safe_pairs import SafePairs
+from .round_summary import RoundTiming, append_round_summary
 from .utils import (
     apply_config_overrides,
     evaluation_seed_specs,
@@ -61,7 +53,7 @@ COVERAGE_EPISODES = 50
 
 
 class DaggerTrainer:
-    """Orchestrates DAgger collection, safe-pair generation, policy optimization, evaluation, and checkpoints."""
+    """Policy-agnostic DAgger training orchestrator: rollout collection, training rounds, evaluation, and checkpoints."""
 
     def __init__(self, cfg: DaggerConfig) -> None:
         self.cfg = cfg
@@ -78,7 +70,6 @@ class DaggerTrainer:
         self.cond_dim = self.action_dim = self.prediction_horizon = 0
         self.timing = RoundTiming()
         self._round_started = time.perf_counter()
-        self._safe_source: SafeSource | None = None
         self._checkpoints = CheckpointStore(cfg.checkpoint_dir)
 
     def _dataset_repo(self) -> DatasetRepository:
@@ -86,7 +77,7 @@ class DaggerTrainer:
             repo_id=self.cfg.repo_id,
             root=self.cfg.dataset_root,
             prediction_horizon=self.prediction_horizon,
-            action_dim=self.action_dim,
+            position_dim=self.action_dim,
         )
 
     def setup(self) -> None:
@@ -112,7 +103,7 @@ class DaggerTrainer:
                 f"The policy's 'prediction_horizon' ({self.prediction_horizon}) must not exceed the expert's 'horizon' "
                 f"({expert_horizon}): the expert's plan labels the policy's targets."
             )
-        features = build_dataset_features(self.simulator, self.prediction_horizon, self.cfg.flow_config.history_length)
+        features = build_dataset_features(self.simulator, self.prediction_horizon, self.cfg.history_length)
         self.obs_feature_names = [n for n in features if n.startswith("observation.")]
         environment_state_dim = int(features["observation.environment_state"]["shape"][0])
         history_dim = int(features["observation.history"]["shape"][0])
@@ -124,15 +115,15 @@ class DaggerTrainer:
         self.policy = self._build_policy(self.cfg.policy_type, self.device, self.simulator, self.seeded_config)
         self.rollout_policy = self._build_policy(self.cfg.policy_type, ROLLOUT_DEVICE, self.simulator, self.seeded_config)
         self.optimizer = torch.optim.AdamW(
-            self.policy.parameters(), lr=self.cfg.learning_rate, weight_decay=WEIGHT_DECAY
+            self.policy.network.parameters(), lr=self.cfg.learning_rate, weight_decay=WEIGHT_DECAY
         )
-        self.ema = ExponentialMovingAverage(self.policy)
+        self.ema = ExponentialMovingAverage(self.policy.network)
         if self.cfg.init_checkpoint is not None:
             self._load_init_checkpoint(self.cfg.init_checkpoint)
 
         self.cfg.checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
-        print(f"Starting DAgger training for franka ({self.cfg.policy_type})")
+        print(f"Starting DAgger training for {self.seeded_config['system']} ({self.cfg.policy_type})")
         print(f"Device: {self.device} (rollouts on {ROLLOUT_DEVICE}); dataset_root={self.cfg.dataset_root}")
         print(
             "Schedule: "
@@ -160,8 +151,8 @@ class DaggerTrainer:
             "cond_dim": self.cond_dim,
             "action_dim": self.action_dim,
             "prediction_horizon": self.prediction_horizon,
-            "history_length": self.cfg.flow_config.history_length,
-            "unet": {"dim": self.cfg.unet.dim, "dim_mults": list(self.cfg.unet.dim_mults)},
+            "history_length": self.cfg.history_length,
+            **self.policy.checkpoint_architecture_metadata(),
         }
         self.ema, iteration = self._checkpoints.load_init(
             path,
@@ -175,7 +166,7 @@ class DaggerTrainer:
     def train_policy_steps(self, dataloader: DataLoader, num_steps: int) -> float:
         if self.policy is None or self.optimizer is None or self.device is None:
             raise RuntimeError("Trainer is not set up.")
-        self.policy.train()
+        self.policy.network.train()
         for group in self.optimizer.param_groups:
             group["lr"] = self.cfg.learning_rate
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -190,24 +181,21 @@ class DaggerTrainer:
                 except StopIteration:
                     iterator = iter(dataloader)
                     batch = next(iterator)
-                observations, actions, paths, conditional_knots = batch
+                observations, targets, extras = batch
                 observations = {key: value.to(self.device) for key, value in observations.items()}
-                actions = actions.to(self.device)
-                paths = paths.to(self.device) if paths is not None else None
-                if conditional_knots is not None and self.device.type != "mps":
-                    conditional_knots = conditional_knots.to(self.device)
+                targets = targets.to(self.device)
                 self.optimizer.zero_grad()
-                loss = self.policy.compute_loss(observations, actions, paths, conditional_knots)
+                loss = self.policy.compute_loss(observations, targets, extras)
                 loss.backward()
                 self.optimizer.step()
                 scheduler.step()
                 assert self.ema is not None
-                self.ema.update(self.policy)
+                self.ema.update(self.policy.network)
 
                 step_loss = float(loss.item())
                 running_loss += step_loss
                 progress.set_postfix(loss=f"{step_loss:.6f}", mean=f"{running_loss / float(step):.6f}")
-        self.policy.eval()
+        self.policy.network.eval()
         return running_loss / float(num_steps)
 
     def train_on_aggregate(self, label: str, training_round: int, target_epochs: float) -> float:
@@ -217,15 +205,20 @@ class DaggerTrainer:
         started = time.perf_counter()
         repo = self._dataset_repo()
         dataset = repo.open_dataset()
-        pairs = self._safe_pairs(dataset)
-        samples = self._conditional_samples(dataset, pairs)
+        prepared = self.policy.prepare_training_data(
+            len(dataset),
+            lambda start: repo.load_state_action_slice(dataset, start),
+            self.cfg.dataset_root,
+            self.action_dim,
+            self.cfg.num_workers,
+            self.cfg.seed,
+        )
         loader, num_training_frames = repo.build_train_loader(
             dataset,
             batch_size=self.cfg.batch_size,
             seed=self.cfg.seed + training_round,
             policy_type=self.cfg.policy_type,
-            pairs=pairs,
-            samples=samples,
+            prepared=prepared,
         )
         steps, approx = resolve_round_steps(
             num_training_frames,
@@ -240,112 +233,25 @@ class DaggerTrainer:
         self.timing.add_training(time.perf_counter() - started)
         return mean_loss
 
-    def _safe_pairs(self, dataset: LeRobotDataset) -> SafePairs | None:
-        """Compute or resume safe pairs for ``dataset`` when required by the policy."""
-        assert self.policy is not None
-        if not self.policy.requires_safe_paths:
-            return None
-        assert self.simulator is not None and self.seeded_config is not None
-        pairs = SafePairs(
-            self.cfg.dataset_root,
-            self.prediction_horizon,
-            self.action_dim,
-            metadata={"seed": int(self.cfg.seed)},
-        )
-        repo = self._dataset_repo()
-        load = lambda start: repo.load_state_action_slice(dataset, start)
-
-        reuse_safe_targets = self.seeded_config.get("horizon") == self.prediction_horizon
-        started, before = time.perf_counter(), len(pairs)
-        if self.cfg.num_workers > 1 and len(dataset) - before > PooledPairs.CHUNK:
-            with PooledPairs(
-                self.seeded_config,
-                self.prediction_horizon,
-                self.cfg.seed,
-                self.cfg.num_workers,
-                reuse_safe_targets=reuse_safe_targets,
-            ) as pairs_of:
-                pairs.update(len(dataset), load, pairs_of)
-        else:
-            if self._safe_source is None:
-                self._safe_source = SafeSource(
-                    self.simulator,
-                    ProjectionConfig.from_mapping(self.seeded_config),
-                    self.prediction_horizon,
-                    self.cfg.seed,
-                    reuse_safe_targets=reuse_safe_targets,
-                )
-            pairs.update(len(dataset), load, self._safe_source.paths)
-        usable = float(np.isfinite(pairs.paths).reshape(len(pairs), -1).all(axis=1).mean())
-        print(
-            f"Safe sources: {len(pairs) - before} new frames, {len(pairs)} in all ({100 * usable:.0f}% with a path), "
-            f"{time.perf_counter() - started:.0f} s"
-        )
-        return pairs
-
-    def _conditional_samples(self, dataset: LeRobotDataset, pairs: SafePairs | None) -> ConditionalSamples | None:
-        """Simulate or resume the conditional samples of ``dataset`` when the policy's conditional paths are simulated."""
-        assert self.policy is not None and self.simulator is not None and self.seeded_config is not None
-        if not self.policy.requires_conditional_samples:
-            return None
-
-        samples = ConditionalSamples(
-            self.cfg.dataset_root,
-            self.prediction_horizon,
-            self.action_dim,
-            safe_paths=pairs is not None,
-            metadata={"seed": int(self.cfg.seed)},
-        )
-        repo = self._dataset_repo()
-        load = lambda start: repo.load_state_action_slice(dataset, start)
-        started, before = time.perf_counter(), len(samples)
-        paths_array = None if pairs is None else pairs.paths
-        if self.cfg.num_workers > 1 and len(dataset) - before > PooledConditionalSamples.TASK_CHUNK:
-            with PooledConditionalSamples(
-                self.seeded_config,
-                self.cfg.seed,
-                self.cfg.num_workers,
-                paths=paths_array,
-            ) as samples_of:
-                samples.update(len(dataset), load, samples_of)
-        else:
-            manifold = build_manifold_for_system(self.simulator)
-            action_scale = torch.as_tensor(self.simulator.position_scale, dtype=torch.float32)
-
-            def samples_of(states: np.ndarray, labels: np.ndarray, first_index: int) -> np.ndarray:
-                chunk_paths = None if paths_array is None else paths_array[first_index : first_index + len(states)]
-                return simulate_conditional_samples(
-                    manifold, action_scale, states, labels, chunk_paths, first_index, self.cfg.seed
-                )
-
-            samples.update(len(dataset), load, samples_of)
-
-        usable = float(np.isfinite(samples.knots).reshape(len(samples), -1).all(axis=1).mean())
-        print(
-            f"Conditional samples: {len(samples) - before} new frames, {len(samples)} in all ({100 * usable:.0f}% finite), "
-            f"{time.perf_counter() - started:.0f} s"
-        )
-        return samples
-
     def _policy_spec(self, policy_type: str) -> PolicySpec:
         assert self.simulator is not None
         return PolicySpec(
             policy_type=policy_type,
-            action_dim=self.action_dim,
+            position_dim=self.action_dim,
             cond_dim=self.cond_dim,
-            history_length=self.cfg.flow_config.history_length,
+            history_length=self.cfg.history_length,
             execution_horizon=self.cfg.execution_horizon,
             prediction_horizon=self.prediction_horizon,
-            unet_dim=self.cfg.unet.dim,
-            unet_dim_mults=tuple(self.cfg.unet.dim_mults),
-            num_inference_steps=self.cfg.flow_config.num_inference_steps,
-            action_scale=tuple(self.simulator.position_scale.tolist()),
+            position_scale=tuple(self.simulator.position_scale.tolist()),
+            policy_params=dict(self.cfg.policy_params),
         )
 
     def _build_policy(
         self, policy_type: str, device: torch.device, simulator: SystemSimulator, planner_config: Mapping[str, Any]
     ) -> ActionPolicy:
-        return PolicyFactory.create(self._policy_spec(policy_type), simulator, planner_config).to(device).eval()
+        policy = PolicyFactory.create(self._policy_spec(policy_type), simulator, planner_config)
+        policy.network.to(device).eval()
+        return policy
 
     def _apply_runtime_config_overrides(
         self,
@@ -360,7 +266,7 @@ class DaggerTrainer:
 
     def _sync_rollout_policy(self) -> None:
         assert self.rollout_policy is not None and self.ema is not None
-        self.rollout_policy.load_state_dict({name: tensor.cpu() for name, tensor in self.ema.state_dict().items()})
+        self.rollout_policy.network.load_state_dict({name: tensor.cpu() for name, tensor in self.ema.state_dict().items()})
 
     def _worker_spec(
         self, config: dict[str, Any], *, need_expert: bool, need_policy: bool
@@ -371,7 +277,7 @@ class DaggerTrainer:
         if need_policy:
             policy_spec = self._policy_spec(self.cfg.policy_type)
             policy_state_dict = {
-                name: tensor.detach().cpu().numpy() for name, tensor in self.rollout_policy.state_dict().items()
+                name: tensor.detach().cpu().numpy() for name, tensor in self.rollout_policy.network.state_dict().items()
             }
         return RolloutWorkerSpec(
             config=dict(config),
@@ -403,7 +309,7 @@ class DaggerTrainer:
             self.cfg.eval_steps or self.cfg.steps_per_trajectory,
             self.cfg.eval_seed_start,
             action_fn,
-            self.cfg.flow_config.history_length,
+            self.cfg.history_length,
             reset_fn=policy.reset,
             action_noise_std=self.cfg.eval_action_noise_std,
             action_noise_seed=self.action_noise_seed,
@@ -441,7 +347,7 @@ class DaggerTrainer:
         return result
 
     def _start_features(self, simulator: SystemSimulator, initial_state: np.ndarray) -> np.ndarray:
-        history = PositionHistory(simulator.n, self.cfg.flow_config.history_length)
+        history = PositionHistory(simulator.n, self.cfg.history_length)
         history.reset(initial_state)
         observed = simulator.policy_observation(simulator.observe(initial_state), history.flat)
         return np.concatenate([observed["observation.environment_state"], observed["observation.history"]])
@@ -481,21 +387,17 @@ class DaggerTrainer:
         assert self.policy is not None and self.optimizer is not None and self.ema is not None and self.simulator is not None
         data: dict[str, Any] = {
             "iteration": training_round,
-            "model_state_dict": self.policy.state_dict(),
+            "model_state_dict": self.policy.network.state_dict(),
             "ema_model_state_dict": self.ema.state_dict(),
             "optimizer_state_dict": self.optimizer.state_dict(),
             "cond_dim": self.cond_dim,
             "action_dim": self.action_dim,
             "prediction_horizon": self.prediction_horizon,
-            "history_length": self.cfg.flow_config.history_length,
+            "history_length": self.cfg.history_length,
             "execution_horizon": self.cfg.execution_horizon,
-            "unet": {"dim": self.cfg.unet.dim, "dim_mults": list(self.cfg.unet.dim_mults)},
             "obs_feature_names": self.obs_feature_names,
             "policy_type": self.cfg.policy_type,
-            "flow_config": {
-                "num_inference_steps": self.cfg.flow_config.num_inference_steps,
-                "action_scale": self.simulator.position_scale.tolist(),
-            },
+            **self.policy.checkpoint_metadata(),
         }
         latest_checkpoint, iteration_checkpoint = self._checkpoints.save(training_round, data)
         print(f"Saved checkpoints: {latest_checkpoint} and {iteration_checkpoint}")
@@ -572,7 +474,7 @@ class DaggerTrainer:
             round_beta = self.cfg.expert_beta_per_iteration[schedule]
             print(f"Aggregation execution policy: expert_beta={round_beta:.3f}")
 
-            features = build_dataset_features(simulator, self.prediction_horizon, self.cfg.flow_config.history_length)
+            features = build_dataset_features(simulator, self.prediction_horizon, self.cfg.history_length)
             writer = self._dataset_repo().open_writer(
                 fps=int(1 / simulator.dt),
                 features=features,
@@ -599,7 +501,7 @@ class DaggerTrainer:
                     goal_states=round_goal_states,
                     expert_mixing_beta=round_beta,
                     prediction_horizon=self.prediction_horizon,
-                    history_length=self.cfg.flow_config.history_length,
+                    history_length=self.cfg.history_length,
                     execution_horizon=self.cfg.execution_horizon,
                     round_index=schedule,
                     restart_initial_state_round=self.cfg.restart_round_seed,

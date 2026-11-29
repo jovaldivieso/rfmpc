@@ -1,13 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-
-from learning.flow_config import FlowConfig
-from learning.unet_config import UnetConfig
 
 SOURCES = ("random", "config")  # the entries of the training curriculum
 
@@ -41,14 +38,14 @@ class DaggerConfig:
     eval_action_noise_std: float
     batch_size: int
     learning_rate: float
-    unet: UnetConfig
     prediction_horizon: int
     execution_horizon: int
+    history_length: int
     policy_type: str
-    flow_config: FlowConfig
     checkpoint_dir: Path
     seed: int
     max_train_steps: int | None
+    policy_params: dict[str, Any] = field(default_factory=dict)
     initial_states: list[np.ndarray] | None = None
     goal_states: list[np.ndarray] | None = None
     training_curriculum: list[str] | None = None
@@ -107,6 +104,14 @@ class DaggerConfig:
     def _validate_model_train(self) -> None:
         if self.batch_size <= 0 or self.learning_rate <= 0:
             raise ValueError("Batch size and learning rate must be positive.")
+        if self.prediction_horizon <= 0:
+            raise ValueError("'prediction_horizon' must be positive.")
+        if not 1 <= self.execution_horizon <= self.prediction_horizon:
+            raise ValueError(
+                f"'execution_horizon' must be in [1, {self.prediction_horizon}], got {self.execution_horizon}."
+            )
+        if self.history_length <= 0:
+            raise ValueError("'history_length' must be positive.")
         if self.max_train_steps is not None and self.max_train_steps <= 0:
             raise ValueError("Max train steps must be positive.")
 

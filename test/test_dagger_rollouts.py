@@ -21,14 +21,14 @@ from learning.dagger.evaluation import evaluate_policy_rollouts
 from learning.dagger.policy_action import apply_execution_noise, build_policy_actions, make_policy_action_fn
 from learning.dagger.rollout_evaluator import rollout_policy_with_action_fn
 from learning.dagger.rollout_pool import RolloutWorkerSpec
-from learning.models.policy_factory import PolicyFactory
-from learning.models.policy_spec import PolicySpec
+from learning.policy_factory import PolicyFactory
+from learning.policy_spec import PolicySpec
 from planning.plan import Plan
 from planning.planner import Planner
 from planning.planner_factory import PlannerFactory
 from planning.planner_solve_error import PlannerSolveError
 from test.planner_fixtures import pinned_config, pose_goal, rest_state
-from systems.seed_utils import (
+from systems.rollout.seed_utils import (
     action_noise_seed_for_rollout,
     initial_state_seed_for_rollout,
     torch_inference_seed_for_rollout,
@@ -1262,13 +1262,19 @@ class RolloutsWithTheArmTests(unittest.TestCase):
         simulator = self.simulator
         policy = PolicyFactory.create(
             PolicySpec(
-                policy_type="flow", action_dim=simulator.n, cond_dim=simulator.environment_dim + HISTORY_LENGTH * simulator.n,
-                history_length=HISTORY_LENGTH, execution_horizon=EXECUTION_HORIZON, prediction_horizon=4, unet_dim=8, unet_dim_mults=(1, 2), num_inference_steps=2,
-                action_scale=tuple(simulator.position_scale.tolist()),
+                policy_type="flow",
+                position_dim=simulator.n,
+                cond_dim=simulator.environment_dim + HISTORY_LENGTH * simulator.n,
+                history_length=HISTORY_LENGTH,
+                execution_horizon=EXECUTION_HORIZON,
+                prediction_horizon=4,
+                position_scale=tuple(simulator.position_scale.tolist()),
+                policy_params={"unet_dim": 8, "unet_dim_mults": (1, 2), "num_inference_steps": 2},
             ),
             simulator,
             self.config,
-        ).eval()
+        )
+        policy.network.eval()
         actions: list[np.ndarray] = []
         histories: list[np.ndarray] = []
 
@@ -1361,22 +1367,21 @@ class RolloutsWithTheArmTests(unittest.TestCase):
         horizon = 4
         policy_spec = PolicySpec(
             policy_type="flow",
-            action_dim=self.simulator.n,
+            position_dim=self.simulator.n,
             cond_dim=self.simulator.environment_dim + HISTORY_LENGTH * self.simulator.n,
             history_length=HISTORY_LENGTH,
             execution_horizon=EXECUTION_HORIZON,
             prediction_horizon=horizon,
-            unet_dim=8,
-            unet_dim_mults=(1, 2),
-            num_inference_steps=2,
-            action_scale=tuple(self.simulator.position_scale.tolist()),
+            position_scale=tuple(self.simulator.position_scale.tolist()),
+            policy_params={"unet_dim": 8, "unet_dim_mults": (1, 2), "num_inference_steps": 2},
         )
-        policy = PolicyFactory.create(policy_spec, self.simulator, self.config).eval()
+        policy = PolicyFactory.create(policy_spec, self.simulator, self.config)
+        policy.network.eval()
         action_fn = make_policy_action_fn(self.simulator, policy)
         worker_spec = RolloutWorkerSpec(
             config=self.config,
             policy_spec=policy_spec,
-            policy_state_dict={k: v.detach().cpu().numpy() for k, v in policy.state_dict().items()},
+            policy_state_dict={k: v.detach().cpu().numpy() for k, v in policy.network.state_dict().items()},
             need_expert=True,
         )
 
@@ -1439,19 +1444,18 @@ class RolloutsWithTheArmTests(unittest.TestCase):
         horizon = 4
         policy_spec = PolicySpec(
             policy_type="safeflow",
-            action_dim=self.simulator.n,
+            position_dim=self.simulator.n,
             cond_dim=self.simulator.environment_dim + HISTORY_LENGTH * self.simulator.n,
             history_length=HISTORY_LENGTH,
             execution_horizon=EXECUTION_HORIZON,
             prediction_horizon=horizon,
-            unet_dim=8,
-            unet_dim_mults=(1, 2),
-            num_inference_steps=2,
-            action_scale=tuple(self.simulator.position_scale.tolist()),
+            position_scale=tuple(self.simulator.position_scale.tolist()),
+            policy_params={"unet_dim": 8, "unet_dim_mults": (1, 2), "num_inference_steps": 2},
         )
-        policy = PolicyFactory.create(policy_spec, self.simulator, self.config).eval()
+        policy = PolicyFactory.create(policy_spec, self.simulator, self.config)
+        policy.network.eval()
         self.simulator.set_goal(self.goal)
-        expected_d0 = max(self.simulator.goal_errors(self.initial_state)[0], 1e-6)
+        expected_d0 = max(self.simulator.compute_goal_errors(self.initial_state)[0], 1e-6)
 
         # Direct contract on SafeFlowMPCPolicy: notify_external_step clears projector chunk guess but keeps d_0.
         policy.reset(start_distance=expected_d0)

@@ -14,13 +14,13 @@ sys.path.insert(0, PROJECT_ROOT)
 
 from learning.dagger.utils import sample_initial_state
 from planning.config import validate_system_config
-from planning.expert_config import ExpertConfig
-from planning.ompl_planner import OmplPlanner
-from planning.path_tracking_expert import PathTrackingExpert
 from planning.plan import Plan
 from planning.planner import Planner
 from planning.planner_factory import PlannerFactory
 from planning.planner_solve_error import PlannerSolveError
+from planning.planners.expert_config import ExpertConfig
+from planning.planners.ompl_path_generator import OmplPathGenerator
+from planning.planners.path_tracking_planner import PathTrackingPlanner
 from planning.projector.projection_config import ProjectionConfig
 from planning.projector.trajectory_projector import TrajectoryProjector
 from systems.franka.franka_system import FrankaSystem
@@ -49,18 +49,18 @@ def _table_config(**overrides) -> dict:
     return validate_system_config(raw_config=raw_config)
 
 
-def _expert(simulator: FrankaSystem, config: dict) -> PathTrackingExpert:
+def _expert(simulator: FrankaSystem, config: dict) -> PathTrackingPlanner:
     expert_cfg = ExpertConfig.from_mapping(config)
     tracker = TrajectoryProjector(simulator, ProjectionConfig.from_mapping(config), horizon=expert_cfg.horizon)
-    return PathTrackingExpert(
+    return PathTrackingPlanner(
         simulator,
         expert_cfg,
-        OmplPlanner(simulator, expert_cfg),
+        OmplPathGenerator(simulator, expert_cfg),
         tracker,
     )
 
 
-def _rollout(expert: PathTrackingExpert, simulator: FrankaSystem, state: np.ndarray, steps: int) -> tuple[np.ndarray, list[np.ndarray]]:
+def _rollout(expert: PathTrackingPlanner, simulator: FrankaSystem, state: np.ndarray, steps: int) -> tuple[np.ndarray, list[np.ndarray]]:
     """Close the loop with the first action of every plan until the goal is reached: the final state and every label."""
     labels = []
     state = simulator.reset(state)
@@ -90,8 +90,8 @@ class ExpertLabelTests(unittest.TestCase):
     def test_the_expert_is_a_planner_the_factory_builds_under_its_name(self) -> None:
         self.assertIsInstance(self.expert, Planner)
         created = PlannerFactory.create("ompl_casadi", self.simulator, self.config)
-        self.assertIsInstance(created, PathTrackingExpert)
-        self.assertIsInstance(created._generator, OmplPlanner)
+        self.assertIsInstance(created, PathTrackingPlanner)
+        self.assertIsInstance(created._generator, OmplPathGenerator)
 
     def test_the_plan_has_the_positions_of_the_horizon_and_the_actions_that_track_them(self) -> None:
         self.assertIsInstance(self.plan, Plan)
@@ -113,8 +113,11 @@ class ExpertLabelTests(unittest.TestCase):
         reach = np.linalg.norm(self.max_velocity) * self.simulator.dt  # what the arm covers in a control period at most
 
         self.assertLessEqual(np.linalg.norm(self.plan.positions[0] - q), reach)
-        start_error = self.simulator.goal_errors(self.state)[0]
-        errors = [self.simulator.goal_errors(np.concatenate([row, np.zeros(2 * N)]))[0] for row in self.plan.positions]
+        start_error = self.simulator.compute_goal_errors(self.state)[0]
+        errors = [
+            self.simulator.compute_goal_errors(np.concatenate([row, np.zeros(2 * N)]))[0]
+            for row in self.plan.positions
+        ]
         self.assertLess(errors[-1], start_error)
         self.assertLess(errors[-1], errors[0])
 
@@ -184,7 +187,7 @@ class ExpertGoalSetTests(unittest.TestCase):
         self.simulator = FrankaSystem(self.config)
         q = rest_state(self.simulator)[:N]
         self.simulator.set_goal(pose_goal(self.simulator, q))
-        jacobian = self.simulator.goal_task_error(q, self.simulator.goal)[1]
+        jacobian = self.simulator.compute_goal_task_error(q, self.simulator.goal)[1]
         self.in_goal_set = np.concatenate([q + self.NULLSPACE_MOVE * np.linalg.svd(jacobian)[2][-1], np.zeros(2 * N)])
         self.expert = _expert(self.simulator, self.config)
 
@@ -192,7 +195,7 @@ class ExpertGoalSetTests(unittest.TestCase):
         """A state of the goal set's configuration with the pose error moved to ``ratio`` goal sets, by moving the joints in the
         pose error alone."""
         q = self.in_goal_set[:N]
-        jacobian = self.simulator.goal_task_error(q, self.simulator.goal)[1]
+        jacobian = self.simulator.compute_goal_task_error(q, self.simulator.goal)[1]
         direction = np.linalg.pinv(jacobian)[:, 0]
         scale = 0.01
         for _ in range(12):
@@ -223,7 +226,7 @@ class ExpertGoalSetTests(unittest.TestCase):
     def test_the_label_in_the_goal_set_moves_the_arm_in_the_pose_error_alone_and_closes_it(self) -> None:
         state = self._pose_error_of(0.8)
         q = state[:N]
-        jacobian = self.simulator.goal_task_error(q, self.simulator.goal)[1]
+        jacobian = self.simulator.compute_goal_task_error(q, self.simulator.goal)[1]
 
         plan = self.expert.plan(self.simulator.observe(state))
         move = plan.positions[-1] - q
@@ -331,7 +334,7 @@ class ExpertAmongObstaclesTests(unittest.TestCase):
 
         state, labels = _rollout(expert, simulator, rest_state(simulator), steps=150)
 
-        self.assertTrue(simulator.is_done(state), simulator.goal_errors(state))
+        self.assertTrue(simulator.is_done(state), simulator.compute_goal_errors(state))
         self.assertEqual(expert.statistics["ompl_replans"], 0)
         for label in labels:
             self.assertTrue(simulator.collision.trajectory_is_collision_free(label))
@@ -344,7 +347,7 @@ class ExpertAmongObstaclesTests(unittest.TestCase):
 
         state, _ = _rollout(expert, simulator, state, steps=100)
 
-        self.assertTrue(simulator.is_done(state), simulator.goal_errors(state))
+        self.assertTrue(simulator.is_done(state), simulator.compute_goal_errors(state))
 
 
 class ExpertReplanningTests(unittest.TestCase):
@@ -557,7 +560,10 @@ class ExpertStatisticsTests(unittest.TestCase):
 
         plan = expert.plan(obs)
         final_state = np.concatenate([plan.positions[-1], np.zeros(2 * N)])
-        self.assertLess(simulator.goal_errors(final_state, goal=goal_a)[0], simulator.goal_errors(state, goal=goal_a)[0])
+        self.assertLess(
+            simulator.compute_goal_errors(final_state, goal=goal_a)[0],
+            simulator.compute_goal_errors(state, goal=goal_a)[0],
+        )
 
 
 if __name__ == "__main__":

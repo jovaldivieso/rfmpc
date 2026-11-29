@@ -21,8 +21,8 @@ from learning.config_loaders import (
     load_unet_config,
     load_prediction_horizon,
 )
-from learning.flow_config import FlowConfig
-from learning.unet_config import UnetConfig
+from learning.flow.flow_config import FlowConfig
+from learning.flow.unet_config import UnetConfig
 
 
 def _write_policy_config(training_yaml_lines: list[str]) -> Path:

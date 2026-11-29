@@ -5,7 +5,6 @@ from __future__ import annotations
 import numpy as np
 
 from planning.projector.acados_kinematic_graph import SLACK_TOLERANCE, AcadosKinematicGraph
-from planning.projector.graph_solution import GraphSolution
 from planning.projector.surface_constraints import (
     TILT_CONSTRAINT_SCALE,
     linearize_surface_body_constraints,
@@ -14,7 +13,7 @@ from planning.projector.surface_constraints import (
     tcp_slack_indices,
 )
 from planning.projector.tracking_cost import TrackingCost
-from systems.triple_integrator_base import TripleIntegratorBase
+from systems.dynamics.triple_integrator_base import TripleIntegratorBase
 
 SURFACE_SQP_PASSES = 8
 SURFACE_DAMPING_THRESHOLD = 0.15  # [rad]
@@ -110,40 +109,19 @@ class SurfaceAcadosKinematicGraph(AcadosKinematicGraph):
             extra_tilt_tol=slack_tolerance / TILT_CONSTRAINT_SCALE,
         )
 
-    def solve(self, slack_tolerance: float = SLACK_TOLERANCE) -> GraphSolution:
-        """Solve the linearized OCP and run damped SQP relinearization when obstacles/surface/slack fail."""
-        states, actions, max_slack = self._solve_once()
-        penetrates = self._penetrates(states)
-        violates_surface = self._violates_surface(states, slack_tolerance)
-        if self.num_halfspaces > 0 and (penetrates or violates_surface or max_slack > slack_tolerance):
-            best = (states, actions, max_slack, penetrates, violates_surface)
-            best_merit = (int(penetrates), int(violates_surface), float(max_slack))
-            cur_states, cur_actions = states, actions
-            q_lin = self._q_lin.copy() if self._q_lin is not None else cur_states[: self.n_joints, 1:].T.copy()
-            for _ in range(SURFACE_SQP_PASSES):
-                q_next = cur_states[: self.n_joints, 1:].T
-                step_size = float(np.max(np.abs(q_next - q_lin)))
-                weight = 1.0 if step_size <= SURFACE_DAMPING_THRESHOLD else 0.5
-                q_lin = (1.0 - weight) * q_lin + weight * q_next
-                self.set_initial(cur_states, cur_actions)
-                self._linearize_sets(q_lin)
-                try:
-                    next_states, next_actions, next_slack = self._solve_once()
-                except RuntimeError:
-                    break
-                next_penetrates = self._penetrates(next_states)
-                next_violates = self._violates_surface(next_states, slack_tolerance)
-                cur_states, cur_actions = next_states, next_actions
-                next_merit = (int(next_penetrates), int(next_violates), float(next_slack))
-                if next_merit < best_merit:
-                    best = (next_states, next_actions, next_slack, next_penetrates, next_violates)
-                    best_merit = next_merit
-                if not (next_penetrates or next_violates or next_slack > slack_tolerance):
-                    break
-            states, actions, max_slack, penetrates, violates_surface = best
+    def _sqp_max_passes(self) -> int:
+        return SURFACE_SQP_PASSES
 
-        if max_slack > slack_tolerance:
-            raise RuntimeError(f"The obstacle slack of the solution exceeds {slack_tolerance} m.")
-        if violates_surface:
+    def _initial_linearization_trajectory(self, states: np.ndarray) -> np.ndarray:
+        return self._q_lin.copy() if self._q_lin is not None else super()._initial_linearization_trajectory(states)
+
+    def _sqp_damping_weight(self, q_next: np.ndarray, q_lin: np.ndarray) -> float:
+        step_size = float(np.max(np.abs(q_next - q_lin)))
+        return 1.0 if step_size <= SURFACE_DAMPING_THRESHOLD else 0.5
+
+    def _evaluate_candidate(self, states: np.ndarray, slack_tolerance: float) -> tuple[bool, ...]:
+        return (self._penetrates(states), self._violates_surface(states, slack_tolerance))
+
+    def _validate_refined_solution(self, states: np.ndarray, slack_tolerance: float) -> None:
+        if self._violates_surface(states, slack_tolerance):
             raise RuntimeError("The projection leaves the surface.")
-        return GraphSolution(states, actions, max_slack, penetrates)

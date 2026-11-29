@@ -13,12 +13,12 @@ sys.path.insert(0, PROJECT_ROOT)
 from systems.franka.franka_system import FrankaSystem
 from learning.dagger.utils import sample_initial_state
 from planning.config import load_and_validate_system_config
-from planning.ompl_planner import OmplPlanner
-from planning.path_tracking_expert import PathTrackingExpert
 from planning.plan import Plan
 from planning.planner import Planner
 from planning.planner_factory import PlannerFactory
-from planning.surface_path_generator import SurfacePathGenerator
+from planning.planners.ompl_path_generator import OmplPathGenerator
+from planning.planners.path_tracking_planner import PathTrackingPlanner
+from planning.planners.surface_path_generator import SurfacePathGenerator
 from test.planner_fixtures import pinned_config
 
 N = 7
@@ -56,7 +56,7 @@ class PlannerInterfaceTests(unittest.TestCase):
     def _for_planner(self, name: str) -> tuple[FrankaSystem, dict, np.ndarray, type, str]:
         if name == "surface_casadi":
             return self.surface_simulator, self.surface_config, self.surface_observation, SurfacePathGenerator, "surface_paths"
-        return self.simulator, self.config, self.observation, OmplPlanner, "ompl_paths"
+        return self.simulator, self.config, self.observation, OmplPathGenerator, "ompl_paths"
 
     def test_the_abstract_interface_cannot_be_instantiated(self) -> None:
         with self.assertRaises(TypeError):
@@ -89,7 +89,7 @@ class PlannerInterfaceTests(unittest.TestCase):
                 planner = PlannerFactory.create(name, sim, cfg)
 
                 self.assertIsInstance(planner, Planner)
-                self.assertIsInstance(planner, PathTrackingExpert)
+                self.assertIsInstance(planner, PathTrackingPlanner)
                 self.assertIsInstance(planner._generator, expected_generator_cls)
 
     def test_the_factory_rejects_an_unknown_name(self) -> None:

@@ -1,16 +1,12 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
 
 import numpy as np
 import torch
 
 from systems.system_simulator import SystemSimulator
-
-if TYPE_CHECKING:
-    from learning.dagger.conditional_samples import ConditionalSamples
-    from learning.dagger.safe_pairs import SafePairs
 
 StructuredObservation = dict[str, torch.Tensor]
 
@@ -71,13 +67,10 @@ def format_sample_for_policy(
 def collate_batch_for_policy(
     batch: Sequence[Mapping[str, Any]],
     prediction_horizon: int,
-    pairs: SafePairs | None = None,
-    samples: ConditionalSamples | None = None,
-) -> tuple[StructuredObservation, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """Collate native LeRobot frames into batched policy observations, plans (B, prediction_horizon, n_joints), with
-    ``pairs`` the safe paths (B, segments + 1, prediction_horizon, n_joints) of the frames, from their safe source to their
-    safe target, along which the flow is learned (SafeFlowMPC, Sec. II-B.2), and with ``samples`` one of the
-    precomputed discrete geodesic knot sequences of each frame, drawn at random; else None."""
+    collate_extras: Callable[[np.ndarray], dict[str, torch.Tensor]] | None = None,
+) -> tuple[StructuredObservation, torch.Tensor, dict[str, torch.Tensor] | None]:
+    """Collate native LeRobot frames into batched policy observations, target plans ``(B, H, n)``, and optional
+    policy-specific ``extras`` computed from the batch frame indices."""
     if not batch:
         raise ValueError("Cannot collate an empty dataset batch.")
 
@@ -87,23 +80,19 @@ def collate_batch_for_policy(
         name: torch.stack([observation[name] for observation in observations]) for name in observations[0]
     }
     plans = torch.stack(plans)
-    if pairs is None and samples is None:
-        return batched_observations, plans, None, None
+    if collate_extras is None:
+        return batched_observations, plans, None
     indices = torch.stack([_tensor_field(sample, "index") for sample in batch]).long().flatten().numpy()
-    paths = None if pairs is None else torch.from_numpy(pairs.paths[indices])
-    conditional_knots = None
-    if samples is not None:
-        drawn = torch.randint(samples.knots.shape[1], (len(indices),)).numpy()
-        conditional_knots = torch.from_numpy(samples.knots[indices, drawn])
-    return batched_observations, plans, paths, conditional_knots
+    return batched_observations, plans, collate_extras(indices)
 
 
 def create_collate_fn(
-    prediction_horizon: int, pairs: SafePairs | None = None, samples: ConditionalSamples | None = None
+    prediction_horizon: int,
+    collate_extras: Callable[[np.ndarray], dict[str, torch.Tensor]] | None = None,
 ):
-    """Collate function for torch.utils.data.DataLoader over a LeRobotDataset."""
+    """Collate function for ``torch.utils.data.DataLoader`` over a ``LeRobotDataset``."""
 
     def collate_fn(batch: Sequence[Mapping[str, Any]]):
-        return collate_batch_for_policy(batch, prediction_horizon, pairs, samples)
+        return collate_batch_for_policy(batch, prediction_horizon, collate_extras)
 
     return collate_fn

@@ -11,15 +11,17 @@ import torch
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-from learning.models.action_policy import observation_features
-from learning.models.flow_policy import FlowPolicy
-from learning.models.policy_factory import PolicyFactory
-from learning.models.policy_spec import PolicySpec
-from learning.models.pose_guidance import PoseGuidance
+from learning.action_policy import observation_features
+from learning.manifolds.euclidean_manifold import EuclideanManifold
+from learning.flow.flow_policy import FlowPolicy
+from learning.flow.flow_velocity_net import FlowVelocityNet
+from learning.policy_factory import PolicyFactory
+from learning.policy_spec import PolicySpec
+from learning.flow.pose_guidance import PoseGuidance
 from planning.projector.projection import Projection
 from planning.projector.trajectory_projector import TrajectoryProjector
+from systems.dynamics.point_mass_system import PointMassSystem
 from systems.franka.franka_system import Q_READY, FrankaSystem
-from systems.point_mass_system import PointMassSystem
 from test.planner_fixtures import pinned_config
 
 
@@ -31,28 +33,54 @@ STATE_DIM = 6
 
 def _flow_policy(horizon: int = 4, **kwargs) -> FlowPolicy:
     """A flow policy without tracker, guided on a point mass (its guidance is stored, the tests of the network never call it)."""
-    kwargs.setdefault("history_length", HISTORY)
-    kwargs.setdefault("execution_horizon", EXECUTION)
-    return FlowPolicy(guidance=PoseGuidance(PointMassSystem({}), horizon), tracker=None, prediction_horizon=horizon, **kwargs)
+    history_length = kwargs.pop("history_length", HISTORY)
+    execution_horizon = kwargs.pop("execution_horizon", EXECUTION)
+    net = FlowVelocityNet(prediction_horizon=horizon, **kwargs)
+    return FlowPolicy(
+        velocity_net=net,
+        manifold=EuclideanManifold(),
+        guidance=PoseGuidance(PointMassSystem({}), horizon),
+        tracker=None,
+        history_length=history_length,
+        execution_horizon=execution_horizon,
+    )
 
 
-def _build_policy(action_scale=None) -> FlowPolicy:
+def _build_policy(position_scale=None) -> FlowPolicy:
     return _flow_policy(
-        action_dim=2, cond_dim=COND_DIM, unet_dim=8, unet_dim_mults=(1, 2), num_inference_steps=4, action_scale=action_scale,
+        position_dim=2,
+        obs_cond_dim=COND_DIM,
+        unet_dim=8,
+        unet_dim_mults=(1, 2),
+        num_inference_steps=4,
+        position_scale=position_scale,
     )
 
 
 def _spec(policy_type: str = "flow", **overrides) -> PolicySpec:
+    policy_params = {"unet_dim": 8, "unet_dim_mults": (1, 2), "num_inference_steps": 4}
+    for key in ("unet_dim", "unet_dim_mults", "num_inference_steps"):
+        if key in overrides:
+            policy_params[key] = overrides.pop(key)
     fields = dict(
-        policy_type=policy_type, action_dim=2, cond_dim=COND_DIM, history_length=HISTORY, execution_horizon=EXECUTION,
-        prediction_horizon=4, unet_dim=8, unet_dim_mults=(1, 2), num_inference_steps=4, action_scale=(1.0, 2.0),
+        policy_type=policy_type,
+        position_dim=2,
+        cond_dim=COND_DIM,
+        history_length=HISTORY,
+        execution_horizon=EXECUTION,
+        prediction_horizon=4,
+        position_scale=(1.0, 2.0),
+        policy_params=policy_params,
     )
     return PolicySpec(**{**fields, **overrides})
 
 
 def _tracked_policy(simulator: PointMassSystem, **overrides) -> FlowPolicy:
     """A flow policy of the factory: guided toward the goal of the point mass and tracked within its limits."""
-    return PolicyFactory.create(_spec(**overrides), simulator, {}).eval()
+    policy = PolicyFactory.create(_spec(**overrides), simulator, {})
+    policy.network.eval()
+    assert isinstance(policy, FlowPolicy)
+    return policy
 
 
 def _unguided(proposal):
@@ -74,26 +102,26 @@ def _point_mass_batch(simulator: PointMassSystem, state: np.ndarray) -> dict[str
     return {name: torch.as_tensor(value)[None] for name, value in observation.items()}
 
 
-class ActionScaleValidationTests(unittest.TestCase):
+class PositionScaleValidationTests(unittest.TestCase):
     def test_wrong_length_rejected(self) -> None:
         with self.assertRaises(ValueError):
-            _build_policy(action_scale=[1.0, 2.0, 3.0])
+            _build_policy(position_scale=[1.0, 2.0, 3.0])
 
     def test_non_positive_entry_rejected(self) -> None:
         with self.assertRaises(ValueError):
-            _build_policy(action_scale=[1.0, 0.0])
+            _build_policy(position_scale=[1.0, 0.0])
         with self.assertRaises(ValueError):
-            _build_policy(action_scale=[-1.0, 1.0])
+            _build_policy(position_scale=[-1.0, 1.0])
 
     def test_non_finite_entry_rejected(self) -> None:
         for bad_value in (float("nan"), float("inf"), float("-inf")):
             with self.subTest(bad_value=bad_value):
                 with self.assertRaises(ValueError):
-                    _build_policy(action_scale=[1.0, bad_value])
+                    _build_policy(position_scale=[1.0, bad_value])
 
     def test_omitted_defaults_to_all_ones(self) -> None:
-        policy = _build_policy(action_scale=None)
-        torch.testing.assert_close(policy.velocity_net.action_scale, torch.ones(2))
+        policy = _build_policy(position_scale=None)
+        torch.testing.assert_close(policy.velocity_net.position_scale, torch.ones(2))
 
 
 class FlowTimeSamplingTests(unittest.TestCase):
@@ -128,7 +156,7 @@ class PathLossTests(unittest.TestCase):
 
     def setUp(self) -> None:
         torch.manual_seed(0)
-        self.net = _build_policy(action_scale=[1.0, 2.0]).velocity_net
+        self.net = _build_policy(position_scale=[1.0, 2.0]).velocity_net
         self.actions = torch.randn(4, 4, 2)
         self.paths = torch.randn(4, self.SEGMENTS + 1, 4, 2)
 
@@ -162,7 +190,7 @@ class PathLossTests(unittest.TestCase):
 
         x_t, t, velocity = self._flow(straight)
 
-        scale = self.net.action_scale
+        scale = self.net.position_scale
         torch.testing.assert_close(x_t, (start + t.view(-1, 1, 1) * (end - start)) / scale, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(velocity, (end - start) / scale, atol=1e-5, rtol=1e-5)
 
@@ -171,7 +199,7 @@ class PathLossTests(unittest.TestCase):
 
         x_t, t, velocity = self._flow(self.paths, flow_times)
 
-        scale = self.net.action_scale
+        scale = self.net.position_scale
         for row, segment in enumerate(range(4)):
             start, end = self.paths[row, segment] / scale, self.paths[row, segment + 1] / scale
             along = flow_times[row] * self.SEGMENTS - segment
@@ -183,12 +211,12 @@ class PathLossTests(unittest.TestCase):
             with self.subTest(time=time):
                 x_t, _, _ = self._flow(self.paths, torch.full((4,), time))
 
-                torch.testing.assert_close(x_t, self.paths[:, index] / self.net.action_scale, atol=1e-5, rtol=1e-5)
+                torch.testing.assert_close(x_t, self.paths[:, index] / self.net.position_scale, atol=1e-5, rtol=1e-5)
 
     def test_without_paths_every_row_is_learned_from_noise_towards_its_chunk(self) -> None:
         x_t, t, velocity = self._flow(None)
 
-        x_1 = self.actions / self.net.action_scale
+        x_1 = self.actions / self.net.position_scale
         x_0 = x_1 - velocity
         torch.testing.assert_close(x_t, t.view(-1, 1, 1) * x_1 + (1 - t.view(-1, 1, 1)) * x_0, atol=1e-5, rtol=1e-5)
         self.assertGreater(float(x_0.std()), 0.3)  # the start is noise
@@ -196,7 +224,7 @@ class PathLossTests(unittest.TestCase):
     def test_every_row_is_learned_along_its_path(self) -> None:
         x_t, t, velocity = self._flow(self.paths)
 
-        scale = self.net.action_scale
+        scale = self.net.position_scale
         for row in range(4):
             segment = min(int(t[row] * self.SEGMENTS), self.SEGMENTS - 1)
             slope = (self.paths[row, segment + 1] - self.paths[row, segment]) / scale * self.SEGMENTS
@@ -206,7 +234,7 @@ class PathLossTests(unittest.TestCase):
         policy = _build_policy()
 
         with mock.patch.object(policy.velocity_net, "compute_loss", return_value=torch.zeros(())) as compute_loss:
-            policy.compute_loss(_fake_observation(4), self.actions, self.paths)
+            policy.compute_loss(_fake_observation(4), self.actions, {"paths": self.paths})
 
         self.assertIs(compute_loss.call_args.args[2], self.paths)
 
@@ -226,20 +254,20 @@ class VelocityNetworkTests(unittest.TestCase):
 
     def test_the_horizon_must_survive_the_downsampling_of_the_unet(self) -> None:
         with self.assertRaises(ValueError):
-            _flow_policy(6, action_dim=2, cond_dim=COND_DIM, unet_dim=8, unet_dim_mults=(1, 2, 4))
+            _flow_policy(6, position_dim=2, obs_cond_dim=COND_DIM, unet_dim=8, unet_dim_mults=(1, 2, 4))
 
     def test_the_channel_count_must_suit_the_group_norm(self) -> None:
         with self.assertRaises(ValueError):
-            _flow_policy(8, action_dim=2, cond_dim=COND_DIM, unet_dim=12)
+            _flow_policy(8, position_dim=2, obs_cond_dim=COND_DIM, unet_dim=12)
 
     def test_the_default_network_has_the_size_of_the_one_of_safeflowmpc(self) -> None:
-        net = _flow_policy(16, action_dim=7, cond_dim=26).velocity_net
+        net = _flow_policy(16, position_dim=7, obs_cond_dim=26).velocity_net
 
         self.assertEqual(sum(p.numel() for p in net.unet.parameters()), 3_962_311)  # dim 32, mults (1, 2, 4, 8)
 
 
-class ComputeLossActionScaleInvarianceTests(unittest.TestCase):
-    """compute_loss divides actions by action_scale before ever touching the
+class ComputeLossPositionScaleInvarianceTests(unittest.TestCase):
+    """compute_loss divides actions by position_scale before ever touching the
     x_0 ~ N(0, 1) noise prior (see FlowPolicy's own docstring for why: an
     isotropic prior trained against anisotropic raw action bounds lets
     whichever dimension has the largest physical range dominate the loss,
@@ -249,16 +277,16 @@ class ComputeLossActionScaleInvarianceTests(unittest.TestCase):
     """
 
     def test_prescaled_actions_reproduce_the_unscaled_loss(self) -> None:
-        policy = _build_policy(action_scale=None)
+        policy = _build_policy(position_scale=None)
         obs = _fake_observation(batch_size=5)
-        raw_actions = torch.randn(5, policy.velocity_net.prediction_horizon, policy.velocity_net.action_dim)
+        raw_actions = torch.randn(5, policy.velocity_net.prediction_horizon, policy.velocity_net.position_dim)
 
         torch.manual_seed(0)
         baseline_loss = policy.compute_loss(obs, raw_actions)
 
         scale = torch.tensor([2.0, 5.0])
         with torch.no_grad():
-            policy.velocity_net.action_scale.copy_(scale)
+            policy.velocity_net.position_scale.copy_(scale)
         scaled_actions = raw_actions * scale
 
         torch.manual_seed(0)
@@ -268,18 +296,18 @@ class ComputeLossActionScaleInvarianceTests(unittest.TestCase):
 
     def test_skipping_normalization_gives_a_different_loss(self) -> None:
         """Sanity check that the test above isn't vacuously true -- omitting
-        the division by action_scale for the same prescaled input must land
+        the division by position_scale for the same prescaled input must land
         on a genuinely different loss value, confirming the test can fail.
         """
-        policy = _build_policy(action_scale=None)
+        policy = _build_policy(position_scale=None)
         obs = _fake_observation(batch_size=5)
-        raw_actions = torch.randn(5, policy.velocity_net.prediction_horizon, policy.velocity_net.action_dim)
+        raw_actions = torch.randn(5, policy.velocity_net.prediction_horizon, policy.velocity_net.position_dim)
 
         torch.manual_seed(0)
         baseline_loss = policy.compute_loss(obs, raw_actions)
 
         scale = torch.tensor([2.0, 5.0])
-        scaled_actions = raw_actions * scale  # deliberately NOT re-pointing action_scale
+        scaled_actions = raw_actions * scale  # deliberately NOT re-pointing position_scale
 
         torch.manual_seed(0)
         unnormalized_loss = policy.compute_loss(obs, scaled_actions)
@@ -297,15 +325,15 @@ class IntegrateRescalesToPhysicalUnitsTests(unittest.TestCase):
         # With every weight and bias zeroed, predict_velocity is
         # identically 0 regardless of input (Linear(0)=0, Mish(0)=0
         # propagates through every layer), so the Euler loop never changes x away from its initial torch.randn
-        # draw -- the only transformation left to verify is the final "* action_scale" rescale.
+        # draw -- the only transformation left to verify is the final "* position_scale" rescale.
         scale = [1.0, 100.0]
-        policy = _build_policy(action_scale=scale)
+        policy = _build_policy(position_scale=scale)
         with torch.no_grad():
             for param in policy.velocity_net.unet.parameters():
                 param.zero_()
 
         torch.manual_seed(42)
-        expected_x0 = torch.randn(1, policy.velocity_net.prediction_horizon, policy.velocity_net.action_dim)
+        expected_x0 = torch.randn(1, policy.velocity_net.prediction_horizon, policy.velocity_net.position_dim)
 
         torch.manual_seed(42)
         positions = policy.integrate(_fake_observation(batch_size=1), _unguided).positions
@@ -350,7 +378,7 @@ class ObservationConditioningTests(unittest.TestCase):
         policy = _tracked_policy(PointMassSystem({"goal": [0.5, 0.0]}))
         observation = self._distinguishable_observation()
         expected = observation_features(observation)
-        positions = torch.randn(2, policy.velocity_net.prediction_horizon, policy.velocity_net.action_dim)
+        positions = torch.randn(2, policy.velocity_net.prediction_horizon, policy.velocity_net.position_dim)
         single = {key: value[:1] for key, value in observation.items()}
 
         with mock.patch.object(
@@ -376,7 +404,7 @@ class FlowPolicyLearnsAConditionalMappingTests(unittest.TestCase):
 
     def test_trained_policy_follows_the_mapping_and_depends_on_the_observation(self) -> None:
         torch.manual_seed(0)
-        policy = _flow_policy(4, action_dim=2, cond_dim=COND_DIM, unet_dim=16, unet_dim_mults=(1, 2), num_inference_steps=8)
+        policy = _flow_policy(4, position_dim=2, obs_cond_dim=COND_DIM, unet_dim=16, unet_dim_mults=(1, 2), num_inference_steps=8)
         mixing = torch.randn(COND_DIM, 8) * 0.5
 
         def make_batch(size: int) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
@@ -388,7 +416,7 @@ class FlowPolicyLearnsAConditionalMappingTests(unittest.TestCase):
             }
             return observation, torch.tanh(features @ mixing).reshape(size, 4, 2)
 
-        optimizer = torch.optim.Adam(policy.parameters(), lr=5e-3)
+        optimizer = torch.optim.Adam(policy.network.parameters(), lr=5e-3)
         for _ in range(200):
             observation, target = make_batch(64)
             loss = policy.compute_loss(observation, target)
@@ -458,14 +486,6 @@ class FlowTimeDeviceTests(unittest.TestCase):
         torch.testing.assert_close(first, second)
 
 
-class CompiledCheckpointTests(unittest.TestCase):
-    def test_keys_of_a_torch_compiled_network_load(self) -> None:
-        policy = _build_policy()
-        compiled = {name.replace("net.", "net._orig_mod.", 1): value.clone() for name, value in policy.state_dict().items()}
-        self.assertTrue(any("_orig_mod" in name for name in compiled))
-        _build_policy().load_network_state_dict(compiled)
-
-
 class SelectActionTests(unittest.TestCase):
     """select_action integrates the positions of the flow, guided at every Euler step, and returns the jerks with which the
     tracker executes the final chunk."""
@@ -475,7 +495,7 @@ class SelectActionTests(unittest.TestCase):
         self.batch = _point_mass_batch(self.simulator, np.zeros(6))
 
     def test_it_returns_a_chunk_of_jerks_within_the_limits(self) -> None:
-        policy = _tracked_policy(self.simulator, action_scale=(1.0, 1.0))
+        policy = _tracked_policy(self.simulator, position_scale=(1.0, 1.0))
 
         chunk = policy.select_action(self.batch)
 
@@ -488,7 +508,7 @@ class SelectActionTests(unittest.TestCase):
             for param in policy.velocity_net.unet.parameters():
                 param.zero_()  # the iterate never leaves its noise draw
         torch.manual_seed(5)
-        draw = torch.randn(1, 4, 2) * policy.velocity_net.action_scale
+        draw = torch.randn(1, 4, 2) * policy.velocity_net.position_scale
         jerks = np.arange(8, dtype=float).reshape(4, 2)
 
         with mock.patch.object(policy, "guide", side_effect=lambda _, proposal: proposal), mock.patch.object(
@@ -549,10 +569,14 @@ class FlowIteratesTests(unittest.TestCase):
         simulator = FrankaSystem(pinned_config())
         n, horizon = simulator.n, 4
         spec = _spec(
-            action_dim=n, cond_dim=simulator.environment_dim + n * HISTORY, prediction_horizon=horizon,
-            num_inference_steps=1, action_scale=tuple(simulator.position_scale),
+            position_dim=n,
+            cond_dim=simulator.environment_dim + n * HISTORY,
+            prediction_horizon=horizon,
+            num_inference_steps=1,
+            position_scale=tuple(simulator.position_scale),
         )
-        policy = PolicyFactory.create(spec, simulator, pinned_config()).eval()
+        policy = PolicyFactory.create(spec, simulator, pinned_config())
+        policy.network.eval()
         state = np.concatenate([Q_READY, np.zeros(2 * n)])
         observation = simulator.policy_observation(simulator.observe(state), np.tile(Q_READY, HISTORY))
         batch = {name: torch.as_tensor(value)[None] for name, value in observation.items()}
@@ -579,7 +603,7 @@ class PolicyFactoryTests(unittest.TestCase):
         self.assertEqual(policy.velocity_net.prediction_horizon, 4)
         self.assertEqual(policy.velocity_net.num_inference_steps, 4)
         self.assertEqual(policy.velocity_net.obs_cond_dim, COND_DIM)
-        torch.testing.assert_close(policy.velocity_net.action_scale, torch.tensor([1.0, 2.0]))
+        torch.testing.assert_close(policy.velocity_net.position_scale, torch.tensor([1.0, 2.0]))
 
     def test_the_names_are_the_registered_policies(self) -> None:
         self.assertEqual(PolicyFactory.names(), ("flow", "maniflow", "safeflow", "safemaniflow"))
@@ -596,11 +620,9 @@ class PolicyFactoryTests(unittest.TestCase):
                 with self.assertRaises(ValueError) as ctx:
                     PolicyFactory.create(_spec(policy_type), PointMassSystem({}), {})
                 self.assertIn("flow", str(ctx.exception))
-                with self.assertRaises(ValueError):
-                    PolicyFactory.requires_safe_paths(policy_type)
 
     def test_integrate_returns_correction_result_actions_and_positions(self) -> None:
-        from learning.models.flow_policy import CorrectionResult
+        from learning.flow.flow_policy import CorrectionResult
 
         policy = _build_policy()
         expected_actions = np.full((4, 2), 0.75)

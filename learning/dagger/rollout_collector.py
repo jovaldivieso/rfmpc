@@ -10,16 +10,16 @@ import torch
 from learning.data_utils import format_dataset_frame
 from planning.planner import Planner
 from planning.planner_solve_error import PlannerSolveError
-from systems.position_history import PositionHistory
-from systems.rollout_termination_tracker import RolloutTerminationTracker
-from systems.seed_utils import (
+from systems.dynamics.triple_integrator_base import TripleIntegratorBase
+from systems.rollout.position_history import PositionHistory
+from systems.rollout.rollout_termination_tracker import RolloutTerminationTracker
+from systems.rollout.seed_utils import (
     action_noise_seed_for_rollout,
     expert_mixing_seed_for_rollout,
     initial_state_seed_for_rollout,
     torch_inference_seed_for_rollout,
 )
 from systems.system_simulator import SystemSimulator
-from systems.triple_integrator_base import TripleIntegratorBase
 
 from .episode_starts import EpisodeStarts
 from .policy_action import apply_execution_noise, make_policy_action_fn
@@ -144,7 +144,7 @@ class RolloutCollector:
         )
         if self.policy_reset_fn is not None:
             if isinstance(self.simulator, TripleIntegratorBase):
-                self.policy_reset_fn(self.simulator.goal_errors(state)[0])
+                self.policy_reset_fn(self.simulator.compute_goal_errors(state)[0])
             else:
                 self.policy_reset_fn()
         self.expert_planner.reset()

@@ -40,9 +40,9 @@ from .franka_config import (
 )
 from .franka_kinematics import franka_kinematics
 from .franka_model import Q_READY, TCP_FRAME, build_model, build_robot
+from systems.dynamics.plant_limits import PlantLimits
+from systems.dynamics.triple_integrator_base import TripleIntegratorBase
 from systems.manifolds.surface_factory import SurfaceFactory
-from systems.plant_limits import PlantLimits
-from systems.triple_integrator_base import TripleIntegratorBase
 from .surface_sampler import SurfaceSampler
 from .workspace_sampler import WorkspaceSampler, workspace_contains
 
@@ -172,10 +172,10 @@ class FrankaSystem(TripleIntegratorBase):
         frame, the state, and the history of positions."""
         obs_array = np.asarray(obs, dtype=float)
         goal, state = obs_array[:POSE_DIM], obs_array[POSE_DIM:]
-        relative = self.tcp_placement(state[: self.n]).actInv(self.vector_pose(goal))
+        relative = self.tcp_placement(state[: self.n]).actInv(self.decode_pose_vector(goal))
         sphere_centers = self.collision_spheres(state[: self.n])[0]
         return {
-            "observation.environment_state": np.concatenate([self.pose_vector(relative), sphere_centers.ravel()]).astype(
+            "observation.environment_state": np.concatenate([self.encode_pose_vector(relative), sphere_centers.ravel()]).astype(
                 np.float32
             ),
             "observation.state": state.astype(np.float32),
@@ -186,27 +186,27 @@ class FrankaSystem(TripleIntegratorBase):
         """The observation ``[goal, state]`` of a policy observation: the goal in the TCP frame in the given state
         gives the goal pose, ``T_goal = T_tcp T_rel``."""
         state_array = np.asarray(state, dtype=float)
-        goal = self.tcp_placement(state_array[: self.n]) * self.vector_pose(
+        goal = self.tcp_placement(state_array[: self.n]) * self.decode_pose_vector(
             np.asarray(environment_state, dtype=float)[:POSE_DIM]
         )
-        return np.concatenate([self.pose_vector(goal), state_array])
+        return np.concatenate([self.encode_pose_vector(goal), state_array])
 
-    def goal_errors(self, state: np.ndarray, goal: np.ndarray | None = None) -> tuple[float, float]:
+    def compute_goal_errors(self, state: np.ndarray, goal: np.ndarray | None = None) -> tuple[float, float]:
         """TCP position error [m] and orientation error [rad] of ``state`` with respect to ``goal`` (or ``self.goal``)."""
         target_goal = self.goal if goal is None else np.asarray(goal, dtype=float)
-        pose, goal_pose = self.tcp_placement(np.asarray(state, dtype=float)[: self.n]), self.vector_pose(target_goal)
+        pose, goal_pose = self.tcp_placement(np.asarray(state, dtype=float)[: self.n]), self.decode_pose_vector(target_goal)
         position_error = np.linalg.norm(pose.translation - goal_pose.translation)
         return float(position_error), float(np.linalg.norm(pin.log3(pose.rotation.T @ goal_pose.rotation)))
 
     # --- kinematics ----------------------------------------------------------
 
     @staticmethod
-    def pose_vector(pose: pin.SE3) -> np.ndarray:
+    def encode_pose_vector(pose: pin.SE3) -> np.ndarray:
         """A pose as ``[position, rotation matrix row-major]``."""
         return np.concatenate([pose.translation, pose.rotation.ravel()])
 
     @staticmethod
-    def vector_pose(vector: np.ndarray) -> pin.SE3:
+    def decode_pose_vector(vector: np.ndarray) -> pin.SE3:
         """The pose of a ``[position, rotation matrix row-major]`` vector."""
         vector = np.asarray(vector, dtype=float)
         return pin.SE3(vector[3:].reshape(3, 3), vector[:3])
@@ -216,7 +216,7 @@ class FrankaSystem(TripleIntegratorBase):
         pin.updateFramePlacements(self.model, self._data)
         return self._data.oMf[self.tcp_id].copy()
 
-    def goal_task_error(self, q: np.ndarray, goal: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+    def compute_goal_task_error(self, q: np.ndarray, goal: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
         """The pose error of the TCP to the goal as the logarithm ``xi = log(T^-1 T_goal)`` in se(3) (translation part
         ``rho``, rotation vector ``phi``, in the TCP frame, like the policy observes the goal), its 6 x n Jacobian in ``q``
         with ``xi(q + dq) = xi(q) - J dq`` to first order, and the distance [m] of the TCP to the goal position.
@@ -226,13 +226,8 @@ class FrankaSystem(TripleIntegratorBase):
         Jacobian of SE(3)). ``rho`` is the translation of the screw that carries the TCP onto the goal, which couples to
         the rotation; it equals the position error in the TCP frame when there is no rotation error.
         """
-        q = np.asarray(q, dtype=float)[: self.n]
-        placement, target = self.tcp_placement(q), self.vector_pose(goal)
-        relative = placement.actInv(target)
-        error = np.array(pin.log6(relative).vector)
-        body_jacobian = np.array(pin.computeFrameJacobian(self.model, self._data, q, self.tcp_id, pin.LOCAL))
-        jacobian = np.array(pin.Jlog6(relative.inverse())) @ body_jacobian
-        return error, jacobian, float(np.linalg.norm(relative.translation))
+        q_arr = np.asarray(q, dtype=float)[: self.n]
+        return self.kinematics.compute_se3_error_and_jacobian(q_arr, self.decode_pose_vector(goal))
 
     def tcp_position(self, q: np.ndarray) -> np.ndarray:
         """The 3-D position of the TCP in configuration ``q`` (what the viewers draw)."""
@@ -240,7 +235,7 @@ class FrankaSystem(TripleIntegratorBase):
 
     def goal_transform(self, goal: np.ndarray) -> np.ndarray:
         """The 4x4 homogeneous transform of the goal TCP pose."""
-        return self.vector_pose(goal).homogeneous
+        return self.decode_pose_vector(goal).homogeneous
 
     def collision_spheres(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Bounding sphere centers (S, 3), position Jacobians (S, 3, n), and radii (S,) at configuration ``q``."""
@@ -265,7 +260,7 @@ class FrankaSystem(TripleIntegratorBase):
         if self.surface is None:
             raise RuntimeError("Surface errors requested on a system without an attached surface.")
         positions, rotations, _, _ = self.tcp_kinematics_along(q_trajectory)
-        return self.surface.tcp_surface_errors(positions, rotations)
+        return self.surface.compute_tcp_surface_errors(positions, rotations)
 
     def surface_violated(
         self,
@@ -299,7 +294,7 @@ class FrankaSystem(TripleIntegratorBase):
 
     def goal_configuration(self, goal: np.ndarray, q_reference: np.ndarray = Q_READY) -> np.ndarray:
         """The collision-free joint configuration of the ``goal`` pose (cached per goal)."""
-        pose = self.vector_pose(goal)
+        pose = self.decode_pose_vector(goal)
         q_ref = np.clip(q_reference, self.kinematics.lower, self.kinematics.upper)
         if self.kinematics.reaches_pose(q_ref, pose.translation, pose.rotation) and self.is_configuration_clear_of_body(q_ref):
             return q_ref
@@ -311,7 +306,7 @@ class FrankaSystem(TripleIntegratorBase):
 
     def local_goal_configuration(self, goal: np.ndarray, q_reference: np.ndarray = Q_READY) -> np.ndarray | None:
         """Warm-started local IK for ``goal`` from ``q_reference`` (preserving its nullspace basin), or ``None``."""
-        pose = self.vector_pose(goal)
+        pose = self.decode_pose_vector(goal)
         q_ref = np.clip(np.asarray(q_reference, dtype=float)[: self.n], self.kinematics.lower, self.kinematics.upper)
         if self.kinematics.reaches_pose(q_ref, pose.translation, pose.rotation) and self.is_configuration_clear_of_body(q_ref):
             return q_ref
@@ -324,7 +319,7 @@ class FrankaSystem(TripleIntegratorBase):
     def goal_configurations(self, goal: np.ndarray, q_reference: np.ndarray = Q_READY) -> list[np.ndarray]:
         """Valid IK configurations for ``goal``: local warm-started solution near ``q_reference`` first, then cached
         diverse multi-start IK solutions."""
-        pose = self.vector_pose(goal)
+        pose = self.decode_pose_vector(goal)
         q_local = self.local_goal_configuration(goal, q_reference)
         if self._cached_goal_candidates is None or not np.array_equal(goal, self._cached_goal_candidates[0]):
             try:

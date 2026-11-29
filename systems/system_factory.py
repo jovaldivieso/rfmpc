@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+from systems.dynamics.point_mass_system import PointMassSystem
 from systems.franka.franka_system import FrankaSystem
-from systems.point_mass_system import PointMassSystem
 from systems.system_simulator import SystemSimulator
 
 # The systems the config can choose (``system``)

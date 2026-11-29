@@ -9,8 +9,8 @@ from typing import Any
 
 import torch
 
-from learning.models.exponential_moving_average import ExponentialMovingAverage
-from learning.models.action_policy import ActionPolicy
+from learning.dagger.exponential_moving_average import ExponentialMovingAverage
+from learning.action_policy import ActionPolicy
 
 
 def atomic_torch_save(payload: Mapping[str, Any], target_path: Path) -> None:
@@ -29,7 +29,7 @@ def atomic_torch_save(payload: Mapping[str, Any], target_path: Path) -> None:
 class CheckpointStore:
     """Manages reading/validating initialization checkpoints and atomically writing round checkpoints."""
 
-    def __init__(self, checkpoint_dir: Path, prefix: str = "flow_dagger") -> None:
+    def __init__(self, checkpoint_dir: Path, prefix: str = "dagger") -> None:
         self.checkpoint_dir = checkpoint_dir
         self.prefix = prefix
 
@@ -56,9 +56,9 @@ class CheckpointStore:
         for name in ("model_state_dict", "ema_model_state_dict"):
             if not all(torch.isfinite(t).all() for t in checkpoint[name].values() if t.is_floating_point()):
                 raise ValueError(f"Cannot start from {path}: its '{name}' has non-finite weights.")
-        policy.load_network_state_dict(checkpoint["ema_model_state_dict"])
-        ema = ExponentialMovingAverage(policy)
-        policy.load_network_state_dict(checkpoint["model_state_dict"])
+        policy.network.load_state_dict(checkpoint["ema_model_state_dict"])
+        ema = ExponentialMovingAverage(policy.network)
+        policy.network.load_state_dict(checkpoint["model_state_dict"])
         optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         return ema, int(checkpoint["iteration"])
 

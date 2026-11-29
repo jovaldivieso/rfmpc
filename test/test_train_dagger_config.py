@@ -24,17 +24,20 @@ from learning.dagger.dataset_coverage import CoverageMetrics
 from learning.dagger.dagger_eval_metrics import DaggerEvalMetrics
 from learning.dagger.dagger_trainer import MIN_LEARNING_RATE, WEIGHT_DECAY
 from learning.dagger.dataset_repository import validate_resumable_dataset_schema
-from learning.dagger.pooled_pairs import PooledPairs
 from learning.dagger.round_summary import RoundTiming
 from learning.data_utils import build_dataset_features
-from learning.flow_config import FlowConfig
-from learning.models.flow_policy import FlowPolicy
-from learning.models.policy_factory import PolicyFactory
-from learning.models.policy_spec import PolicySpec
-from learning.models.safe_flow_mpc_policy import SafeFlowMPCPolicy
-from learning.models.safe_source import PATH_SEGMENTS
+from learning.flow.flow_config import FlowConfig
+from learning.flow.flow_training_preparer import FlowTrainingPreparer
+from learning.flow.pooled_pairs import PooledPairs
+from learning.flow.safe_source import PATH_SEGMENTS
+from learning.flow.unet_config import UnetConfig
+from learning.action_policy import PreparedTrainingData
+from learning.manifolds.euclidean_manifold import EuclideanManifold
+from learning.flow.flow_policy import FlowPolicy
+from learning.policy_factory import PolicyFactory
+from learning.policy_spec import PolicySpec
+from learning.flow.safe_flow_mpc_policy import SafeFlowMPCPolicy
 from learning.train_dagger import DaggerConfig, DaggerTrainer
-from learning.unet_config import UnetConfig
 
 EXPERT_CONFIG_PATH = os.path.join(PROJECT_ROOT, "scripts", "config", "franka_config.yaml")
 
@@ -63,11 +66,11 @@ def _minimal_dagger_config(**overrides: object) -> DaggerConfig:
         eval_action_noise_std=0.0,
         batch_size=64,
         learning_rate=1e-3,
-        unet=UnetConfig(dim=8, dim_mults=(1, 2)),
         prediction_horizon=6,
         execution_horizon=2,
+        history_length=FlowConfig().history_length,
         policy_type="flow",
-        flow_config=FlowConfig(),
+        policy_params={"unet_dim": 8, "unet_dim_mults": (1, 2), "num_inference_steps": FlowConfig().num_inference_steps},
         checkpoint_dir=Path("unused"),
         seed=0,
         max_train_steps=None,
@@ -314,8 +317,8 @@ class DaggerTrainerSummaryYamlTests(unittest.TestCase):
                 round_index=2,
                 train_loss=0.33,
                 eval_metrics=eval_metrics,
-                latest_checkpoint=checkpoint_dir / "flow_dagger_checkpoint.pt",
-                iteration_checkpoint=checkpoint_dir / "flow_dagger_iter_002.pt",
+                latest_checkpoint=checkpoint_dir / "dagger_checkpoint.pt",
+                iteration_checkpoint=checkpoint_dir / "dagger_iter_002.pt",
             )
             for round_index, (attempts, discarded, truncated, planner_failures, fallbacks) in (
                 (3, (12, 2, 4, 6, 5)), (4, (9, 1, 0, 1, 0))
@@ -540,11 +543,15 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
                     "experiment_config": self._expert_config(),
                     "dataset_root": tmpdir / "dataset",
                     "checkpoint_dir": tmpdir / "checkpoints",
-                    "unet": self.UNET,
                     "prediction_horizon": self.PREDICTION_HORIZON,
                     "execution_horizon": self.EXECUTION_HORIZON,
+                    "history_length": self.HISTORY_LENGTH,
                     "policy_type": policy_type,
-                    "flow_config": FlowConfig(num_inference_steps=self.NUM_INFERENCE_STEPS, history_length=self.HISTORY_LENGTH),
+                    "policy_params": {
+                        "unet_dim": self.UNET.dim,
+                        "unet_dim_mults": tuple(self.UNET.dim_mults),
+                        "num_inference_steps": self.NUM_INFERENCE_STEPS,
+                    },
                     **overrides,
                 }
             )
@@ -569,13 +576,13 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
         )
         self.assertIsInstance(trainer.policy, FlowPolicy)
         velocity_net = trainer.policy.velocity_net
-        self.assertEqual((velocity_net.obs_cond_dim, velocity_net.action_dim), (self.COND_DIM, 7))
+        self.assertEqual((velocity_net.obs_cond_dim, velocity_net.position_dim), (self.COND_DIM, 7))
         self.assertEqual(trainer.policy.history_length, self.HISTORY_LENGTH)
         self.assertEqual(trainer.policy.execution_horizon, self.EXECUTION_HORIZON)
         self.assertEqual(velocity_net.prediction_horizon, self.PREDICTION_HORIZON)
         self.assertEqual(velocity_net.num_inference_steps, self.NUM_INFERENCE_STEPS)
         # The chunk is positions, scaled by half the range of their joints
-        torch.testing.assert_close(velocity_net.action_scale, torch.as_tensor(trainer.simulator.position_scale, dtype=torch.float32))
+        torch.testing.assert_close(velocity_net.position_scale, torch.as_tensor(trainer.simulator.position_scale, dtype=torch.float32))
         self.assertIsNotNone(trainer.ema)
 
     def test_each_round_decays_the_learning_rate_by_a_cosine_over_twice_its_steps(self) -> None:
@@ -610,27 +617,28 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
                 trainer = self._setup_trainer(policy_type)
                 self.assertIsNot(trainer.rollout_policy, trainer.policy)
                 with torch.no_grad():
-                    for parameter in trainer.policy.parameters():
+                    for parameter in trainer.policy.network.parameters():
                         parameter.add_(1.0)  # the training weights move on, the averaged ones do not
                 trainer.ema.shadow = {name: tensor + 0.5 for name, tensor in trainer.ema.shadow.items()}
 
                 trainer._sync_rollout_policy()
 
                 expected = trainer.ema.state_dict()
-                for name, value in trainer.rollout_policy.state_dict().items():
+                for name, value in trainer.rollout_policy.network.state_dict().items():
                     self.assertEqual(value.device.type, "cpu")
                     torch.testing.assert_close(value, expected[name].cpu())
 
     def _batch(
         self, size: int, fill, paths: torch.Tensor | None = None
-    ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor | None, None]:
-        """An (observations, positions, paths, conditional) batch as the dataset loader yields it; no paths means Gaussian noise."""
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor, dict[str, torch.Tensor] | None]:
+        """An (observations, positions, extras) batch as the dataset loader yields it."""
         observations = {
             "observation.environment_state": fill(size, 81),
             "observation.state": fill(size, 21),
             "observation.history": fill(size, self.HISTORY_LENGTH * 7),
         }
-        return observations, fill(size, self.PREDICTION_HORIZON, 7), paths, None
+        extras = None if paths is None else {"paths": paths}
+        return observations, fill(size, self.PREDICTION_HORIZON, 7), extras
 
     def _saved_checkpoint(self) -> tuple[DaggerTrainer, Path]:
         """A trainer that has taken optimizer steps, and the checkpoint it saved."""
@@ -639,15 +647,15 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             trainer.train_policy_steps([batch], 3)
             trainer.save_checkpoints(training_round=2)
-        return trainer, trainer.cfg.checkpoint_dir / "flow_dagger_iter_002.pt"
+        return trainer, trainer.cfg.checkpoint_dir / "dagger_iter_002.pt"
 
     def test_a_run_can_start_from_the_weights_the_averages_and_the_optimizer_of_a_checkpoint(self) -> None:
         saved, path = self._saved_checkpoint()
 
         resumed = self._setup_trainer("flow", init_checkpoint=path)
 
-        for name, value in saved.policy.state_dict().items():
-            torch.testing.assert_close(resumed.policy.state_dict()[name], value)
+        for name, value in saved.policy.network.state_dict().items():
+            torch.testing.assert_close(resumed.policy.network.state_dict()[name], value)
             torch.testing.assert_close(resumed.ema.state_dict()[name], saved.ema.state_dict()[name])
         self.assertEqual(resumed.optimizer.state_dict()["state"].keys(), saved.optimizer.state_dict()["state"].keys())
         self.assertGreater(len(resumed.optimizer.state_dict()["state"]), 0)
@@ -659,21 +667,23 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
 
         for name, value in saved.policy.network.state_dict().items():
             torch.testing.assert_close(resumed.policy.network.state_dict()[name], value)
-            torch.testing.assert_close(resumed.ema.state_dict()["inner_policy." + name], saved.ema.state_dict()[name])
+            torch.testing.assert_close(resumed.ema.state_dict()[name], saved.ema.state_dict()[name])
 
     def test_a_checkpoint_of_another_architecture_is_rejected(self) -> None:
         _, path = self._saved_checkpoint()
 
         with self.assertRaisesRegex(ValueError, "unet"):
-            self._setup_trainer("flow", init_checkpoint=path, unet=UnetConfig(dim=16, dim_mults=(1, 2)))
+            self._setup_trainer(
+                "flow",
+                init_checkpoint=path,
+                policy_params={"unet_dim": 16, "unet_dim_mults": (1, 2), "num_inference_steps": self.NUM_INFERENCE_STEPS},
+            )
 
     def test_a_checkpoint_of_another_history_length_is_rejected(self) -> None:
         _, path = self._saved_checkpoint()
 
         with self.assertRaisesRegex(ValueError, "cond_dim|history_length"):
-            self._setup_trainer(
-                "flow", init_checkpoint=path, flow_config=FlowConfig(num_inference_steps=2, history_length=self.HISTORY_LENGTH + 1)
-            )
+            self._setup_trainer("flow", init_checkpoint=path, history_length=self.HISTORY_LENGTH + 1)
 
     def test_a_checkpoint_of_another_execution_horizon_is_accepted(self) -> None:
         _, path = self._saved_checkpoint()
@@ -750,8 +760,7 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
 
     def _train_safeflow_round(self, trainer: DaggerTrainer, finite: list[bool]) -> tuple[list[int], mock.MagicMock]:
         """Train a round on a dataset whose frames have a path where ``finite``; the frame indices the batches hold, and the step resolver."""
-        paths = np.zeros((len(finite), PATH_SEGMENTS + 1, self.PREDICTION_HORIZON, 7), dtype=np.float32)
-        paths[~np.array(finite)] = np.nan
+        prepared = PreparedTrainingData(usable_mask=np.array(finite, dtype=bool))
         seen: list[int] = []
 
         def run_steps(loader: object, steps: int) -> float:
@@ -760,7 +769,7 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
 
         with mock.patch("learning.dagger.dataset_repository.LeRobotDataset", return_value=_IndexedDataset(len(finite))), \
                 mock.patch("learning.dagger.dagger_trainer.resolve_round_steps", return_value=(1, 1.0)) as resolve, \
-                mock.patch.object(trainer, "_safe_pairs", return_value=_FramePaths(paths)), \
+                mock.patch.object(trainer.policy, "prepare_training_data", return_value=prepared), \
                 mock.patch("learning.dagger.dataset_repository.create_collate_fn", return_value=lambda batch: [sample["index"] for sample in batch]), \
                 mock.patch.object(trainer, "train_policy_steps", side_effect=run_steps), \
                 contextlib.redirect_stdout(io.StringIO()) as output:
@@ -769,7 +778,7 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
         return seen, resolve
 
     def test_a_safeflow_round_trains_only_on_the_frames_with_a_path_and_resolves_its_steps_from_them(self) -> None:
-        trainer = self._setup_trainer("safeflow", flow_config=FlowConfig(num_inference_steps=2, history_length=self.HISTORY_LENGTH))
+        trainer = self._setup_trainer("safeflow")
 
         seen, resolve = self._train_safeflow_round(trainer, [True, False, True, True, False, True])
 
@@ -778,21 +787,22 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
         self.assertIn("Training on 4 of 6 aggregated frames", self.output)
 
     def test_a_safeflow_round_collates_its_batches_with_the_safe_pairs(self) -> None:
-        trainer = self._setup_trainer("safeflow", flow_config=FlowConfig(num_inference_steps=2, history_length=self.HISTORY_LENGTH))
-        pairs = _FramePaths(np.zeros((2, PATH_SEGMENTS + 1, self.PREDICTION_HORIZON, 7), dtype=np.float32))
+        trainer = self._setup_trainer("safeflow")
+        collate_extras = lambda indices: {}
+        prepared = PreparedTrainingData(usable_mask=np.array([True, True]), collate_extras=collate_extras)
 
         with mock.patch("learning.dagger.dataset_repository.LeRobotDataset", return_value=_IndexedDataset(2)), \
                 mock.patch("learning.dagger.dagger_trainer.resolve_round_steps", return_value=(1, 1.0)), \
-                mock.patch.object(trainer, "_safe_pairs", return_value=pairs), \
+                mock.patch.object(trainer.policy, "prepare_training_data", return_value=prepared), \
                 mock.patch.object(trainer, "train_policy_steps", return_value=0.5), \
                 mock.patch("learning.dagger.dataset_repository.create_collate_fn") as collate, \
                 contextlib.redirect_stdout(io.StringIO()):
             trainer.train_on_aggregate("retrain", 3, 1.0)
 
-        collate.assert_called_once_with(self.PREDICTION_HORIZON, pairs, None)
+        collate.assert_called_once_with(self.PREDICTION_HORIZON, collate_extras)
 
     def test_a_safeflow_round_without_any_frame_with_a_path_is_rejected(self) -> None:
-        trainer = self._setup_trainer("safeflow", flow_config=FlowConfig(num_inference_steps=2, history_length=self.HISTORY_LENGTH))
+        trainer = self._setup_trainer("safeflow")
 
         with self.assertRaisesRegex(RuntimeError, "No valid frame of the dataset"):
             self._train_safeflow_round(trainer, [False, False])
@@ -855,9 +865,9 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()):
                     trainer.save_checkpoints(training_round=2)
 
-                # Both files evaluate_policy.py / resumption look for, always under the flow_dagger prefix.
-                self.assertTrue((checkpoint_dir / "flow_dagger_iter_002.pt").exists())
-                checkpoint = torch.load(checkpoint_dir / "flow_dagger_checkpoint.pt", map_location="cpu", weights_only=True)
+                # Both files evaluate_policy.py / resumption look for, always under the dagger prefix.
+                self.assertTrue((checkpoint_dir / "dagger_iter_002.pt").exists())
+                checkpoint = torch.load(checkpoint_dir / "dagger_checkpoint.pt", map_location="cpu", weights_only=True)
                 self.assertEqual(
                     set(checkpoint),
                     {
@@ -881,33 +891,34 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
                     checkpoint["flow_config"],
                     {
                         "num_inference_steps": self.NUM_INFERENCE_STEPS,
-                        "action_scale": trainer.simulator.position_scale.tolist(),
+                        "position_scale": torch.as_tensor(trainer.simulator.position_scale, dtype=torch.float32).tolist(),
                     },
                 )
 
                 # 'flow' and 'safeflow' checkpoints are interchangeable: a bare FlowPolicy rebuilt
-                # from the checkpoint's own metadata loads either one (through the loading utility).
+                # from the checkpoint's own metadata loads either one natively via policy.network.
                 rebuilt = PolicyFactory.create(
                     PolicySpec(
                         policy_type="flow",
-                        action_dim=checkpoint["action_dim"],
+                        position_dim=checkpoint["action_dim"],
                         cond_dim=checkpoint["cond_dim"],
                         history_length=checkpoint["history_length"],
                         execution_horizon=checkpoint["execution_horizon"],
                         prediction_horizon=checkpoint["prediction_horizon"],
-                        unet_dim=checkpoint["unet"]["dim"],
-                        unet_dim_mults=tuple(checkpoint["unet"]["dim_mults"]),
-                        num_inference_steps=checkpoint["flow_config"]["num_inference_steps"],
-                        action_scale=tuple(checkpoint["flow_config"]["action_scale"]),
+                        position_scale=tuple(checkpoint["flow_config"]["position_scale"]),
+                        policy_params={
+                            "unet_dim": checkpoint["unet"]["dim"],
+                            "unet_dim_mults": tuple(checkpoint["unet"]["dim_mults"]),
+                            "num_inference_steps": checkpoint["flow_config"]["num_inference_steps"],
+                        },
                     ),
                     trainer.simulator,
                     trainer.seeded_config,
                 )
-                rebuilt.load_network_state_dict(checkpoint["ema_model_state_dict"])
-                prefix = "inner_policy." if policy_type == "safeflow" else ""
-                self.assertEqual({prefix + name for name in rebuilt.state_dict()}, set(checkpoint["ema_model_state_dict"]))
-                for name, value in rebuilt.state_dict().items():
-                    torch.testing.assert_close(value, checkpoint["ema_model_state_dict"][prefix + name])
+                rebuilt.network.load_state_dict(checkpoint["ema_model_state_dict"])
+                self.assertEqual(set(rebuilt.network.state_dict()), set(checkpoint["ema_model_state_dict"]))
+                for name, value in rebuilt.network.state_dict().items():
+                    torch.testing.assert_close(value, checkpoint["ema_model_state_dict"][name])
 
 
 class _FakeRows:
@@ -955,11 +966,11 @@ class _FakeDataset:
 class _FakeSafeSource:
     """Gives every frame a path from its index to its negative, and records its calls."""
 
-    def __init__(self, horizon: int, action_dim: int) -> None:
-        self._shape = (horizon, action_dim)
+    def __init__(self, horizon: int, position_dim: int) -> None:
+        self._shape = (horizon, position_dim)
         self.calls: list[tuple[int, int]] = []  # (frames, index of the first)
 
-    def paths(self, states: np.ndarray, labels: np.ndarray, first_index: int) -> np.ndarray:
+    def build_safe_paths(self, states: np.ndarray, labels: np.ndarray, first_index: int) -> np.ndarray:
         self.calls.append((len(states), first_index))
         indices = (first_index + np.arange(len(states), dtype=np.float32)).reshape(-1, 1, 1, 1)
         along = np.linspace(0.0, 1.0, PATH_SEGMENTS + 1, dtype=np.float32).reshape(1, -1, 1, 1)
@@ -993,166 +1004,187 @@ class _FakePooledPairs(_FakeSafeSource):
         pass
 
     def __call__(self, states: np.ndarray, labels: np.ndarray, first_index: int) -> np.ndarray:
-        return self.paths(states, labels, first_index)
+        return self.build_safe_paths(states, labels, first_index)
 
 
-class DaggerTrainerSafePairsTests(unittest.TestCase):
-    """_safe_pairs gives every round the safe path of every frame of the dataset."""
+class FlowTrainingPreparerSafePairsTests(unittest.TestCase):
+    """FlowTrainingPreparer gives every round the safe path of every frame of the dataset when enabled."""
 
     HORIZON = 3
-    ACTION_DIM = 2
+    POSITION_DIM = 2
 
-    def _trainer(self, policy_type: str = "safeflow", **overrides: object) -> tuple[DaggerTrainer, _FakeSafeSource]:
+    def _preparer(
+        self,
+        *,
+        use_safe_paths: bool = True,
+        reuse_safe_targets: bool = False,
+    ) -> tuple[FlowTrainingPreparer, Path, _FakeSafeSource]:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        trainer = DaggerTrainer(
-            _minimal_dagger_config(policy_type=policy_type, dataset_root=root, seed=7, **overrides)
+        sim = SimpleNamespace(surface=None)
+        preparer = FlowTrainingPreparer(
+            simulator=sim,  # type: ignore[arg-type]
+            planner_config={"system": "fake"},
+            manifold=EuclideanManifold(),
+            prediction_horizon=self.HORIZON,
+            position_scale=torch.ones(self.POSITION_DIM),
+            use_safe_paths=use_safe_paths,
+            reuse_safe_targets=reuse_safe_targets,
         )
-        trainer.simulator, trainer.seeded_config = object(), {"system": "fake"}
-        trainer.prediction_horizon, trainer.action_dim = self.HORIZON, self.ACTION_DIM
-        trainer.policy = SimpleNamespace(requires_safe_paths=PolicyFactory.requires_safe_paths(policy_type))
-        source = _FakeSafeSource(self.HORIZON, self.ACTION_DIM)
-        trainer._safe_source = source
-        return trainer, source
+        source = _FakeSafeSource(self.HORIZON, self.POSITION_DIM)
+        preparer._safe_source = source
+        return preparer, root, source
 
-    def _pairs(self, trainer: DaggerTrainer, frames: int) -> tuple[object, str]:
+    def _prepare(
+        self,
+        preparer: FlowTrainingPreparer,
+        root: Path,
+        frames: int,
+        *,
+        num_workers: int = 1,
+    ) -> tuple[PreparedTrainingData, str]:
+        def load_slice(start: int) -> tuple[np.ndarray, np.ndarray]:
+            count = frames - start
+            return np.zeros((count, 4), dtype=float), np.zeros((count, self.HORIZON, self.POSITION_DIM), dtype=float)
+
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            pairs = trainer._safe_pairs(_FakeDataset(frames, self.HORIZON, self.ACTION_DIM))
-        return pairs, output.getvalue()
+            prepared = preparer.prepare_training_data(
+                frames, load_slice, root, self.POSITION_DIM, num_workers, seed=7
+            )
+        return prepared, output.getvalue()
 
     def test_the_first_round_of_a_run_gets_safe_paths_too(self) -> None:
-        trainer, source = self._trainer()
+        preparer, root, source = self._preparer()
 
-        pairs, _ = self._pairs(trainer, 5)
+        prepared, _ = self._prepare(preparer, root, 5)
 
-        self.assertEqual(len(pairs), 5)
+        self.assertIsNotNone(prepared.collate_extras)
+        self.assertEqual(len(prepared.usable_mask), 5)
         self.assertEqual(source.calls, [(5, 0)])
 
     def test_a_flow_policy_has_no_safe_paths(self) -> None:
-        trainer, source = self._trainer(policy_type="flow")
+        preparer, root, source = self._preparer(use_safe_paths=False)
 
-        pairs, _ = self._pairs(trainer, 5)
+        prepared, _ = self._prepare(preparer, root, 5)
 
-        self.assertIsNone(pairs)
+        self.assertIsNone(prepared.usable_mask)
+        self.assertIsNone(prepared.collate_extras)
         self.assertEqual(source.calls, [])
 
     def test_every_round_gets_the_paths_of_every_frame_kept_in_the_dataset_folder(self) -> None:
-        trainer, source = self._trainer()
+        preparer, root, source = self._preparer()
 
-        pairs, output = self._pairs(trainer, 5)
+        prepared, output = self._prepare(preparer, root, 5)
 
-        self.assertEqual((len(pairs), pairs.paths.shape), (5, (5, PATH_SEGMENTS + 1, self.HORIZON, self.ACTION_DIM)))
-        np.testing.assert_array_equal(pairs.paths[:, 0, 0, 0], np.arange(5))
-        np.testing.assert_array_equal(pairs.paths[:, -1, 0, 0], -np.arange(5))
+        extras = prepared.collate_extras(np.arange(5))
+        paths = extras["paths"].numpy()
+        self.assertEqual(paths.shape, (5, PATH_SEGMENTS + 1, self.HORIZON, self.POSITION_DIM))
+        np.testing.assert_array_equal(paths[:, 0, 0, 0], np.arange(5))
+        np.testing.assert_array_equal(paths[:, -1, 0, 0], -np.arange(5))
         self.assertEqual(source.calls, [(5, 0)])
-        self.assertTrue((trainer.cfg.dataset_root / "safe_pairs.npz").is_file())
+        self.assertTrue((root / "safe_pairs.npz").is_file())
         self.assertIn("Safe sources: 5 new frames, 5 in all (100% with a path)", output)
 
     def test_a_later_round_computes_only_the_paths_of_the_frames_added_since(self) -> None:
-        trainer, source = self._trainer()
-        self._pairs(trainer, 5)
+        preparer, root, source = self._preparer()
+        self._prepare(preparer, root, 5)
 
-        pairs, output = self._pairs(trainer, 8)
+        prepared, output = self._prepare(preparer, root, 8)
 
         self.assertEqual(source.calls, [(5, 0), (3, 5)])
-        np.testing.assert_array_equal(pairs.paths[:, 0, 0, 0], np.arange(8))
+        paths = prepared.collate_extras(np.arange(8))["paths"].numpy()
+        np.testing.assert_array_equal(paths[:, 0, 0, 0], np.arange(8))
         self.assertIn("Safe sources: 3 new frames, 8 in all", output)
 
     def test_the_paths_kept_from_an_earlier_run_are_reused(self) -> None:
-        trainer, _ = self._trainer()
-        self._pairs(trainer, 5)
-        resumed, source = self._trainer()
-        object.__setattr__(resumed.cfg, "dataset_root", trainer.cfg.dataset_root)
+        preparer, root, _ = self._preparer()
+        self._prepare(preparer, root, 5)
+        resumed, _, source = self._preparer()
 
-        pairs, _ = self._pairs(resumed, 5)
+        prepared, _ = self._prepare(resumed, root, 5)
 
-        self.assertEqual(len(pairs), 5)
+        self.assertEqual(len(prepared.usable_mask), 5)
         self.assertEqual(source.calls, [])
 
     def test_the_frames_without_a_path_are_reported(self) -> None:
-        trainer, source = self._trainer()
-        real_paths = source.paths
+        preparer, root, source = self._preparer()
+        real_paths = source.build_safe_paths
 
         def half_without(states: np.ndarray, labels: np.ndarray, first_index: int) -> np.ndarray:
             paths = real_paths(states, labels, first_index)
             paths[::2] = np.nan
             return paths
 
-        source.paths = half_without
+        source.build_safe_paths = half_without
 
-        _, output = self._pairs(trainer, 4)
+        _, output = self._prepare(preparer, root, 4)
 
         self.assertIn("(50% with a path)", output)
 
     def test_a_few_new_frames_are_computed_serially_whatever_the_workers(self) -> None:
-        trainer, source = self._trainer(num_workers=4)
+        preparer, root, source = self._preparer()
         _FakePooledPairs.instances.clear()
 
-        with mock.patch("learning.dagger.dagger_trainer.PooledPairs", _FakePooledPairs):
-            self._pairs(trainer, _FakePooledPairs.CHUNK)
+        with mock.patch("learning.flow.flow_training_preparer.PooledPairs", _FakePooledPairs):
+            self._prepare(preparer, root, _FakePooledPairs.CHUNK, num_workers=4)
 
         self.assertEqual(source.calls, [(_FakePooledPairs.CHUNK, 0)])
         self.assertEqual(_FakePooledPairs.instances, [])
 
     def test_many_new_frames_are_computed_by_the_pool_when_there_are_workers(self) -> None:
-        trainer, source = self._trainer(num_workers=4)
+        preparer, root, source = self._preparer()
         _FakePooledPairs.instances.clear()
         frames = _FakePooledPairs.CHUNK + 1
 
-        with mock.patch("learning.dagger.dagger_trainer.PooledPairs", _FakePooledPairs):
-            pairs, _ = self._pairs(trainer, frames)
+        with mock.patch("learning.flow.flow_training_preparer.PooledPairs", _FakePooledPairs):
+            prepared, _ = self._prepare(preparer, root, frames, num_workers=4)
 
         self.assertEqual(source.calls, [])
         (pool,) = _FakePooledPairs.instances
-        self.assertEqual((pool.workers, pool.calls, len(pairs)), (4, [(frames, 0)], frames))
+        self.assertEqual((pool.workers, pool.calls, len(prepared.usable_mask)), (4, [(frames, 0)], frames))
 
     def test_many_new_frames_are_computed_serially_with_a_single_worker(self) -> None:
-        trainer, source = self._trainer(num_workers=1)
+        preparer, root, source = self._preparer()
         _FakePooledPairs.instances.clear()
         frames = _FakePooledPairs.CHUNK + 1
 
-        with mock.patch("learning.dagger.dagger_trainer.PooledPairs", _FakePooledPairs):
-            self._pairs(trainer, frames)
+        with mock.patch("learning.flow.flow_training_preparer.PooledPairs", _FakePooledPairs):
+            self._prepare(preparer, root, frames, num_workers=1)
 
         self.assertEqual(source.calls, [(frames, 0)])
         self.assertEqual(_FakePooledPairs.instances, [])
 
     def test_the_choice_of_the_pool_counts_the_new_frames_not_all_of_them(self) -> None:
-        trainer, source = self._trainer(num_workers=1)
-        self._pairs(trainer, _FakePooledPairs.CHUNK + 1)
-        object.__setattr__(trainer.cfg, "num_workers", 4)
+        preparer, root, source = self._preparer()
+        self._prepare(preparer, root, _FakePooledPairs.CHUNK + 1, num_workers=1)
         _FakePooledPairs.instances.clear()
 
-        with mock.patch("learning.dagger.dagger_trainer.PooledPairs", _FakePooledPairs):
-            self._pairs(trainer, _FakePooledPairs.CHUNK + 6)
+        with mock.patch("learning.flow.flow_training_preparer.PooledPairs", _FakePooledPairs):
+            self._prepare(preparer, root, _FakePooledPairs.CHUNK + 6, num_workers=4)
 
         self.assertEqual(source.calls[-1], (5, _FakePooledPairs.CHUNK + 1))
         self.assertEqual(_FakePooledPairs.instances, [])
 
-    def test_reuse_safe_targets_matches_expert_and_prediction_horizon(self) -> None:
-        # Pool path (num_workers=4, > CHUNK frames) forwards reuse_safe_targets to PooledPairs
-        trainer_match, _ = self._trainer(num_workers=4)
-        trainer_match.seeded_config = {"system": "fake", "horizon": self.HORIZON}
+    def test_reuse_safe_targets_forwards_flag_to_pool_and_serial_source(self) -> None:
+        preparer_match, root_match, _ = self._preparer(reuse_safe_targets=True)
         _FakePooledPairs.instances.clear()
-        with mock.patch("learning.dagger.dagger_trainer.PooledPairs", _FakePooledPairs):
-            self._pairs(trainer_match, _FakePooledPairs.CHUNK + 1)
+        with mock.patch("learning.flow.flow_training_preparer.PooledPairs", _FakePooledPairs):
+            self._prepare(preparer_match, root_match, _FakePooledPairs.CHUNK + 1, num_workers=4)
         self.assertTrue(_FakePooledPairs.instances[0].reuse_safe_targets)
 
-        trainer_mismatch, _ = self._trainer(num_workers=4)
-        trainer_mismatch.seeded_config = {"system": "fake", "horizon": self.HORIZON + 4}
+        preparer_mismatch, root_mismatch, _ = self._preparer(reuse_safe_targets=False)
         _FakePooledPairs.instances.clear()
-        with mock.patch("learning.dagger.dagger_trainer.PooledPairs", _FakePooledPairs):
-            self._pairs(trainer_mismatch, _FakePooledPairs.CHUNK + 1)
+        with mock.patch("learning.flow.flow_training_preparer.PooledPairs", _FakePooledPairs):
+            self._prepare(preparer_mismatch, root_mismatch, _FakePooledPairs.CHUNK + 1, num_workers=4)
         self.assertFalse(_FakePooledPairs.instances[0].reuse_safe_targets)
 
-        # Serial path (frames <= CHUNK) forwards reuse_safe_targets to SafeSource
-        for horizon, expected in ((self.HORIZON, True), (self.HORIZON + 4, False)):
-            trainer, _ = self._trainer(num_workers=4)
-            trainer.seeded_config = {"system": "fake", "horizon": horizon}
-            trainer._safe_source = None
-            with mock.patch("learning.dagger.dagger_trainer.SafeSource") as safe_cls:
-                safe_cls.return_value = _FakeSafeSource(self.HORIZON, self.ACTION_DIM)
-                self._pairs(trainer, 2)
+        for expected in (True, False):
+            preparer, root, _ = self._preparer(reuse_safe_targets=expected)
+            preparer._safe_source = None
+            with mock.patch("learning.flow.flow_training_preparer.TrajectoryProjector"), \
+                    mock.patch("learning.flow.flow_training_preparer.SafeSource") as safe_cls:
+                safe_cls.return_value = _FakeSafeSource(self.HORIZON, self.POSITION_DIM)
+                self._prepare(preparer, root, 2, num_workers=4)
             self.assertEqual(safe_cls.call_args.kwargs["reuse_safe_targets"], expected)
 
     def test_round_zero_offline_training_records_finite_train_loss(self) -> None:

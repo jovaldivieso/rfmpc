@@ -13,15 +13,15 @@ sys.path.insert(0, PROJECT_ROOT)
 
 from systems.configuration_error import ConfigurationError
 from systems.franka.franka_system import Q_READY, FrankaSystem
-from systems.point_mass_system import PointMassSystem
+from systems.dynamics.point_mass_system import PointMassSystem
 from systems.franka.workspace_sampler import WORKSPACE_BOX
 from learning.dagger.utils import sample_initial_state
 from ompl import util as ou
 from planning.config import validate_system_config
-from planning.expert_config import ExpertConfig
-from planning.ompl_planner import OmplPlanner, initialize_ompl
 from planning.planner import Planner
 from planning.planner_solve_error import PlannerSolveError
+from planning.planners.expert_config import ExpertConfig
+from planning.planners.ompl_path_generator import OmplPathGenerator, initialize_ompl
 from test.planner_fixtures import PINNED_EXPERT_SETTINGS, pinned_config, pose_goal, rest_state
 
 N = 7
@@ -36,14 +36,14 @@ def _table_config(**overrides) -> dict:
     return validate_system_config(raw_config=raw_config)
 
 
-class OmplPlannerTests(unittest.TestCase):
+class OmplPathGeneratorTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.config = pinned_config()
         cls.simulator = FrankaSystem(cls.config)
         cls.start = sample_initial_state(cls.simulator, 3)  # also sets the goal of the sample
         cls.observation = cls.simulator.observe(cls.start)
-        cls.planner = OmplPlanner(cls.simulator, ExpertConfig.from_mapping(cls.config))
+        cls.planner = OmplPathGenerator(cls.simulator, ExpertConfig.from_mapping(cls.config))
         cls.path = cls.planner.path(cls.observation)
 
     def test_it_only_plans_a_path_and_is_no_expert(self) -> None:
@@ -58,7 +58,7 @@ class OmplPlannerTests(unittest.TestCase):
 
     def test_the_path_runs_from_the_start_to_the_goal_configuration(self) -> None:
         np.testing.assert_array_equal(self.path[0], self.start[:N])
-        self.assertLess(max(self.simulator.goal_errors(self.path[-1])), 1e-4)
+        self.assertLess(max(self.simulator.compute_goal_errors(self.path[-1])), 1e-4)
 
     def test_every_waypoint_is_inside_the_joint_limits(self) -> None:
         self.assertTrue(np.all(self.path >= self.simulator.path_lower - 1e-9) and np.all(self.path <= self.simulator.path_upper + 1e-9))
@@ -75,11 +75,11 @@ class OmplPlannerTests(unittest.TestCase):
         again = self.planner.path(self.observation)
 
         np.testing.assert_array_equal(again[0], self.start[:N])
-        self.assertLess(max(self.simulator.goal_errors(again[-1])), 1e-4)
+        self.assertLess(max(self.simulator.compute_goal_errors(again[-1])), 1e-4)
 
     def test_initialize_ompl_sets_the_seed_and_the_log_level_and_building_a_planner_does_not(self) -> None:
-        with mock.patch("planning.ompl_planner.ou.RNG") as rng, mock.patch("planning.ompl_planner.ou.setLogLevel") as log:
-            OmplPlanner(self.simulator, ExpertConfig.from_mapping({**self.config, "ompl_seed": 7}))
+        with mock.patch("planning.planners.ompl_path_generator.ou.RNG") as rng, mock.patch("planning.planners.ompl_path_generator.ou.setLogLevel") as log:
+            OmplPathGenerator(self.simulator, ExpertConfig.from_mapping({**self.config, "ompl_seed": 7}))
             rng.setSeed.assert_not_called()
             log.assert_not_called()
 
@@ -105,27 +105,27 @@ class OmplPlannerTests(unittest.TestCase):
         q0 = rest_state(simulator)[:N]
         goal = pose_goal(simulator, q0)
         simulator.set_goal(goal)
-        jacobian = simulator.goal_task_error(q0, goal)[1]
+        jacobian = simulator.compute_goal_task_error(q0, goal)[1]
         q_shifted = q0 + 0.25 * np.linalg.svd(jacobian)[2][-1] - 0.05 * np.linalg.pinv(jacobian)[:, 0]
         state = np.concatenate([q_shifted, np.zeros(2 * N)])
         q_local = simulator.local_goal_configuration(goal, q_shifted)
         assert q_local is not None
 
-        path = OmplPlanner(simulator, ExpertConfig.from_mapping(self.config)).path(simulator.observe(state))
+        path = OmplPathGenerator(simulator, ExpertConfig.from_mapping(self.config)).path(simulator.observe(state))
 
-        self.assertLess(max(simulator.goal_errors(path[-1])), 1e-4)
+        self.assertLess(max(simulator.compute_goal_errors(path[-1])), 1e-4)
         np.testing.assert_allclose(path[-1], q_local, atol=1e-4)
         self.assertGreater(float(np.linalg.norm(path[-1] - q0)), 0.15)
 
 
-class OmplPlannerAmongObstaclesTests(unittest.TestCase):
+class OmplPathGeneratorAmongObstaclesTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.config = _table_config()
         cls.simulator = FrankaSystem(cls.config)
         cls.start = sample_initial_state(cls.simulator, 2)
         cls.observation = cls.simulator.observe(cls.start)
-        cls.planner = OmplPlanner(cls.simulator, ExpertConfig.from_mapping(cls.config))
+        cls.planner = OmplPathGenerator(cls.simulator, ExpertConfig.from_mapping(cls.config))
         cls.path = cls.planner.path(cls.observation)
 
     def test_every_waypoint_and_the_motions_between_them_are_collision_free(self) -> None:
@@ -136,7 +136,7 @@ class OmplPlannerAmongObstaclesTests(unittest.TestCase):
             self.assertTrue(collision.trajectory_is_collision_free(motion))
 
     def test_the_path_ends_at_the_goal(self) -> None:
-        self.assertLess(max(self.simulator.goal_errors(self.path[-1])), 1e-4)
+        self.assertLess(max(self.simulator.compute_goal_errors(self.path[-1])), 1e-4)
 
     def test_a_start_in_collision_raises(self) -> None:
         simulator = self.simulator
@@ -147,7 +147,7 @@ class OmplPlannerAmongObstaclesTests(unittest.TestCase):
         blocked.set_goal(simulator.goal)
 
         with self.assertRaisesRegex(PlannerSolveError, "start configuration is in collision"):
-            OmplPlanner(blocked, ExpertConfig.from_mapping(self.config)).path(blocked.observe(in_collision))
+            OmplPathGenerator(blocked, ExpertConfig.from_mapping(self.config)).path(blocked.observe(in_collision))
 
     def test_a_goal_in_collision_raises(self) -> None:
         goal_centers, _, _ = self.simulator.collision_spheres(self.path[-1])
@@ -155,10 +155,10 @@ class OmplPlannerAmongObstaclesTests(unittest.TestCase):
         blocked.set_goal(self.simulator.goal)
 
         with self.assertRaises(PlannerSolveError):
-            OmplPlanner(blocked, ExpertConfig.from_mapping(self.config)).path(blocked.observe(self.start))
+            OmplPathGenerator(blocked, ExpertConfig.from_mapping(self.config)).path(blocked.observe(self.start))
 
     def test_no_path_within_the_timeout_raises(self) -> None:
-        planner = OmplPlanner(self.simulator, ExpertConfig.from_mapping({**self.config, "ompl_timeout": 1e-9}))
+        planner = OmplPathGenerator(self.simulator, ExpertConfig.from_mapping({**self.config, "ompl_timeout": 1e-9}))
 
         with self.assertRaisesRegex(PlannerSolveError, "no path"):
             planner.path(self.observation)
@@ -172,7 +172,7 @@ JOINT_STEP = 0.005  # rad between the configurations a motion is sampled at
 BETWEEN_CHECKS = 0.005  # m the end effector may cross a face of the workspace between two validity checks of a motion
 
 
-class OmplPlannerInTheWorkspaceTests(unittest.TestCase):
+class OmplPathGeneratorInTheWorkspaceTests(unittest.TestCase):
     def test_a_start_with_the_end_effector_outside_the_workspace_raises(self) -> None:
         config = pinned_config()
         simulator = FrankaSystem(config)
@@ -180,7 +180,7 @@ class OmplPlannerInTheWorkspaceTests(unittest.TestCase):
         start[0] += 1.2  # swings the end effector around the base to in front of the workspace
 
         with self.assertRaisesRegex(PlannerSolveError, "start configuration is outside the workspace"):
-            OmplPlanner(simulator, ExpertConfig.from_mapping(config)).path(simulator.observe(start))
+            OmplPathGenerator(simulator, ExpertConfig.from_mapping(config)).path(simulator.observe(start))
 
     def test_a_goal_with_the_end_effector_outside_the_workspace_raises(self) -> None:
         config = pinned_config()
@@ -190,7 +190,7 @@ class OmplPlannerInTheWorkspaceTests(unittest.TestCase):
         simulator.set_goal(pose_goal(simulator, above))
 
         with self.assertRaisesRegex(PlannerSolveError, "goal configuration is outside the workspace"):
-            OmplPlanner(simulator, ExpertConfig.from_mapping(config)).path(simulator.observe(rest_state(simulator)))
+            OmplPathGenerator(simulator, ExpertConfig.from_mapping(config)).path(simulator.observe(rest_state(simulator)))
 
     def test_the_path_between_the_two_sides_of_a_wall_stays_in_the_workspace_and_goes_through_its_slot(self) -> None:
         config = pinned_config(obstacles=WALL, ompl_candidates=3)
@@ -202,7 +202,7 @@ class OmplPlannerInTheWorkspaceTests(unittest.TestCase):
         self.assertLess(simulator.tcp_position(start[:N])[1], -0.1)  # the pair is on the two sides of the wall
         self.assertGreater(simulator.goal[1], 0.1)
 
-        path = OmplPlanner(simulator, ExpertConfig.from_mapping(config)).path(simulator.observe(start))
+        path = OmplPathGenerator(simulator, ExpertConfig.from_mapping(config)).path(simulator.observe(start))
 
         configurations = [path[:1]]
         for a, b in zip(path[:-1], path[1:]):
@@ -230,8 +230,8 @@ class OmplCandidatesTests(unittest.TestCase):
         cls.observation = cls.simulator.observe(sample_initial_state(cls.simulator, 3))
         cls.start = cls.simulator.invert_obs(cls.observation)[:N]
 
-    def _planner(self, candidates: int) -> OmplPlanner:
-        return OmplPlanner(self.simulator, ExpertConfig.from_mapping({**self.config, "ompl_candidates": candidates}))
+    def _planner(self, candidates: int) -> OmplPathGenerator:
+        return OmplPathGenerator(self.simulator, ExpertConfig.from_mapping({**self.config, "ompl_candidates": candidates}))
 
     def _turn(self, joint: int, angle: float) -> np.ndarray:
         """A path that turns one joint of the start configuration by ``angle``."""
@@ -242,7 +242,7 @@ class OmplCandidatesTests(unittest.TestCase):
     def test_the_candidate_the_end_effector_travels_the_shortest_along_is_the_path(self) -> None:
         base, wrist, long_wrist = self._turn(0, 1.0), self._turn(6, 1.0), self._turn(6, 2.0)
 
-        with mock.patch.object(OmplPlanner, "_connect", side_effect=[base.copy(), wrist.copy(), long_wrist.copy()]) as connect:
+        with mock.patch.object(OmplPathGenerator, "_connect", side_effect=[base.copy(), wrist.copy(), long_wrist.copy()]) as connect:
             path = self._planner(3).path(self.observation)
 
         self.assertEqual(connect.call_count, 3)
@@ -255,7 +255,7 @@ class OmplCandidatesTests(unittest.TestCase):
 
     def test_the_end_effector_length_of_a_straight_path_of_the_point_mass_is_its_euclidean_length(self) -> None:
         simulator = PointMassSystem(validate_system_config(raw_config={"system": "triple_integrator", "dimension": 2}))
-        planner = OmplPlanner(simulator, ExpertConfig())
+        planner = OmplPathGenerator(simulator, ExpertConfig())
 
         length = planner._end_effector_length(np.array([[0.0, 0.0], [3.0, 0.0], [3.0, 4.0]]))
 
@@ -264,18 +264,18 @@ class OmplCandidatesTests(unittest.TestCase):
     def test_a_candidate_that_finds_no_path_is_left_out(self) -> None:
         candidate = self._turn(0, 1.0)
 
-        with mock.patch.object(OmplPlanner, "_connect", side_effect=[PlannerSolveError("none"), candidate.copy(), PlannerSolveError("none")]):
+        with mock.patch.object(OmplPathGenerator, "_connect", side_effect=[PlannerSolveError("none"), candidate.copy(), PlannerSolveError("none")]):
             path = self._planner(3).path(self.observation)
 
         np.testing.assert_allclose(path, candidate)
 
     def test_no_candidate_with_a_path_raises(self) -> None:
-        with mock.patch.object(OmplPlanner, "_connect", side_effect=PlannerSolveError("none")):
+        with mock.patch.object(OmplPathGenerator, "_connect", side_effect=PlannerSolveError("none")):
             with self.assertRaises(PlannerSolveError):
                 self._planner(3).path(self.observation)
 
     def test_a_single_candidate_is_planned_once(self) -> None:
-        with mock.patch.object(OmplPlanner, "_connect", side_effect=[self._turn(0, 1.0)]) as connect:
+        with mock.patch.object(OmplPathGenerator, "_connect", side_effect=[self._turn(0, 1.0)]) as connect:
             self._planner(1).path(self.observation)
 
         self.assertEqual(connect.call_count, 1)

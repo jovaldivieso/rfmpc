@@ -9,7 +9,14 @@ import numpy as np
 
 from systems.config_fields import read_float, read_vector, require_only_known_keys
 from systems.configuration_error import ConfigurationError
-from .surface_model import COMMON_SURFACE_KEYS, ROLL_SAMPLE_LIMIT, SurfaceModel, as_constant
+from .surface_model import (
+    COMMON_SURFACE_KEYS,
+    INTERPOLATION_MAX_ROLL_STEP,
+    NORM_FLOOR,
+    ROLL_SAMPLE_LIMIT,
+    SurfaceModel,
+    as_constant,
+)
 
 PLANE_SURFACE_KEYS = COMMON_SURFACE_KEYS | {"center", "normal", "width", "height"}
 
@@ -38,7 +45,7 @@ class PlaneSurface(SurfaceModel):
         self.center = np.asarray(center, dtype=float).copy()
         normal_arr = np.asarray(normal, dtype=float)
         norm = float(np.linalg.norm(normal_arr))
-        if norm <= 1e-12:
+        if norm <= NORM_FLOOR:
             raise ConfigurationError("'surface.normal' must be non-zero.")
         self.normal = normal_arr / norm
         self.width = float(width)
@@ -67,7 +74,7 @@ class PlaneSurface(SurfaceModel):
         center = read_vector(raw_surface, "center", 3, ())
         normal_raw = np.array(read_vector(raw_surface, "normal", 3, ()), dtype=float)
         norm = float(np.linalg.norm(normal_raw))
-        if norm <= 1e-12:
+        if norm <= NORM_FLOOR:
             raise ConfigurationError("'surface.normal' must have non-zero norm.")
         width = read_float(raw_surface, "width", 0.0)
         height = read_float(raw_surface, "height", 0.0)
@@ -95,15 +102,15 @@ class PlaneSurface(SurfaceModel):
             sphere_margin=surface_config["sphere_margin"],
         )
 
-    def signed_distance_and_normal(self, points: np.ndarray, xp: ModuleType = np) -> tuple[np.ndarray, np.ndarray]:
+    def compute_signed_distance_and_normal(self, points: np.ndarray, xp: ModuleType = np) -> tuple[np.ndarray, np.ndarray]:
         normal = as_constant(self.normal, points, xp)
         distances = (points - as_constant(self.center, points, xp)) @ normal
         return distances, normal * xp.ones_like(points)
 
-    def signed_distance_normal_and_shape(
+    def compute_signed_distance_normal_and_shape(
         self, points: np.ndarray, xp: ModuleType = np
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        distances, normals = self.signed_distance_and_normal(points, xp)
+        distances, normals = self.compute_signed_distance_and_normal(points, xp)
         shape = xp.zeros((*points.shape[:-1], 3, 3), dtype=points.dtype, device=points.device)
         return distances, normals, shape
 
@@ -118,9 +125,9 @@ class PlaneSurface(SurfaceModel):
         u_coord, v_coord = self._uv_coords(points)
         return (np.abs(u_coord) <= self.width / 2.0 + margin) & (np.abs(v_coord) <= self.height / 2.0 + margin)
 
-    def body_clearances(self, sphere_centers: np.ndarray) -> np.ndarray:
+    def compute_body_clearances(self, sphere_centers: np.ndarray) -> np.ndarray:
         """Distance from each sphere center to the finite patch with the half-space behind it (zero inside)."""
-        distances, _ = self.signed_distance_and_normal(sphere_centers)
+        distances, _ = self.compute_signed_distance_and_normal(sphere_centers)
         u_coord, v_coord = self._uv_coords(sphere_centers)
         du = np.maximum(np.abs(u_coord) - 0.5 * self.width, 0.0)
         dv = np.maximum(np.abs(v_coord) - 0.5 * self.height, 0.0)
@@ -130,7 +137,7 @@ class PlaneSurface(SurfaceModel):
     def num_lateral_constraints(self) -> int:
         return 2
 
-    def lateral_constraints(
+    def linearize_lateral_constraints(
         self,
         tcp_positions: np.ndarray,
         tcp_pos_jacobians: np.ndarray,
@@ -185,7 +192,7 @@ class PlaneSurface(SurfaceModel):
         dpsi = float((psi1 - psi0 + np.pi) % (2.0 * np.pi) - np.pi)
 
         dist = float(np.hypot(u1 - u0, v1 - v0))
-        steps = max(2, int(np.ceil(max(dist / spacing, abs(dpsi) / 0.25))) + 1)
+        steps = max(2, int(np.ceil(max(dist / spacing, abs(dpsi) / INTERPOLATION_MAX_ROLL_STEP))) + 1)
         alphas = np.linspace(0.0, 1.0, steps)
         us = u0 + alphas * (u1 - u0)
         vs = v0 + alphas * (v1 - v0)
@@ -200,7 +207,7 @@ class PlaneSurface(SurfaceModel):
         rotations = np.array([self._rotation_for_roll(float(psi)) for psi in psis], dtype=float)
         return positions, rotations
 
-    def mesh_spec(self) -> dict[str, Any]:
+    def build_mesh_spec(self) -> dict[str, Any]:
         return {
             "type": "plane",
             "center": self.center.copy(),

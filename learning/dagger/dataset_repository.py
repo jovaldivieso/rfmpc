@@ -11,9 +11,8 @@ import torch
 from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata
 from torch.utils.data import DataLoader, Subset
 
-from learning.dagger.conditional_samples import ConditionalSamples
-from learning.dagger.safe_pairs import SafePairs
 from learning.data_utils import create_collate_fn
+from learning.action_policy import PreparedTrainingData
 
 
 def validate_resumable_dataset_schema(
@@ -34,7 +33,7 @@ def validate_resumable_dataset_schema(
             existing_shape = tuple(int(value) for value in existing_info.get("shape", ()))
             existing_dtype = existing_info.get("dtype")
             existing_names = list(existing_info.get("names") or [])
-        if (existing_shape, existing_dtype, existing_names) != (expected_shape, expected_dtype, expected_names):
+        if (existing_shape, existing_dtype, existing_names) != (expected_shape, expected_dtype, existing_names):
             raise ValueError(
                 "Cannot resume DAgger collection: the on-disk dataset's "
                 f"'{name}' feature is (shape={existing_shape}, dtype={existing_dtype}, names={existing_names}), "
@@ -54,12 +53,12 @@ class DatasetRepository:
         repo_id: str,
         root: Path,
         prediction_horizon: int,
-        action_dim: int,
+        position_dim: int,
     ) -> None:
         self.repo_id = repo_id
         self.root = root
         self.prediction_horizon = int(prediction_horizon)
-        self.action_dim = int(action_dim)
+        self.position_dim = int(position_dim)
 
     def validate_if_exists(self, expected_features: Mapping[str, Any]) -> None:
         if self.root.exists():
@@ -92,7 +91,7 @@ class DatasetRepository:
         rows = dataset.hf_dataset.select(range(start, len(dataset)))
         states = np.asarray([row.numpy() for row in rows["observation.state"]], dtype=float)
         labels = np.asarray([row.numpy() for row in rows["action"]], dtype=float)
-        return states, labels.reshape(-1, self.prediction_horizon, self.action_dim)
+        return states, labels.reshape(-1, self.prediction_horizon, self.position_dim)
 
     def build_train_loader(
         self,
@@ -101,18 +100,12 @@ class DatasetRepository:
         batch_size: int,
         seed: int,
         policy_type: str,
-        pairs: SafePairs | None,
-        samples: ConditionalSamples | None = None,
+        prepared: PreparedTrainingData | None = None,
     ) -> tuple[DataLoader, int]:
-        """Filter usable safe-pair / conditional-sample frames and construct the training ``DataLoader``."""
+        """Filter usable frames from ``prepared`` and construct the training ``DataLoader``."""
         training_set: Any = dataset
-        valid = np.ones(len(dataset), dtype=bool)
-        if pairs is not None:
-            valid &= np.isfinite(pairs.paths).reshape(len(pairs), -1).all(axis=1)
-        if samples is not None:
-            valid &= np.isfinite(samples.knots).reshape(len(samples), -1).all(axis=1)
-        if pairs is not None or samples is not None:
-            usable = np.flatnonzero(valid)
+        if prepared is not None and prepared.usable_mask is not None:
+            usable = np.flatnonzero(prepared.usable_mask)
             if len(usable) == 0:
                 raise RuntimeError(f"No valid frame of the dataset is available to train the {policy_type} policy on.")
             training_set = Subset(dataset, usable.tolist())
@@ -122,6 +115,9 @@ class DatasetRepository:
             batch_size=batch_size,
             shuffle=True,
             generator=generator,
-            collate_fn=create_collate_fn(self.prediction_horizon, pairs, samples),
+            collate_fn=create_collate_fn(
+                self.prediction_horizon,
+                None if prepared is None else prepared.collate_extras,
+            ),
         )
         return loader, len(training_set)

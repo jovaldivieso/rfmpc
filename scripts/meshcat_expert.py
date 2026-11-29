@@ -20,15 +20,15 @@ import numpy as np
 from pinocchio.visualize import MeshcatVisualizer
 
 from systems.franka.franka_system import FrankaSystem
-from systems.rollout_termination_tracker import RolloutTerminationTracker
-from systems.seed_utils import action_noise_rng_for_rollout, default_action_noise_seed_for_config
+from systems.rollout.rollout_termination_tracker import RolloutTerminationTracker
+from systems.rollout.seed_utils import action_noise_rng_for_rollout, default_action_noise_seed_for_config
 from learning.dagger.policy_action import apply_execution_noise
 from learning.dagger.utils import sample_initial_state
 from planning.config import load_and_validate_system_config, validate_system_config
-from planning.ompl_planner import initialize_ompl
 from planning.planner import Planner
 from planning.planner_factory import PlannerFactory
 from planning.planner_solve_error import PlannerSolveError
+from planning.planners.ompl_path_generator import initialize_ompl
 
 from .meshcat_utils import draw_collision_spheres, draw_frame, draw_obstacles, draw_surface, draw_tcp_paths, draw_workspace_box, load_robot, move_collision_spheres
 
@@ -65,7 +65,7 @@ def rollout_expert(dyn: FrankaSystem, planner: Planner, initial_state: np.ndarra
 
 def summarize(dyn: FrankaSystem, rollout: dict) -> dict:
     states, actions = rollout["states"], rollout["actions"]
-    position_error, rotation_error = dyn.goal_errors(states[-1])
+    position_error, rotation_error = dyn.compute_goal_errors(states[-1])
     stats = {
         "steps": len(actions),
         "position_error": position_error,

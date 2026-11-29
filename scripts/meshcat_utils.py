@@ -130,7 +130,7 @@ def draw_surface(viz, surface) -> None:
     viz.viewer["surface"].delete()
     if surface is None:
         return
-    spec = surface.mesh_spec()
+    spec = surface.build_mesh_spec()
     if spec["type"] == "plane":
         center, normal, u, v = spec["center"], spec["normal"], spec["u"], spec["v"]
         width, height, standoff = spec["width"], spec["height"], spec["standoff_distance"]

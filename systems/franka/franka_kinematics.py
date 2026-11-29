@@ -36,6 +36,17 @@ IK_FOLLOW_MAX_STEP = 0.25
 IK_FOLLOW_CENTERING_GAIN = 0.05  # [rad] posture target step per unit of normalized offset from the middle of the joint range
 IK_CENTERING_WEIGHT = 1e-4  # mu: weight of the posture target against the task
 IK_FOLLOW_MAX_JUMP = 1.0
+IK_CANDIDATE_MIN_DISTANCE = 1e-2  # [rad] minimum Euclidean distance between distinct multi-start IK solutions
+LM_INITIAL_DAMPING = 1e-3
+LM_DAMPING_DECAY = 0.5
+LM_DAMPING_GROWTH = 5.0
+LM_MIN_DAMPING = 1e-8
+LM_MAX_DAMPING = 1e4
+LM_MAX_DAMPING_TRIALS = 8
+BOX_QP_MAX_ITERATIONS = 30
+BOX_QP_BOUND_TOL = 1e-12
+BOX_QP_STEP_EPS = 1e-15
+BOX_QP_DUAL_TOL = 1e-10
 
 
 @functools.lru_cache(maxsize=None)
@@ -74,7 +85,7 @@ def _solve_box_qp(
     g: np.ndarray,
     lo: np.ndarray,
     hi: np.ndarray,
-    max_iter: int = 30,
+    max_iter: int = BOX_QP_MAX_ITERATIONS,
 ) -> np.ndarray:
     """Solve ``min_{lo <= x <= hi} 0.5 x^T H x + g^T x`` for a small SPD ``H`` with a primal active-set method from
     ``x = 0`` (feasible: ``lo <= 0 <= hi``), one bound added or released per iteration; SciPy's ``lsq_linear`` on the
@@ -99,13 +110,13 @@ def _solve_box_qp(
         for i in range(n):
             if active[i] != 0:
                 continue
-            if x_cand[i] < lo[i] - 1e-12 and d[i] < -1e-15:
+            if x_cand[i] < lo[i] - BOX_QP_BOUND_TOL and d[i] < -BOX_QP_STEP_EPS:
                 step_alpha = (lo[i] - x[i]) / d[i]
                 if step_alpha < alpha:
                     alpha = step_alpha
                     block_idx = i
                     block_side = -1
-            elif x_cand[i] > hi[i] + 1e-12 and d[i] > 1e-15:
+            elif x_cand[i] > hi[i] + BOX_QP_BOUND_TOL and d[i] > BOX_QP_STEP_EPS:
                 step_alpha = (hi[i] - x[i]) / d[i]
                 if step_alpha < alpha:
                     alpha = step_alpha
@@ -119,7 +130,7 @@ def _solve_box_qp(
         x = np.clip(x_cand, lo, hi)
         grad = H @ x + g
         worst_idx = -1
-        worst_dual = -1e-10
+        worst_dual = -BOX_QP_DUAL_TOL
         for i in range(n):
             if active[i] < 0 and grad[i] < worst_dual:
                 worst_dual = grad[i]
@@ -308,6 +319,25 @@ class FrankaKinematics:
         rot_err = float(np.linalg.norm(pin.log3(rel.rotation)))
         return rel, xi, pos_err, rot_err
 
+    def compute_se3_jacobian(self, q: np.ndarray, relative: pin.SE3) -> np.ndarray:
+        """Exact left-perturbed SE(3) error Jacobian ``J = Jlog6(relative^-1) @ J_local`` in the TCP body frame.
+
+        Formula (Pinocchio Lie-group calculus): with ``relative = T_tcp(q)^-1 T_d`` and body twist ``nu = J_local dq``,
+        ``log6(exp(-nu) relative) = xi - J dq + O(||dq||^2)`` where ``J = Jlog6(relative^-1) J_local``.
+        Shapes: ``q (n,)``, ``relative in SE(3)`` -> ``J (6, n)``.
+        """
+        pin.computeJointJacobians(self._model, self._data, q)
+        pin.updateFramePlacement(self._model, self._data, self._frame_id)
+        j_local = np.array(pin.getFrameJacobian(self._model, self._data, self._frame_id, pin.LOCAL))
+        return np.array(pin.Jlog6(relative.inverse())) @ j_local
+
+    def compute_se3_error_and_jacobian(
+        self, q: np.ndarray, target: pin.SE3
+    ) -> tuple[np.ndarray, np.ndarray, float]:
+        """Relative SE(3) error twist ``xi = log6(T_tcp(q)^-1 T_d)``, its Jacobian ``J (6, n)``, and position error [m]."""
+        rel, xi, pos_err, _ = self._se3_error(q, target)
+        return xi, self.compute_se3_jacobian(q, rel), pos_err
+
     def reaches_pose(self, q: np.ndarray, position: np.ndarray, rotation: np.ndarray) -> bool:
         """True if ``q`` already achieves the target TCP ``(position, rotation)`` within ``IK_TOLERANCE``."""
         q_clipped = np.clip(np.asarray(q, dtype=float), self.lower, self.upper)
@@ -347,33 +377,30 @@ class FrankaKinematics:
             return 0.5 * float(xi_eval @ xi_eval) + 0.5 * mu * float((q_eval - q_center) @ (q_eval - q_center))
 
         cost = objective(q, xi)
-        lam = 1e-3
+        lam = LM_INITIAL_DAMPING
         eye = np.eye(self.n, dtype=float)
 
         for _ in range(max_iterations):
             if pos_err <= pos_tol and rot_err <= rot_tol:
                 break
-            pin.computeJointJacobians(self._model, self._data, q)
-            pin.updateFramePlacement(self._model, self._data, self._frame_id)
-            J_local = pin.getFrameJacobian(self._model, self._data, self._frame_id, pin.ReferenceFrame.LOCAL)
-            J = pin.Jlog6(rel.inverse()) @ J_local
+            J = self.compute_se3_jacobian(q, rel)
             JTJ = J.T @ J
             g = -(J.T @ xi) + mu * (q - q_center)
             lo = np.maximum(self.lower - q, -max_step)
             hi = np.minimum(self.upper - q, max_step)
 
             accepted = False
-            for _ in range(8):
+            for _ in range(LM_MAX_DAMPING_TRIALS):
                 dq = _solve_box_qp(JTJ + (lam + mu) * eye, g, lo, hi)
                 q_new = np.clip(q + dq, self.lower, self.upper)  # the QP's bounds hold already; only rounding
                 rel_new, xi_new, pe_new, re_new = self._se3_error(q_new, target)
                 cost_new = objective(q_new, xi_new)
                 if cost_new < cost:
                     q, rel, xi, pos_err, rot_err, cost = q_new, rel_new, xi_new, pe_new, re_new, cost_new
-                    lam = max(lam * 0.5, 1e-8)
+                    lam = max(lam * LM_DAMPING_DECAY, LM_MIN_DAMPING)
                     accepted = True
                     break
-                lam = min(lam * 5.0, 1e4)
+                lam = min(lam * LM_DAMPING_GROWTH, LM_MAX_DAMPING)
             if not accepted:
                 break
 
@@ -432,7 +459,9 @@ class FrankaKinematics:
                 candidate = self.inverse_kinematics(position, rotation, q_seed)
             except RuntimeError:
                 return
-            if valid(candidate) and all(float(np.linalg.norm(candidate - existing)) > 1e-2 for existing in found):
+            if valid(candidate) and all(
+                float(np.linalg.norm(candidate - existing)) > IK_CANDIDATE_MIN_DISTANCE for existing in found
+            ):
                 found.append(candidate)
 
         _try_seed(Q_READY)

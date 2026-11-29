@@ -7,11 +7,11 @@ from typing import Any, NamedTuple, Protocol
 import numpy as np
 import torch
 
-from learning.models.policy_factory import PolicyFactory
-from learning.models.policy_spec import PolicySpec
-from planning.ompl_planner import initialize_ompl
+from learning.policy_factory import PolicyFactory
+from learning.policy_spec import PolicySpec
 from planning.planner import Planner
 from planning.planner_factory import PlannerFactory
+from planning.planners.ompl_path_generator import initialize_ompl
 from systems.system_factory import SystemFactory
 from systems.system_simulator import SystemSimulator
 
@@ -54,9 +54,10 @@ class RolloutWorker:
     def _build_policy(self, spec: RolloutWorkerSpec):
         if spec.policy_spec is None:
             return None
-        policy = PolicyFactory.create(spec.policy_spec, self.simulator, spec.config).to(torch.device("cpu")).eval()
+        policy = PolicyFactory.create(spec.policy_spec, self.simulator, spec.config)
+        policy.network.to(torch.device("cpu")).eval()
         if spec.policy_state_dict is not None:
-            policy.load_network_state_dict({k: torch.as_tensor(v) for k, v in spec.policy_state_dict.items()})
+            policy.network.load_state_dict({k: torch.as_tensor(v) for k, v in spec.policy_state_dict.items()})
         return policy
 
     def __call__(self, task: int | tuple[int, int]) -> Any:

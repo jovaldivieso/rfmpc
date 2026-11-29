@@ -12,9 +12,9 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
 from planning.config import validate_system_config
+from systems.dynamics.point_mass_system import PointMassSystem
 from systems.franka.franka_system import Q_READY, FrankaSystem
-from systems.point_mass_system import PointMassSystem
-from learning.models.pose_guidance import PoseGuidance
+from learning.flow.pose_guidance import PoseGuidance
 from test.planner_fixtures import pose_goal
 
 CONFIG_PATH = os.path.join(PROJECT_ROOT, "scripts", "config", "franka_config.yaml")
@@ -62,7 +62,7 @@ class PoseGuidanceOnTheArmTests(unittest.TestCase):
             rotated = pin.exp3(angle * axis / np.linalg.norm(axis)) @ placement.rotation
             goal = np.concatenate([placement.translation + 0.1, rotated.ravel()])
 
-            error, jacobian, distance = self.simulator.goal_task_error(q, goal)
+            error, jacobian, distance = self.simulator.compute_goal_task_error(q, goal)
 
             relative = placement.actInv(pin.SE3(rotated, goal[:3]))
             np.testing.assert_allclose(error, pin.log6(relative).vector, atol=1e-12)
@@ -74,7 +74,8 @@ class PoseGuidanceOnTheArmTests(unittest.TestCase):
                 delta = np.zeros(7)
                 delta[joint] = step
                 derivative[:, joint] = (
-                    self.simulator.goal_task_error(q + delta, goal)[0] - self.simulator.goal_task_error(q - delta, goal)[0]
+                    self.simulator.compute_goal_task_error(q + delta, goal)[0]
+                    - self.simulator.compute_goal_task_error(q - delta, goal)[0]
                 ) / (2 * step)
             np.testing.assert_allclose(derivative, -jacobian, atol=1e-6, err_msg=f"orientation error of {angle} rad")
 
@@ -88,7 +89,10 @@ class PoseGuidanceOnTheArmTests(unittest.TestCase):
         guided = guidance.guide(environment_state, state, proposal)
 
         self.assertEqual(guided.shape, (HORIZON, 7))
-        self.assertLess(self.simulator.goal_errors(guided[-1])[0], 0.5 * self.simulator.goal_errors(q)[0])
+        self.assertLess(
+            self.simulator.compute_goal_errors(guided[-1])[0],
+            0.5 * self.simulator.compute_goal_errors(q)[0],
+        )
         moves = np.linalg.norm(guided - proposal, axis=1)
         self.assertLess(moves[0], 0.5 * moves[-1])
 

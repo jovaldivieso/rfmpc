@@ -12,12 +12,14 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
 from learning.dagger.utils import sample_initial_state
-from learning.models.safe_source import PATH_SEGMENTS, SafeSource
-from learning.models.surface_constraint_manifold import SurfaceConstraintManifold, build_manifold_for_system
+from learning.flow.safe_source import PATH_SEGMENTS, SURFACE_FALLBACK_JERK_SCALE, SafeSource
+from learning.manifolds.manifold_factory import build_manifold_for_system
+from learning.manifolds.surface_constraint_manifold import SurfaceConstraintManifold
 from planning.config import load_and_validate_system_config, validate_system_config
-from planning.expert_config import ExpertConfig
-from planning.path_tracking_expert import PathTrackingExpert
 from planning.planner_solve_error import PlannerSolveError
+from planning.planners.expert_config import ExpertConfig
+from planning.planners.path_tracking_planner import PathTrackingPlanner
+from planning.planners.surface_path_generator import SurfacePathGenerator
 from planning.projector.acados_kinematic_graph import SLACK_TOLERANCE, AcadosKinematicGraph
 from planning.projector.projection_config import ProjectionConfig
 from planning.projector.surface_acados_kinematic_graph import SurfaceAcadosKinematicGraph
@@ -25,13 +27,12 @@ from planning.projector.surface_constraints import TILT_CONSTRAINT_SCALE
 from planning.projector.surface_trajectory_projector import SurfaceTrajectoryProjector
 from planning.projector.tracking_cost import TrackingCost
 from planning.projector.trajectory_projector import TrajectoryProjector
-from planning.surface_path_generator import SurfacePathGenerator
 from planning.timing.trajectory_error import TrajectoryError
 from systems.configuration_error import ConfigurationError
 from systems.franka.franka_system import FrankaSystem
 from systems.manifolds.plane_surface import PlaneSurface
 from systems.manifolds.sink_surface import SINK_WALL_THICKNESS, SinkSurface
-from systems.rollout_termination_tracker import RolloutTerminationTracker
+from systems.rollout.rollout_termination_tracker import RolloutTerminationTracker
 from systems.manifolds.sphere_surface import SphereSurface
 from systems.manifolds.surface_factory import SurfaceFactory
 from systems.manifolds.surface_model import SurfaceModel
@@ -43,10 +44,10 @@ SINK_WIPE_CONFIG = os.path.join(PROJECT_ROOT, "scripts", "config", "franka_sink_
 COST = TrackingCost(velocity_weight=1e-3, acceleration_weight=1e-3, jerk_weight=1e-4, terminal_weight=10.0)
 
 
-def _surface_expert(simulator: FrankaSystem, config: dict) -> PathTrackingExpert:
+def _surface_expert(simulator: FrankaSystem, config: dict) -> PathTrackingPlanner:
     expert_cfg = ExpertConfig.from_mapping(config)
     tracker = SurfaceTrajectoryProjector(simulator, ProjectionConfig.from_mapping(config), horizon=expert_cfg.horizon)
-    return PathTrackingExpert(simulator, expert_cfg, SurfacePathGenerator(simulator), tracker)
+    return PathTrackingPlanner(simulator, expert_cfg, SurfacePathGenerator(simulator), tracker)
 
 
 def _wipe_config() -> dict:
@@ -75,7 +76,7 @@ class PlaneSurfaceGeometryTests(unittest.TestCase):
                 [0.57, 0.40, 0.60],  # outside width/2 = 0.35
             ]
         )
-        distances, normals = self.surface.signed_distance_and_normal(points)
+        distances, normals = self.surface.compute_signed_distance_and_normal(points)
         np.testing.assert_allclose(distances, [0.0, 0.05, -0.05, 0.05], atol=1e-12)
         np.testing.assert_allclose(normals, np.tile([-1.0, 0.0, 0.0], (4, 1)), atol=1e-12)
         np.testing.assert_array_equal(self.surface.in_bounds(points), [True, True, True, False])
@@ -86,7 +87,7 @@ class PlaneSurfaceGeometryTests(unittest.TestCase):
         p0, R0 = self.surface.sample_pose(rng)
         p1, R1 = self.surface.sample_pose(rng)
         positions, rotations = self.surface.interpolate_poses(p0, R0, p1, R1, spacing=0.03)
-        pos_errs, tilt_errs = self.surface.tcp_surface_errors(positions, rotations)
+        pos_errs, tilt_errs = self.surface.compute_tcp_surface_errors(positions, rotations)
         np.testing.assert_allclose(positions[0], p0, atol=1e-12)
         np.testing.assert_allclose(positions[-1], p1, atol=1e-12)
         np.testing.assert_allclose(rotations[0], R0, atol=1e-12)
@@ -174,7 +175,7 @@ class SurfaceProjectionAndPlannerTests(unittest.TestCase):
         # Push into the glass: the graph keeps every arm bounding sphere clear of the surface.
         tcp0, _, jp0, _ = self.simulator.tcp_kinematics_along(q0[None])
         assert self.simulator.surface is not None
-        _, n0 = self.simulator.surface.signed_distance_and_normal(tcp0[0])
+        _, n0 = self.simulator.surface.compute_signed_distance_and_normal(tcp0[0])
         dq_away = np.linalg.lstsq(jp0[0], n0, rcond=None)[0]
         dq_away /= max(float(np.linalg.norm(dq_away)), 1e-6)
         reference = np.tile(q0, (8, 1)) - np.linspace(0.04, 0.35, 8)[:, None] * dq_away[None, :]
@@ -194,7 +195,7 @@ class SurfaceProjectionAndPlannerTests(unittest.TestCase):
         projector = TrajectoryProjector(self.simulator, self.projection, horizon=16, safe=True)
         tcp0, _, jp0, _ = self.simulator.tcp_kinematics_along(q0[None])
         assert self.simulator.surface is not None
-        _, n0 = self.simulator.surface.signed_distance_and_normal(tcp0[0])
+        _, n0 = self.simulator.surface.compute_signed_distance_and_normal(tcp0[0])
         dq_away = np.linalg.lstsq(jp0[0], n0, rcond=None)[0]
         dq_away /= max(float(np.linalg.norm(dq_away)), 1e-6)
         reference = np.tile(q0, (16, 1)) - np.linspace(0.04, 0.35, 16)[:, None] * dq_away[None, :]
@@ -277,8 +278,15 @@ class SurfaceProjectionAndPlannerTests(unittest.TestCase):
         planner.reset()
         label = planner.plan(self.simulator.observe(state)).positions
 
-        source = SafeSource(self.simulator, self.projection, horizon=self.config["horizon"], seed=0)
-        path = source.path(state, label, index=0)
+        projector = TrajectoryProjector(self.simulator, self.projection, horizon=self.config["horizon"])
+        source = SafeSource(
+            self.simulator,
+            projector,
+            horizon=self.config["horizon"],
+            seed=0,
+            source_retry_scale=SURFACE_FALLBACK_JERK_SCALE,
+        )
+        path = source.build_safe_path(state, label, index=0)
         self.assertIsNotNone(path)
         assert path is not None
         self.assertEqual(path.shape, (PATH_SEGMENTS + 1, self.config["horizon"], self.simulator.n))
@@ -296,14 +304,14 @@ class SphereSurfaceGeometryTests(unittest.TestCase):
         assert isinstance(self.surface, SphereSurface)
         self.assertIsNone(self.surface.max_polar_angle)
         self.assertEqual(self.surface.num_lateral_constraints, 0)
-        self.assertIsNone(self.surface.mesh_spec()["max_polar_angle"])
+        self.assertIsNone(self.surface.build_mesh_spec()["max_polar_angle"])
 
         center = self.surface.center
         axis = self.surface.cap_axis
         r = self.surface.radius
         r_tcp = r + self.surface.standoff_distance
         points = np.stack([center + r * axis, center + r_tcp * axis, center - r_tcp * axis])
-        distances, normals = self.surface.signed_distance_and_normal(points)
+        distances, normals = self.surface.compute_signed_distance_and_normal(points)
         np.testing.assert_allclose(distances, [0.0, self.surface.standoff_distance, self.surface.standoff_distance], atol=1e-12)
         np.testing.assert_allclose(normals[0], axis, atol=1e-12)
         np.testing.assert_allclose(normals[2], -axis, atol=1e-12)
@@ -313,7 +321,7 @@ class SphereSurfaceGeometryTests(unittest.TestCase):
         p0, R0 = self.surface.sample_pose(rng)
         p1, R1 = self.surface.sample_pose(rng)
         positions, rotations = self.surface.interpolate_poses(p0, R0, p1, R1, spacing=0.03)
-        pos_errs, tilt_errs = self.surface.tcp_surface_errors(positions, rotations)
+        pos_errs, tilt_errs = self.surface.compute_tcp_surface_errors(positions, rotations)
         np.testing.assert_allclose(positions[0], p0, atol=1e-12)
         np.testing.assert_allclose(positions[-1], p1, atol=1e-12)
         np.testing.assert_allclose(rotations[0], R0, atol=1e-12)
@@ -327,7 +335,7 @@ class SphereSurfaceGeometryTests(unittest.TestCase):
         p_b = center - r_tcp * self.surface.u
         R_b = self.surface._rotation_for_normal_and_roll(-self.surface.u, -0.2)
         pos_anti, rot_anti = self.surface.interpolate_poses(p_a, R_a, p_b, R_b, spacing=0.05)
-        pos_errs_a, tilt_errs_a = self.surface.tcp_surface_errors(pos_anti, rot_anti)
+        pos_errs_a, tilt_errs_a = self.surface.compute_tcp_surface_errors(pos_anti, rot_anti)
         self.assertTrue(np.all(np.isfinite(pos_anti)))
         self.assertTrue(np.all(np.isfinite(rot_anti)))
         np.testing.assert_allclose(pos_errs_a, 0.0, atol=1e-12)
@@ -342,8 +350,8 @@ class SphereSurfaceGeometryTests(unittest.TestCase):
         q_batch = q_off[None]
 
         positions, rotations, pos_jac, z_jac = simulator.tcp_kinematics_along(q_batch)
-        _, j_h = simulator.surface.equality_constraint_and_jacobian(positions, rotations, pos_jac, z_jac)
-        A_lat, lb_lat, ub_lat = simulator.surface.lateral_constraints(positions, pos_jac, q_batch)
+        _, j_h = simulator.surface.compute_equality_constraint_and_jacobian(positions, rotations, pos_jac, z_jac)
+        A_lat, lb_lat, ub_lat = simulator.surface.linearize_lateral_constraints(positions, pos_jac, q_batch)
         self.assertEqual((A_lat.shape, lb_lat.shape, ub_lat.shape), ((1, 0, simulator.n), (1, 0), (1, 0)))
 
         eps = 1e-6
@@ -353,8 +361,8 @@ class SphereSurfaceGeometryTests(unittest.TestCase):
             dq[joint] = eps
             p_p, r_p, jp_p, jz_p = simulator.tcp_kinematics_along((q_off + dq)[None])
             p_m, r_m, jp_m, jz_m = simulator.tcp_kinematics_along((q_off - dq)[None])
-            h_p, _ = simulator.surface.equality_constraint_and_jacobian(p_p, r_p, jp_p, jz_p)
-            h_m, _ = simulator.surface.equality_constraint_and_jacobian(p_m, r_m, jp_m, jz_m)
+            h_p, _ = simulator.surface.compute_equality_constraint_and_jacobian(p_p, r_p, jp_p, jz_p)
+            h_m, _ = simulator.surface.compute_equality_constraint_and_jacobian(p_m, r_m, jp_m, jz_m)
             fd_h[:, joint] = (h_p[0] - h_m[0]) / (2.0 * eps)
         np.testing.assert_allclose(j_h[0], fd_h, atol=1e-6)
 
@@ -399,7 +407,7 @@ class SphereSurfaceGeometryTests(unittest.TestCase):
         q_off[0] += 0.04
         q_batch = q_off[None]
         positions, _, pos_jac, _ = simulator.tcp_kinematics_along(q_batch)
-        A_lat, lb_lat, ub_lat = surface.lateral_constraints(positions, pos_jac, q_batch)
+        A_lat, lb_lat, ub_lat = surface.linearize_lateral_constraints(positions, pos_jac, q_batch)
         self.assertEqual(A_lat.shape, (1, 1, simulator.n))
         self.assertTrue(np.all(np.isposinf(ub_lat)))
 
@@ -410,13 +418,13 @@ class SphereSurfaceGeometryTests(unittest.TestCase):
             dq[joint] = eps
             p_p, _, _, _ = simulator.tcp_kinematics_along((q_off + dq)[None])
             p_m, _, _, _ = simulator.tcp_kinematics_along((q_off - dq)[None])
-            _, n_p = surface.signed_distance_and_normal(p_p)
-            _, n_m = surface.signed_distance_and_normal(p_m)
+            _, n_p = surface.compute_signed_distance_and_normal(p_p)
+            _, n_m = surface.compute_signed_distance_and_normal(p_m)
             c_p = r_tcp * float(n_p[0] @ surface.cap_axis - np.cos(surface.max_polar_angle))
             c_m = r_tcp * float(n_m[0] @ surface.cap_axis - np.cos(surface.max_polar_angle))
             fd_lat[joint] = (c_p - c_m) / (2.0 * eps)
         np.testing.assert_allclose(A_lat[0, 0], fd_lat, atol=1e-6)
-        _, n0 = surface.signed_distance_and_normal(positions)
+        _, n0 = surface.compute_signed_distance_and_normal(positions)
         c0 = r_tcp * float(n0[0] @ surface.cap_axis - np.cos(surface.max_polar_angle))
         np.testing.assert_allclose(float(A_lat[0, 0] @ q_off - lb_lat[0, 0]), c0, atol=1e-12)
 
@@ -581,7 +589,7 @@ class SafetyOnlyProjectorTests(unittest.TestCase):
         tcp0, _, jp0, _ = self.simulator.tcp_kinematics_along(q0[None])
         # Compute a joint perturbation pulling the TCP outward into free air (+normal = -X, away from the pane).
         assert self.simulator.surface is not None
-        _, n0 = self.simulator.surface.signed_distance_and_normal(tcp0[0])
+        _, n0 = self.simulator.surface.compute_signed_distance_and_normal(tcp0[0])
         dq_away = np.linalg.lstsq(jp0[0], n0, rcond=None)[0]
         dq_away /= max(float(np.linalg.norm(dq_away)), 1e-6)
         ref_away = np.tile(q0, (16, 1)) + np.linspace(0.02, 0.22, 16)[:, None] * dq_away[None, :]
@@ -630,7 +638,7 @@ class SurfaceResidualGeometryAndGoalTests(unittest.TestCase):
         jz_rot = np.column_stack([np.cross(np.eye(3)[k], z0) for k in range(3)])
         jz_full = np.concatenate([np.zeros((1, 3, 3)), jz_rot[None]], axis=-1)
 
-        h0, j0 = surface.equality_constraint_and_jacobian(p0[None], R0[None], jp_full, jz_full)
+        h0, j0 = surface.compute_equality_constraint_and_jacobian(p0[None], R0[None], jp_full, jz_full)
         self.assertTrue(np.all(np.isfinite(h0)) and np.all(np.isfinite(j0)))
         self.assertLess(float(np.linalg.norm(j0)), 100.0)
 
@@ -645,8 +653,8 @@ class SurfaceResidualGeometryAndGoalTests(unittest.TestCase):
                 dw[i - 3] = eps
             R_p = pin.exp3(dw) @ R0
             R_m = pin.exp3(-dw) @ R0
-            h_p, _ = surface.equality_constraint_and_jacobian((p0 + dp)[None], R_p[None], jp_full, jz_full)
-            h_m, _ = surface.equality_constraint_and_jacobian((p0 - dp)[None], R_m[None], jp_full, jz_full)
+            h_p, _ = surface.compute_equality_constraint_and_jacobian((p0 + dp)[None], R_p[None], jp_full, jz_full)
+            h_m, _ = surface.compute_equality_constraint_and_jacobian((p0 - dp)[None], R_m[None], jp_full, jz_full)
             fd[:, i] = (h_p[0] - h_m[0]) / (2.0 * eps)
         np.testing.assert_allclose(j0[0], fd, atol=1e-6)
 
@@ -663,7 +671,7 @@ class SurfaceResidualGeometryAndGoalTests(unittest.TestCase):
             cand = q0.copy()
             cand[5] = np.clip(cand[5] + sign * 2.1, simulator.model.lowerPositionLimit[5], simulator.model.upperPositionLimit[5])
             p_c, r_c, _, _ = simulator.tcp_kinematics_along(cand[None])
-            _, n_c = simulator.surface.signed_distance_and_normal(p_c[0])
+            _, n_c = simulator.surface.compute_signed_distance_and_normal(p_c[0])
             if float(n_c @ r_c[0, :, 2]) > 0.2:
                 q_inv = cand
                 break
@@ -671,15 +679,15 @@ class SurfaceResidualGeometryAndGoalTests(unittest.TestCase):
             self.fail("Could not construct an inverted-tilt FR3 configuration")
 
         p_i, r_i, jp_i, jz_i = simulator.tcp_kinematics_along(q_inv[None])
-        h_inv, j_inv = simulator.surface.equality_constraint_and_jacobian(p_i, r_i, jp_i, jz_i)
-        _, n_i = simulator.surface.signed_distance_and_normal(p_i[0])
+        h_inv, j_inv = simulator.surface.compute_equality_constraint_and_jacobian(p_i, r_i, jp_i, jz_i)
+        _, n_i = simulator.surface.compute_signed_distance_and_normal(p_i[0])
         theta_i = float(np.arccos(np.clip(-n_i @ r_i[0, :, 2], -1.0, 1.0)))
         self.assertAlmostEqual(float(np.linalg.norm(h_inv[0, 1:])), 2.0 * np.sin(0.5 * theta_i), places=5)
 
         scale = torch.tensor(simulator.position_scale, dtype=torch.float64)
         q_ret = (manifold.project(torch.tensor(q_inv, dtype=torch.float64)[None] / scale, scale)[0] * scale).numpy()
         p_r, r_r, _, _ = simulator.tcp_kinematics_along(q_ret[None])
-        _, n_r = simulator.surface.signed_distance_and_normal(p_r[0])
+        _, n_r = simulator.surface.compute_signed_distance_and_normal(p_r[0])
         # Projects strictly to the upright standoff sheet (-n . z ~ +1), never the inverted +n sheet.
         self.assertGreater(float((-n_r) @ r_r[0, :, 2]), 0.99)
 
@@ -699,11 +707,11 @@ class SurfaceResidualGeometryAndGoalTests(unittest.TestCase):
             def from_config(cls, surface_config):
                 raise NotImplementedError
 
-            def signed_distance_and_normal(self, points: np.ndarray, xp=np) -> tuple[np.ndarray, np.ndarray]:
-                d, n, _ = self.signed_distance_normal_and_shape(points)
+            def compute_signed_distance_and_normal(self, points: np.ndarray, xp=np) -> tuple[np.ndarray, np.ndarray]:
+                d, n, _ = self.compute_signed_distance_normal_and_shape(points)
                 return d, n
 
-            def signed_distance_normal_and_shape(
+            def compute_signed_distance_normal_and_shape(
                 self, points: np.ndarray, xp=np
             ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
                 pts = np.asarray(points, dtype=float)
@@ -724,7 +732,7 @@ class SurfaceResidualGeometryAndGoalTests(unittest.TestCase):
             def num_lateral_constraints(self) -> int:
                 return 0
 
-            def lateral_constraints(self, tcp_positions, tcp_pos_jacobians, q_traj):
+            def linearize_lateral_constraints(self, tcp_positions, tcp_pos_jacobians, q_traj):
                 raise NotImplementedError
 
             def sample_pose(self, rng):
@@ -733,7 +741,7 @@ class SurfaceResidualGeometryAndGoalTests(unittest.TestCase):
             def interpolate_poses(self, start_pos, start_rot, goal_pos, goal_rot, spacing: float = 0.03):
                 raise NotImplementedError
 
-            def mesh_spec(self):
+            def build_mesh_spec(self):
                 return {}
 
         surface = _CylinderSurface(standoff_distance=0.05, surface_tolerance=0.01, max_tilt_angle=0.2, sphere_margin=0.0)
@@ -748,7 +756,7 @@ class SurfaceResidualGeometryAndGoalTests(unittest.TestCase):
         jz_rot = np.column_stack([np.cross(np.eye(3)[k], z0) for k in range(3)])
         jz_full = np.concatenate([np.zeros((1, 3, 3)), jz_rot[None]], axis=-1)
 
-        _, jac = surface.equality_constraint_and_jacobian(p0[None], R0[None], jp_full, jz_full)
+        _, jac = surface.compute_equality_constraint_and_jacobian(p0[None], R0[None], jp_full, jz_full)
         eps = 1e-7
         fd = np.zeros((3, 6))
         for i in range(6):
@@ -760,8 +768,8 @@ class SurfaceResidualGeometryAndGoalTests(unittest.TestCase):
                 dw[i - 3] = eps
             R_p = pin.exp3(dw) @ R0
             R_m = pin.exp3(-dw) @ R0
-            h_p, _ = surface.equality_constraint_and_jacobian((p0 + dp)[None], R_p[None], jp_full, jz_full)
-            h_m, _ = surface.equality_constraint_and_jacobian((p0 - dp)[None], R_m[None], jp_full, jz_full)
+            h_p, _ = surface.compute_equality_constraint_and_jacobian((p0 + dp)[None], R_p[None], jp_full, jz_full)
+            h_m, _ = surface.compute_equality_constraint_and_jacobian((p0 - dp)[None], R_m[None], jp_full, jz_full)
             fd[:, i] = (h_p[0] - h_m[0]) / (2.0 * eps)
         np.testing.assert_allclose(jac[0], fd, atol=1e-6)
 
@@ -775,12 +783,12 @@ class SurfaceResidualGeometryAndGoalTests(unittest.TestCase):
 
         # Mutate simulator.goal to another pose: planner.plan(obs) must still track obs_goal, not simulator.goal.
         other_state = sample_initial_state(simulator, 2)
-        simulator.set_goal(simulator.pose_vector(simulator.tcp_placement(other_state[: simulator.n])))
+        simulator.set_goal(simulator.encode_pose_vector(simulator.tcp_placement(other_state[: simulator.n])))
         plan = planner.plan(obs)
 
         final_state = np.concatenate([plan.positions[-1], np.zeros(2 * simulator.n)])
-        start_err = simulator.goal_errors(state, goal=obs_goal)[0]
-        end_err = simulator.goal_errors(final_state, goal=obs_goal)[0]
+        start_err = simulator.compute_goal_errors(state, goal=obs_goal)[0]
+        end_err = simulator.compute_goal_errors(final_state, goal=obs_goal)[0]
         self.assertLess(end_err, start_err)
 
 
@@ -806,7 +814,7 @@ class SinkSurfaceGeometryTests(unittest.TestCase):
         floor_standoff = floor_pt + np.array([0.0, 0.0, st])
         side_wall_pt = c + np.array([0.0, r[1], 0.0])
         pts = np.stack([floor_pt, floor_standoff, side_wall_pt])
-        d, n = self.surface.signed_distance_and_normal(pts)
+        d, n = self.surface.compute_signed_distance_and_normal(pts)
         np.testing.assert_allclose(d, [0.0, st, 0.0], atol=1e-12)
         np.testing.assert_allclose(n[0], [0.0, 0.0, 1.0], atol=1e-12)
         np.testing.assert_allclose(n[1], [0.0, 0.0, 1.0], atol=1e-12)
@@ -823,7 +831,7 @@ class SinkSurfaceGeometryTests(unittest.TestCase):
         in_wall = floor_pt - np.array([0.0, 0.0, 0.25 * SINK_WALL_THICKNESS])
         exterior = c - np.array([r[0] + SINK_WALL_THICKNESS + gap, 0.0, 0.0])
         above_rim_lip = c + np.array([r[0] + 0.5 * SINK_WALL_THICKNESS, 0.0, 0.05])
-        clr, clr_n = self.surface.body_clearance_and_normal(np.stack([in_cavity, in_wall, exterior, above_rim_lip]))
+        clr, clr_n = self.surface.compute_body_clearance_and_normal(np.stack([in_cavity, in_wall, exterior, above_rim_lip]))
         self.assertAlmostEqual(float(clr[0]), st, places=10)
         np.testing.assert_allclose(clr_n[0], [0.0, 0.0, 1.0], atol=1e-10)
         self.assertAlmostEqual(float(clr[1]), -0.25 * SINK_WALL_THICKNESS, places=10)
@@ -851,7 +859,7 @@ class SinkSurfaceGeometryTests(unittest.TestCase):
         )
         brute = _basin_brute_force_distance(shallow, points)
 
-        clearance, normals = shallow.body_clearance_and_normal(points)
+        clearance, normals = shallow.compute_body_clearance_and_normal(points)
         np.testing.assert_allclose(clearance, brute, atol=2e-3)
         self.assertTrue(np.all(clearance <= brute + 1e-9))
         np.testing.assert_allclose(np.linalg.norm(normals, axis=-1), 1.0, atol=1e-12)
@@ -864,7 +872,7 @@ class SinkSurfaceGeometryTests(unittest.TestCase):
         inside = np.sum(np.abs((points - c) / r) ** self.surface.exponent, axis=-1) < 1.0
         points = points[inside][:3000]
         brute = _basin_brute_force_distance(self.surface, points)
-        distances, _ = self.surface.signed_distance_and_normal(points)
+        distances, _ = self.surface.compute_signed_distance_and_normal(points)
         self.assertLess(float(np.max(distances - brute)), 0.01)
         near = brute < 0.5 * float(np.min(r))
         np.testing.assert_allclose(distances[near], brute[near], atol=1e-3)
@@ -878,8 +886,8 @@ class SinkSurfaceGeometryTests(unittest.TestCase):
         q_batch = q_off[None]
 
         positions, rotations, pos_jac, z_jac = simulator.tcp_kinematics_along(q_batch)
-        h_np, j_h = simulator.surface.equality_constraint_and_jacobian(positions, rotations, pos_jac, z_jac)
-        h_pt, j_pt = simulator.surface.equality_constraint_and_jacobian(
+        h_np, j_h = simulator.surface.compute_equality_constraint_and_jacobian(positions, rotations, pos_jac, z_jac)
+        h_pt, j_pt = simulator.surface.compute_equality_constraint_and_jacobian(
             torch.tensor(positions, dtype=torch.float64),
             torch.tensor(rotations, dtype=torch.float64),
             torch.tensor(pos_jac, dtype=torch.float64),
@@ -889,7 +897,7 @@ class SinkSurfaceGeometryTests(unittest.TestCase):
         np.testing.assert_allclose(h_pt.numpy(), h_np, atol=1e-12)
         np.testing.assert_allclose(j_pt.numpy(), j_h, atol=1e-12)
 
-        A_lat, lb_lat, ub_lat = simulator.surface.lateral_constraints(positions, pos_jac, q_batch)
+        A_lat, lb_lat, ub_lat = simulator.surface.linearize_lateral_constraints(positions, pos_jac, q_batch)
         self.assertEqual(simulator.surface.num_lateral_constraints, 1)
         self.assertEqual(A_lat.shape, (1, 1, simulator.n))
         self.assertTrue(np.all(np.isneginf(lb_lat)))
@@ -902,8 +910,8 @@ class SinkSurfaceGeometryTests(unittest.TestCase):
             dq[joint] = eps
             p_p, r_p, jp_p, jz_p = simulator.tcp_kinematics_along((q_off + dq)[None])
             p_m, r_m, jp_m, jz_m = simulator.tcp_kinematics_along((q_off - dq)[None])
-            h_p, _ = simulator.surface.equality_constraint_and_jacobian(p_p, r_p, jp_p, jz_p)
-            h_m, _ = simulator.surface.equality_constraint_and_jacobian(p_m, r_m, jp_m, jz_m)
+            h_p, _ = simulator.surface.compute_equality_constraint_and_jacobian(p_p, r_p, jp_p, jz_p)
+            h_m, _ = simulator.surface.compute_equality_constraint_and_jacobian(p_m, r_m, jp_m, jz_m)
             fd_h[:, joint] = (h_p[0] - h_m[0]) / (2.0 * eps)
             fd_lat[joint] = (p_p[0, 2] - p_m[0, 2]) / (2.0 * eps)
         np.testing.assert_allclose(j_h[0], fd_h, atol=1e-6)
@@ -917,7 +925,7 @@ class SinkSurfaceGeometryTests(unittest.TestCase):
         p0, R0 = self.surface.sample_pose(rng)
         p1, R1 = self.surface.sample_pose(rng)
         positions, rotations = self.surface.interpolate_poses(p0, R0, p1, R1, spacing=0.03)
-        pos_errs, tilt_errs = self.surface.tcp_surface_errors(positions, rotations)
+        pos_errs, tilt_errs = self.surface.compute_tcp_surface_errors(positions, rotations)
         np.testing.assert_allclose(positions[0], p0, atol=1e-10)
         np.testing.assert_allclose(positions[-1], p1, atol=1e-10)
         np.testing.assert_allclose(rotations[0], R0, atol=1e-10)

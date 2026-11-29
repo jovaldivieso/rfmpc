@@ -12,8 +12,8 @@ sys.path.insert(0, PROJECT_ROOT)
 
 from planning.projector.acados_kinematic_graph import SLACK_TOLERANCE, AcadosKinematicGraph
 from planning.projector.tracking_cost import TrackingCost
+from systems.collision.free_space_sets import MAX_SET_SIZE
 from systems.franka.franka_system import FrankaSystem
-from systems.free_space_sets import MAX_SET_SIZE
 from test.planner_fixtures import pinned_config, rest_state
 
 OBSTACLES = [

@@ -16,10 +16,9 @@ sys.path.insert(0, PROJECT_ROOT)
 from planning.config import validate_system_config
 from systems.franka.franka_system import Q_READY, FrankaSystem
 from learning.dagger.policy_action import build_policy_actions
-from learning.models.flow_policy import FlowPolicy
-from learning.models.policy_factory import PolicyFactory
-from learning.models.policy_spec import PolicySpec
-from learning.models.safe_flow_mpc_policy import SafeFlowMPCPolicy
+from learning.policy_factory import PolicyFactory
+from learning.policy_spec import PolicySpec
+from learning.flow.safe_flow_mpc_policy import SafeFlowMPCPolicy
 from planning.planner_solve_error import PlannerSolveError
 from planning.projector.projection import Projection
 from planning.projector.projection_config import ProjectionConfig
@@ -91,10 +90,20 @@ class _NoGuidance:
 def _policy_spec(simulator, policy_type: str = "safeflow", **options) -> PolicySpec:
     """The flow conditions on the environment_state (the goal in the TCP frame) and the history of positions; its chunk
     is positions, scaled by half the range of their joints exactly as DaggerTrainer passes it."""
+    policy_params = {"unet_dim": 8, "unet_dim_mults": (1, 2), "num_inference_steps": 2}
+    for key in ("unet_dim", "unet_dim_mults", "num_inference_steps"):
+        if key in options:
+            policy_params[key] = options.pop(key)
     return PolicySpec(
-        policy_type=policy_type, action_dim=simulator.n, cond_dim=simulator.environment_dim + simulator.n * HISTORY,
-        history_length=HISTORY, execution_horizon=EXECUTION, prediction_horizon=HORIZON, unet_dim=8, unet_dim_mults=(1, 2), num_inference_steps=2,
-        action_scale=tuple(simulator.position_scale.tolist()), **options,
+        policy_type=policy_type,
+        position_dim=simulator.n,
+        cond_dim=simulator.environment_dim + simulator.n * HISTORY,
+        history_length=HISTORY,
+        execution_horizon=EXECUTION,
+        prediction_horizon=HORIZON,
+        position_scale=tuple(simulator.position_scale.tolist()),
+        policy_params=policy_params,
+        **options,
     )
 
 
@@ -455,10 +464,11 @@ class SelectActionProjectionTests(unittest.TestCase):
         observation = {name: value.repeat(2, 1) for name, value in _rest_observation_dict(_build_simulator()).items()}
         positions, paths = torch.zeros(2, HORIZON, 7), torch.ones(2, 3, HORIZON, 7)
 
+        extras = {"paths": paths}
         with mock.patch.object(policy.inner_policy, "compute_loss", return_value=torch.zeros(())) as compute_loss:
-            policy.compute_loss(observation, positions, paths)
+            policy.compute_loss(observation, positions, extras)
 
-        self.assertIs(compute_loss.call_args.args[2], paths)
+        self.assertIs(compute_loss.call_args.args[2], extras)
 
     def test_the_history_length_and_the_execution_horizon_are_the_ones_of_the_inner_policy(self) -> None:
         policy = _build_safe_flow_policy(_build_simulator())
@@ -541,11 +551,7 @@ class FlowInitializationTests(unittest.TestCase):
 
 
 class StateDictInterchangeTests(unittest.TestCase):
-    """'flow' and 'safeflow' checkpoints are interchangeable: a SafeFlowMPCPolicy's state dict is its inner
-    FlowPolicy's behind an ``inner_policy.`` prefix (the projector is no nn.Module, so it contributes nothing), and
-    ``load_network_state_dict`` loads either kind of checkpoint into either kind of policy through PyTorch's own,
-    strict, ``load_state_dict`` -- which neither policy overrides.
-    """
+    """'flow' and 'safeflow' checkpoints share identical ``network`` state dicts directly (no wrapper prefix)."""
 
     def _policies(self):
         simulator = _build_simulator()
@@ -553,42 +559,33 @@ class StateDictInterchangeTests(unittest.TestCase):
         flow_policy = PolicyFactory.create(_policy_spec(simulator, "flow"), simulator, _validated_config())
         return safe_policy, flow_policy
 
-    def test_neither_policy_overrides_load_state_dict(self) -> None:
-        self.assertIs(SafeFlowMPCPolicy.load_state_dict, torch.nn.Module.load_state_dict)
-        self.assertIs(FlowPolicy.load_state_dict, torch.nn.Module.load_state_dict)
-
-    def test_flow_and_safeflow_state_dicts_load_into_each_other(self) -> None:
+    def test_both_policies_expose_identical_velocity_network_keys(self) -> None:
         safe_policy, flow_policy = self._policies()
-        flow_state_dict = {name: value.clone() for name, value in flow_policy.state_dict().items()}
-        safe_state_dict = {name: value.clone() for name, value in safe_policy.state_dict().items()}
-        self.assertEqual(set(safe_state_dict), {f"inner_policy.{name}" for name in flow_state_dict})
+        self.assertIs(safe_policy.network, safe_policy.inner_policy.velocity_net)
+        self.assertEqual(set(safe_policy.network.state_dict()), set(flow_policy.network.state_dict()))
 
-        # a bare flow checkpoint into the safeflow policy ...
-        safe_policy.load_network_state_dict(flow_state_dict)
+    def test_flow_and_safeflow_state_dicts_load_into_each_other_natively(self) -> None:
+        safe_policy, flow_policy = self._policies()
+        flow_state_dict = {name: value.clone() for name, value in flow_policy.network.state_dict().items()}
+        safe_state_dict = {name: value.clone() for name, value in safe_policy.network.state_dict().items()}
+
+        safe_policy.network.load_state_dict(flow_state_dict)
         for name, value in flow_state_dict.items():
-            torch.testing.assert_close(safe_policy.state_dict()[f"inner_policy.{name}"], value)
-        # ... and a safeflow checkpoint into the bare flow policy
-        flow_policy.load_network_state_dict(safe_state_dict)
+            torch.testing.assert_close(safe_policy.network.state_dict()[name], value)
+
+        flow_policy.network.load_state_dict(safe_state_dict)
         for name, value in safe_state_dict.items():
-            torch.testing.assert_close(flow_policy.state_dict()[name.removeprefix("inner_policy.")], value)
+            torch.testing.assert_close(flow_policy.network.state_dict()[name], value)
 
-    def test_the_loading_is_strict_and_a_checkpoint_of_its_own_keys_loads_natively(self) -> None:
+    def test_loading_is_strict(self) -> None:
         safe_policy, flow_policy = self._policies()
-        own = {name: value.clone() for name, value in safe_policy.state_dict().items()}
+        own = {name: value.clone() for name, value in safe_policy.network.state_dict().items()}
 
-        safe_policy.load_state_dict(own)  # PyTorch's own loading, no remapping needed
-        with self.assertRaises(RuntimeError):  # strict: an unknown key is an error, not silently dropped
-            flow_policy.load_network_state_dict({**own, "inner_policy.unexpected": torch.zeros(1)})
-        with self.assertRaises(RuntimeError):  # and so is a missing one
-            safe_policy.load_network_state_dict(dict(list(own.items())[1:]))
-
-    def test_keys_saved_while_the_network_was_torch_compiled_and_projector_keys_are_mapped(self) -> None:
-        safe_policy, _ = self._policies()
-        saved = {name.replace("velocity_net.", "velocity_net._orig_mod.", 1): value.clone() for name, value in safe_policy.state_dict().items()}
-        saved["projector.stale"] = torch.zeros(1)
-        self.assertTrue(any("_orig_mod" in name for name in saved))
-
-        safe_policy.load_network_state_dict(saved)
+        safe_policy.network.load_state_dict(own)
+        with self.assertRaises(RuntimeError):
+            flow_policy.network.load_state_dict({**own, "unexpected": torch.zeros(1)})
+        with self.assertRaises(RuntimeError):
+            safe_policy.network.load_state_dict(dict(list(own.items())[1:]))
 
 
 if __name__ == "__main__":

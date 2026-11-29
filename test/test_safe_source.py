@@ -15,12 +15,13 @@ import numpy as np
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-from learning.dagger.pooled_pairs import PooledPairs
-from learning.dagger.safe_pairs import PAIRS_FILE, SafePairs
-from learning.models.safe_source import PATH_SEGMENTS, SafeSource
+from learning.flow.pooled_pairs import PooledPairs
+from learning.flow.safe_pairs import PAIRS_FILE, SafePairs
+from learning.flow.safe_source import PATH_SEGMENTS, SURFACE_FALLBACK_JERK_SCALE, SafeSource
 from planning.planner_solve_error import PlannerSolveError
 from planning.projector.projection import Projection
 from planning.projector.projection_config import ProjectionConfig
+from planning.projector.trajectory_projector import TrajectoryProjector
 from systems.franka.franka_system import FrankaSystem
 from test.planner_fixtures import pinned_config, rest_state
 
@@ -67,10 +68,11 @@ class SafeSourceTests(unittest.TestCase):
         cls.states, cls.labels = _states_and_labels(cls.simulator)
 
     def setUp(self) -> None:
-        self.source = SafeSource(self.simulator, self.projection, HORIZON, seed=0)
+        projector = TrajectoryProjector(self.simulator, self.projection, horizon=HORIZON)
+        self.source = SafeSource(self.simulator, projector, HORIZON, seed=0)
 
     def _path(self, row: int = 0, index: int = 0) -> np.ndarray:
-        path = self.source.path(self.states[row], self.labels[row], index)
+        path = self.source.build_safe_path(self.states[row], self.labels[row], index)
         self.assertIsNotNone(path)
         return path
 
@@ -97,7 +99,7 @@ class SafeSourceTests(unittest.TestCase):
     def test_a_label_that_stays_in_place_is_its_own_target(self) -> None:
         label = np.tile(self.states[0][: self.simulator.n], (HORIZON, 1))
 
-        target = self.source.path(self.states[0], label, 0)[-1]
+        target = self.source.build_safe_path(self.states[0], label, 0)[-1]
 
         np.testing.assert_allclose(target, label, atol=1e-3)
 
@@ -135,7 +137,10 @@ class SafeSourceTests(unittest.TestCase):
         first = self._path(0, 3)
         self._path(1, 7)
         again = self._path(0, 3)
-        fresh = SafeSource(self.simulator, self.projection, HORIZON, seed=0).path(self.states[0], self.labels[0], 3)
+        fresh_projector = TrajectoryProjector(self.simulator, self.projection, horizon=HORIZON)
+        fresh = SafeSource(self.simulator, fresh_projector, HORIZON, seed=0).build_safe_path(
+            self.states[0], self.labels[0], 3
+        )
 
         np.testing.assert_allclose(first, again, atol=1e-9)
         np.testing.assert_allclose(first, fresh, atol=1e-9)
@@ -146,18 +151,21 @@ class SafeSourceTests(unittest.TestCase):
         self.assertGreater(np.abs(sources[0] - sources[1]).max(), 1e-3)
 
     def test_a_different_seed_gives_a_different_source(self) -> None:
-        other = SafeSource(self.simulator, self.projection, HORIZON, seed=1).path(self.states[0], self.labels[0], 0)
+        other_projector = TrajectoryProjector(self.simulator, self.projection, horizon=HORIZON)
+        other = SafeSource(self.simulator, other_projector, HORIZON, seed=1).build_safe_path(
+            self.states[0], self.labels[0], 0
+        )
 
         self.assertGreater(np.abs(other[0] - self._path(0, 0)[0]).max(), 1e-3)
 
     def test_the_filter_is_reset_before_each_of_its_uses(self) -> None:
-        with mock.patch.object(self.source._filter, "reset", wraps=self.source._filter.reset) as reset:
+        with mock.patch.object(self.source._projector, "reset", wraps=self.source._projector.reset) as reset:
             self._path()
 
         self.assertEqual(reset.call_count, 2)
 
     def test_a_failing_projection_of_the_source_or_of_the_target_gives_no_path(self) -> None:
-        real_project = self.source._filter.project
+        real_project = self.source._projector.project
         for failing_call in (0, 1):
             with self.subTest(failing_call=failing_call):
                 calls = []
@@ -168,32 +176,34 @@ class SafeSourceTests(unittest.TestCase):
                         raise PlannerSolveError("forced failure")
                     return real_project(state, reference)
 
-                with mock.patch.object(self.source._filter, "project", project):
-                    self.assertIsNone(self.source.path(self.states[0], self.labels[0], 0))
+                with mock.patch.object(self.source._projector, "project", project):
+                    self.assertIsNone(self.source.build_safe_path(self.states[0], self.labels[0], 0))
 
     def test_a_fallback_to_an_earlier_plan_counts_as_a_failed_projection(self) -> None:
         def project(state, reference):
             return Projection(np.zeros((HORIZON, self.simulator.n)), np.zeros((HORIZON, self.simulator.nu)), is_fallback=True)
 
-        with mock.patch.object(self.source._filter, "project", project):
-            self.assertIsNone(self.source.path(self.states[0], self.labels[0], 0))
+        with mock.patch.object(self.source._projector, "project", project):
+            self.assertIsNone(self.source.build_safe_path(self.states[0], self.labels[0], 0))
 
     def test_paths_stacks_float32_paths_of_consecutive_indices(self) -> None:
-        paths = self.source.paths(self.states[:3], self.labels[:3], 4)
+        paths = self.source.build_safe_paths(self.states[:3], self.labels[:3], 4)
 
         self.assertEqual(paths.shape, (3, PATH_SEGMENTS + 1, HORIZON, self.simulator.n))
         self.assertEqual(paths.dtype, np.float32)
         for row in range(3):
-            np.testing.assert_allclose(paths[row], self.source.path(self.states[row], self.labels[row], 4 + row), atol=1e-5)
+            np.testing.assert_allclose(
+                paths[row], self.source.build_safe_path(self.states[row], self.labels[row], 4 + row), atol=1e-5
+            )
 
     def test_paths_leaves_nan_where_a_frame_has_no_path(self) -> None:
-        real_path = self.source.path
+        real_path = self.source.build_safe_path
 
         def path(state, label, index):
             return None if index == 1 else real_path(state, label, index)
 
-        with mock.patch.object(self.source, "path", path):
-            paths = self.source.paths(self.states[:3], self.labels[:3], 0)
+        with mock.patch.object(self.source, "build_safe_path", path):
+            paths = self.source.build_safe_paths(self.states[:3], self.labels[:3], 0)
 
         self.assertTrue(np.isnan(paths[1]).all())
         self.assertTrue(np.isfinite(paths[[0, 2]]).all())
@@ -201,7 +211,8 @@ class SafeSourceTests(unittest.TestCase):
     def test_reuse_safe_targets_skips_double_projection_for_feasible_float32_labels(self) -> None:
         jerks = 0.2 * self.simulator.max_action[None, :] * np.ones((HORIZON, self.simulator.nu))
         feasible_label = self.simulator.rollout_positions(self.states[0], jerks)[1:].astype(np.float32)
-        source_reuse = SafeSource(self.simulator, self.projection, HORIZON, seed=0, reuse_safe_targets=True)
+        projector = TrajectoryProjector(self.simulator, self.projection, horizon=HORIZON)
+        source_reuse = SafeSource(self.simulator, projector, HORIZON, seed=0, reuse_safe_targets=True)
         calls: list[np.ndarray] = []
         real_make_safe = source_reuse._make_safe
 
@@ -210,14 +221,15 @@ class SafeSourceTests(unittest.TestCase):
             return real_make_safe(state, reference)
 
         with mock.patch.object(source_reuse, "_make_safe", side_effect=tracking_make_safe):
-            path = source_reuse.path(self.states[0], feasible_label, 0)
+            path = source_reuse.build_safe_path(self.states[0], feasible_label, 0)
 
         self.assertIsNotNone(path)
         self.assertEqual(len(calls), 1)
         np.testing.assert_allclose(path[-1], feasible_label, atol=1e-7)
 
     def test_reuse_safe_targets_falls_back_to_projection_when_infeasible(self) -> None:
-        source_reuse = SafeSource(self.simulator, self.projection, HORIZON, seed=0, reuse_safe_targets=True)
+        projector = TrajectoryProjector(self.simulator, self.projection, horizon=HORIZON)
+        source_reuse = SafeSource(self.simulator, projector, HORIZON, seed=0, reuse_safe_targets=True)
         infeasible_label = np.tile(self.states[0][: self.simulator.n], (HORIZON, 1))
         infeasible_label[-1, 0] += 2.0
         calls: list[np.ndarray] = []
@@ -228,7 +240,7 @@ class SafeSourceTests(unittest.TestCase):
             return real_make_safe(state, reference)
 
         with mock.patch.object(source_reuse, "_make_safe", side_effect=tracking_make_safe):
-            source_reuse.path(self.states[0], infeasible_label, 0)
+            source_reuse.build_safe_path(self.states[0], infeasible_label, 0)
 
         self.assertGreaterEqual(len(calls), 2)
 
@@ -237,9 +249,9 @@ class SafeSourceTests(unittest.TestCase):
             warnings.warn("unrelated scipy warning", UserWarning)
             return Projection(self.labels[0], np.zeros((HORIZON, self.simulator.nu)), is_fallback=False)
 
-        with mock.patch.object(self.source._filter, "project", project), warnings.catch_warnings():
+        with mock.patch.object(self.source._projector, "project", project), warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            path = self.source.path(self.states[0], self.labels[0], 0)
+            path = self.source.build_safe_path(self.states[0], self.labels[0], 0)
         self.assertIsNotNone(path)
 
 
@@ -252,8 +264,9 @@ class SafeSourceObstacleTests(unittest.TestCase):
         cls.simulator = FrankaSystem(cls.config)
         cls.state = rest_state(cls.simulator)
         cls.reference = np.tile(cls.state[:7], (HORIZON, 1))
-        cls.source = SafeSource(cls.simulator, ProjectionConfig.from_mapping(cls.config), HORIZON, 0)
-        cls.paths = [cls.source.path(cls.state, cls.reference, index) for index in range(4)]
+        projector = TrajectoryProjector(cls.simulator, ProjectionConfig.from_mapping(cls.config), horizon=HORIZON)
+        cls.source = SafeSource(cls.simulator, projector, HORIZON, 0)
+        cls.paths = [cls.source.build_safe_path(cls.state, cls.reference, index) for index in range(4)]
 
     def test_the_start_is_clear_of_the_obstacle(self) -> None:
         self.assertTrue(self.simulator.collision.is_collision_free(self.state[:7]))
@@ -317,7 +330,8 @@ class SafeSourceCutLineTests(unittest.TestCase):
         return centers[int(np.argmax(clearance))]
 
     def setUp(self) -> None:
-        self.source = SafeSource(self.simulator, self.projection, HORIZON, seed=0)
+        projector = TrajectoryProjector(self.simulator, self.projection, horizon=HORIZON)
+        self.source = SafeSource(self.simulator, projector, HORIZON, seed=0)
         self.label = self.target_chunk
         self.lines = [self.source_chunk + k / PATH_SEGMENTS * (self.target_chunk - self.source_chunk) for k in range(1, PATH_SEGMENTS)]
         self.cut = [not self.simulator.collision.trajectory_is_collision_free(line) for line in self.lines]
@@ -352,7 +366,7 @@ class SafeSourceCutLineTests(unittest.TestCase):
         make_safe, calls = self._make_safe_of(replacement)
 
         with mock.patch.object(self.source, "_make_safe", side_effect=make_safe):
-            path = self.source.path(self.state, self.label, 0)
+            path = self.source.build_safe_path(self.state, self.label, 0)
 
         self.assertIsNotNone(path)
         self.assertEqual(len(calls), 2 + sum(self.cut))
@@ -373,7 +387,7 @@ class SafeSourceCutLineTests(unittest.TestCase):
         make_safe, _ = self._make_safe_of(None)
 
         with mock.patch.object(self.source, "_make_safe", side_effect=make_safe):
-            self.assertIsNone(self.source.path(self.state, self.label, 0))
+            self.assertIsNone(self.source.build_safe_path(self.state, self.label, 0))
 
     def _path_with_failing_filter(self, failure) -> np.ndarray | None:
         """The path when the filter returns the known source and target and then ``failure`` on any cut point."""
@@ -386,12 +400,13 @@ class SafeSourceCutLineTests(unittest.TestCase):
                 return failure()
             return Projection(positions, np.zeros((HORIZON, self.simulator.nu)))
 
-        with mock.patch.object(self.source._filter, "project", project):
-            return self.source.path(self.state, self.label, 0)
+        with mock.patch.object(self.source._projector, "project", project):
+            return self.source.build_safe_path(self.state, self.label, 0)
 
     def test_reuse_safe_targets_projects_unsafe_target_that_hits_obstacle(self) -> None:
+        projector = TrajectoryProjector(self.simulator, self.projection, horizon=HORIZON)
         source_reuse = SafeSource(
-            self.simulator, self.projection, HORIZON, seed=0, reuse_safe_targets=True
+            self.simulator, projector, HORIZON, seed=0, reuse_safe_targets=True
         )
         middle = self.source_chunk + 0.5 * (self.target_chunk - self.source_chunk)
         self.assertFalse(self.simulator.collision.trajectory_is_collision_free(middle))
@@ -402,7 +417,7 @@ class SafeSourceCutLineTests(unittest.TestCase):
             return self.source_chunk if len(calls) == 1 else self.target_chunk
 
         with mock.patch.object(source_reuse, "_make_safe", side_effect=fake_make_safe):
-            path = source_reuse.path(self.state, middle, 0)
+            path = source_reuse.build_safe_path(self.state, middle, 0)
 
         self.assertIsNotNone(path)
         self.assertGreaterEqual(len(calls), 2)  # unsafe middle label could not bypass _make_safe
@@ -426,10 +441,17 @@ class SafeSourceCutLineTests(unittest.TestCase):
         surf_sim = FrankaSystem(wipe_cfg)
         assert surf_sim.surface is not None
         surf_horizon = 16
-        source = SafeSource(surf_sim, ProjectionConfig.from_mapping(wipe_cfg), surf_horizon, seed=0)
+        projector = TrajectoryProjector(surf_sim, ProjectionConfig.from_mapping(wipe_cfg), horizon=surf_horizon)
+        source = SafeSource(
+            surf_sim,
+            projector,
+            surf_horizon,
+            seed=0,
+            source_retry_scale=SURFACE_FALLBACK_JERK_SCALE,
+        )
         q0 = rest_state(surf_sim)[: surf_sim.n]
         tcp0, _, jp0, _ = surf_sim.tcp_kinematics_along(q0[None])
-        _, n0 = surf_sim.surface.signed_distance_and_normal(tcp0[0])
+        _, n0 = surf_sim.surface.compute_signed_distance_and_normal(tcp0[0])
         dq_away = np.linalg.lstsq(jp0[0], n0, rcond=None)[0]
         dq_away /= max(float(np.linalg.norm(dq_away)), 1e-6)
         # Chunk floating in free air well off the glass is accepted by the safety-only projector.
@@ -530,7 +552,8 @@ class PooledPairsTests(unittest.TestCase):
         config = pinned_config()
         simulator = FrankaSystem(config)
         states, labels = _states_and_labels(simulator, frames=3)
-        serial = SafeSource(simulator, ProjectionConfig.from_mapping(config), HORIZON, seed=3).paths(states, labels, 6)
+        projector = TrajectoryProjector(simulator, ProjectionConfig.from_mapping(config), horizon=HORIZON)
+        serial = SafeSource(simulator, projector, HORIZON, seed=3).build_safe_paths(states, labels, 6)
 
         with mock.patch.object(PooledPairs, "CHUNK", 2), PooledPairs(config, HORIZON, 3, workers=2) as pooled:
             with contextlib.redirect_stdout(io.StringIO()):

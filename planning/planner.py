@@ -8,7 +8,7 @@ import numpy as np
 
 from planning.plan import Plan
 from planning.planner_solve_error import PlannerSolveError
-from systems.triple_integrator_base import TripleIntegratorBase
+from systems.dynamics.triple_integrator_base import TripleIntegratorBase
 
 
 def goal_configuration(simulator: TripleIntegratorBase, goal: np.ndarray, q_reference: np.ndarray) -> np.ndarray:

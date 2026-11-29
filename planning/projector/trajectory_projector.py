@@ -10,7 +10,7 @@ from planning.projector.graph_solution import GraphSolution
 from planning.projector.projection import Projection
 from planning.projector.projection_config import ProjectionConfig
 from planning.projector.tracking_cost import TrackingCost
-from systems.triple_integrator_base import TripleIntegratorBase
+from systems.dynamics.triple_integrator_base import TripleIntegratorBase
 
 
 class TrajectoryProjector:

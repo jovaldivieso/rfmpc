@@ -4,9 +4,9 @@ from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
 
-from learning.flow_config import FlowConfig
+from learning.flow.flow_config import FlowConfig
 from learning.policy_variant import POLICY_TYPE_NAMES
-from learning.unet_config import UnetConfig
+from learning.flow.unet_config import UnetConfig
 from planning.config import load_yaml_config
 
 DEFAULT_DAGGER_TRAINING_CONFIG: dict[str, object] = {

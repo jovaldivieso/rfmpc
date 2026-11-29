@@ -9,7 +9,16 @@ import numpy as np
 
 from systems.config_fields import read_float, read_vector, require_only_known_keys
 from systems.configuration_error import ConfigurationError
-from .surface_model import COMMON_SURFACE_KEYS, ROLL_SAMPLE_LIMIT, SurfaceModel, as_constant
+from .surface_model import (
+    COMMON_SURFACE_KEYS,
+    INTERPOLATION_MAX_ROLL_STEP,
+    NORM_FLOOR,
+    ROLL_SAMPLE_LIMIT,
+    SurfaceModel,
+    as_constant,
+    interpolate_unit_vectors_slerp,
+    parallel_transport_tangent,
+)
 
 SINK_SURFACE_KEYS = COMMON_SURFACE_KEYS | {"center", "radii", "exponent", "rim_margin"}
 SINK_WALL_THICKNESS = 0.03  # [m] ceramic shell thickness for arm body-sphere clearance
@@ -121,26 +130,21 @@ class SinkSurface(SurfaceModel):
         self, points: np.ndarray, center: np.ndarray, radii: np.ndarray, initial: np.ndarray, xp: ModuleType = np
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """
-        Closest point ``y`` to ``points`` on ``f(y) = 0`` in any dimension, with ``(y, g, D, lam, |g|)``.
+        Closest point ``y`` to ``points`` on ``f(y) = 0`` in any dimension, with ``(y, g, D, lam, ||g||)``.
 
         Newton on the KKT system ``y - x + lam g(y) = 0``, ``f(y) = 0`` from ``initial``: with ``W = I + lam D``
         diagonal, the Schur complement gives ``d_lam = (f - g^T W^-1 r) / (g^T W^-1 g)`` and
         ``d_y = -W^-1 (r + g d_lam)``; ``W`` is clipped at ``NEWTON_HESSIAN_FLOOR`` and steps at half the smallest
-        radius. Uses ``|u|^p = |u|^(p-2) u^2`` and masks out rows whose step and residual are below ``NEWTON_TOL``.
+        radius (world frame, meters). Uses ``|u|^p = |u|^(p-2) u^2`` and stops when ``max(||d_y||, |f|) < NEWTON_TOL``
+        or at ``NEWTON_ITERS``.
         """
         p = self.exponent
-        inv_r = 1.0 / radii
-        inv_r2 = inv_r * inv_r
         orig_shape = points.shape
         dim = orig_shape[-1]
         pts_flat = points.reshape(-1, dim)
         y_flat = initial.reshape(-1, dim) + 0.0
 
-        def pow_pm2(u: np.ndarray) -> np.ndarray:
-            return xp.ones_like(u) if p == 2.0 else xp.abs(u) ** (p - 2.0)
-
-        u = (y_flat - center) * inv_r
-        g = pow_pm2(u) * u * inv_r
+        _, g, _ = self._gradient_and_curvature(y_flat, center, radii, xp)
         lam_flat = -((y_flat - pts_flat) * g).sum(-1) / (g * g).sum(-1).clip(min=NEWTON_STEP_FLOOR)
 
         active: Any = None
@@ -149,11 +153,8 @@ class SinkSurface(SurfaceModel):
                 y_a, pts_a, lam_a = y_flat, pts_flat, lam_flat
             else:
                 y_a, pts_a, lam_a = y_flat[active], pts_flat[active], lam_flat[active]
-            u = (y_a - center) * inv_r
-            ap = pow_pm2(u)
-            g = ap * u * inv_r
-            D = (p - 1.0) * ap * inv_r2
-            f_val = ((ap * (u * u)).sum(-1) - 1.0) / p
+            _, g, D = self._gradient_and_curvature(y_a, center, radii, xp)
+            f_val = ((g * (y_a - center)).sum(-1) - 1.0) / p
             inv_w = 1.0 / (1.0 + lam_a[..., None] * D).clip(min=NEWTON_HESSIAN_FLOOR)
             r_y = (y_a - pts_a) + lam_a[..., None] * g
             gw = g * inv_w
@@ -181,10 +182,7 @@ class SinkSurface(SurfaceModel):
                     active = active[still]
 
         y = y_flat.reshape(orig_shape)
-        u = (y - center) * inv_r
-        ap = pow_pm2(u)
-        g = ap * u * inv_r
-        D = (p - 1.0) * ap * inv_r2
+        _, g, D = self._gradient_and_curvature(y, center, radii, xp)
         g_norm_sq = (g * g).sum(-1).clip(min=NEWTON_STEP_FLOOR)
         lam = -((y - points) * g).sum(-1) / g_norm_sq
         return y, g, D, lam, xp.sqrt(g_norm_sq)
@@ -213,22 +211,32 @@ class SinkSurface(SurfaceModel):
         nearest = xp.concat([gaps_down, gaps_up], -1).argmin(-1)[..., None] == as_constant(np.arange(6.0), points, xp)
         return points - nearest[..., :3] * gaps_down + nearest[..., 3:] * gaps_up
 
-    def signed_distance_and_normal(self, points: np.ndarray, xp: ModuleType = np) -> tuple[np.ndarray, np.ndarray]:
+    def compute_signed_distance_and_normal(self, points: np.ndarray, xp: ModuleType = np) -> tuple[np.ndarray, np.ndarray]:
         y, g, _, _, g_norm = self._closest_basin_point(points, xp)
         normals = -g / g_norm[..., None]
         distances = ((points - y) * normals).sum(-1)
         return distances, normals
 
-    def signed_distance_normal_and_shape(
+    def compute_signed_distance_normal_and_shape(
         self, points: np.ndarray, xp: ModuleType = np
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Signed distance, inward unit normal ``n = -g / ||g||``, and exact shape operator ``S = dn/dx`` [1/m].
+
+        Formula (Implicit Function Theorem on the closest-point KKT system ``y - x + lam g(y) = 0, f(y) = 0``;
+        own derivation): with ``W = I + lam D`` (``D = diag(nabla^2 f(y))``):
+            dy/dx = W^-1 - (W^-1 g)(W^-1 g)^T / (g^T W^-1 g)
+            dn/dy = -(I - n n^T) D / ||g||
+            S     = dn/dx = (dn/dy) (dy/dx).
+
+        Shapes (world frame, meters): ``points (..., 3) -> (distances (...), normals (..., 3), shape (..., 3, 3))``.
+        """
         y, g, D, lam, g_norm = self._closest_basin_point(points, xp)
         normals = -g / g_norm[..., None]
         distances = ((points - y) * normals).sum(-1)
 
-        inv_w = 1.0 / (1.0 + lam[..., None] * D).clip(min=1e-2)
+        inv_w = 1.0 / (1.0 + lam[..., None] * D).clip(min=NEWTON_HESSIAN_FLOOR)
         gw = g * inv_w
-        denom = (g * gw).sum(-1).clip(min=1e-12)
+        denom = (g * gw).sum(-1).clip(min=NEWTON_STEP_FLOOR)
         eye = xp.eye(3, dtype=points.dtype, device=points.device)
         dy_dx = inv_w[..., :, None] * eye - (gw[..., :, None] * gw[..., None, :]) / denom[..., None, None]
         dn_dy = -(eye - normals[..., :, None] * normals[..., None, :]) * (D / g_norm[..., None])[..., None, :]
@@ -254,10 +262,10 @@ class SinkSurface(SurfaceModel):
         nearer = on_basin & (np.linalg.norm(points - y, axis=-1) < np.linalg.norm(points - below, axis=-1))
         return np.where(nearer[:, None], y, below)
 
-    def body_clearance_and_normal(self, sphere_centers: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def compute_body_clearance_and_normal(self, sphere_centers: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Signed clearance and outward push normal from the open-top ceramic sink shell of thickness ``SINK_WALL_THICKNESS``."""
         pts = np.asarray(sphere_centers, dtype=float)
-        d_in, n_in = self.signed_distance_and_normal(pts)
+        d_in, n_in = self.compute_signed_distance_and_normal(pts)
 
         # Below the rim: inner cavity (d_in >= 0), inner and outer half of the wall, exterior (d_out > thickness).
         d_out = -d_in
@@ -297,7 +305,7 @@ class SinkSurface(SurfaceModel):
     def num_lateral_constraints(self) -> int:
         return 1
 
-    def lateral_constraints(
+    def linearize_lateral_constraints(
         self,
         tcp_positions: np.ndarray,
         tcp_pos_jacobians: np.ndarray,
@@ -312,9 +320,9 @@ class SinkSurface(SurfaceModel):
         """Point ``(..., 3)`` where the ray from ``center`` along ``directions`` meets the basin, and the inward unit
         normal there."""
         d = np.asarray(directions, dtype=float)
-        y = self.center + d / np.maximum(self._ray_norm(d, self.radii), 1e-12)[..., None]
+        y = self.center + d / np.maximum(self._ray_norm(d, self.radii), NORM_FLOOR)[..., None]
         _, g, _ = self._gradient_and_curvature(y, self.center, self.radii)
-        return y, -g / np.maximum(np.linalg.norm(g, axis=-1, keepdims=True), 1e-12)
+        return y, -g / np.maximum(np.linalg.norm(g, axis=-1, keepdims=True), NORM_FLOOR)
 
     def standoff_point_and_normal(self, directions: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Standoff TCP position ``y + standoff * n`` and inward unit normal ``n`` along the rays ``directions``."""
@@ -324,12 +332,10 @@ class SinkSurface(SurfaceModel):
     def _parallel_tangent_basis(self, normal: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Singularity-free parallel-transport tangent vectors ``(t1, t2)`` from ``+e_z`` across the sink interior."""
         n = np.asarray(normal, dtype=float)
-        denom = max(1.0 + float(n[2]), 1e-6)
-        an = self._pole + n
-        t1 = self._u - (float(n[0]) / denom) * an
-        t1 = t1 / max(float(np.linalg.norm(t1)), 1e-12)
+        t1 = parallel_transport_tangent(n, self._pole, self._u)
+        t1 = t1 / max(float(np.linalg.norm(t1)), NORM_FLOOR)
         t2 = np.cross(-n, t1)
-        t2 = t2 / max(float(np.linalg.norm(t2)), 1e-12)
+        t2 = t2 / max(float(np.linalg.norm(t2)), NORM_FLOOR)
         return t1, t2
 
     def _rotation_for_normal_and_roll(self, normal: np.ndarray, roll: float) -> np.ndarray:
@@ -412,24 +418,10 @@ class SinkSurface(SurfaceModel):
         u1 /= max(float(np.linalg.norm(u1)), 1e-12)
         omega = float(np.arccos(np.clip(np.dot(u0, u1), -1.0, 1.0)))
         arc_est = 1.3 * float(np.max(self.radii)) * omega
-        steps = max(2, int(np.ceil(max(arc_est / spacing, abs(dpsi) / 0.25))) + 1)
+        steps = max(2, int(np.ceil(max(arc_est / spacing, abs(dpsi) / INTERPOLATION_MAX_ROLL_STEP))) + 1)
         alphas = np.linspace(0.0, 1.0, steps)
-
-        if omega < 1e-6:
-            dirs = (1.0 - alphas[:, None]) * u0[None, :] + alphas[:, None] * u1[None, :]
-            dirs /= np.maximum(np.linalg.norm(dirs, axis=-1, keepdims=True), 1e-12)
-        elif omega > np.pi - 1e-6:
-            # Opposite walls near the rim: sweep through the sink floor (0, 0, -1).
-            floor_dir = np.array([0.0, 0.0, -1.0], dtype=float)
-            ortho = floor_dir - float(np.dot(floor_dir, u0)) * u0
-            ortho /= max(float(np.linalg.norm(ortho)), 1e-12)
-            dirs = np.cos(alphas * omega)[:, None] * u0[None, :] + np.sin(alphas * omega)[:, None] * ortho[None, :]
-        else:
-            sin_omega = float(np.sin(omega))
-            w0 = np.sin((1.0 - alphas) * omega) / sin_omega
-            w1 = np.sin(alphas * omega) / sin_omega
-            dirs = w0[:, None] * u0[None, :] + w1[:, None] * u1[None, :]
-            dirs /= np.maximum(np.linalg.norm(dirs, axis=-1, keepdims=True), 1e-12)
+        # Opposite walls near the rim: sweep through the sink floor (0, 0, -1).
+        dirs = interpolate_unit_vectors_slerp(u0, u1, alphas, np.array([0.0, 0.0, -1.0], dtype=float))
 
         positions = np.empty((steps, 3), dtype=float)
         rotations = np.empty((steps, 3, 3), dtype=float)
@@ -441,7 +433,7 @@ class SinkSurface(SurfaceModel):
             rotations[i] = self._rotation_for_normal_and_roll(n_i, float(psis[i]))
         return positions, rotations
 
-    def mesh_spec(self) -> dict[str, Any]:
+    def build_mesh_spec(self) -> dict[str, Any]:
         return {
             "type": "sink",
             "center": self.center.copy(),

@@ -12,7 +12,7 @@ import yaml
 
 from systems.franka.franka_system import Q_READY, FrankaSystem
 from planning.config import validate_system_config
-from planning.ompl_planner import initialize_ompl
+from planning.planners.ompl_path_generator import initialize_ompl
 
 initialize_ompl(0)  # the entry point of the planner tests: OMPL's seed and log level are set once per process
 
@@ -54,4 +54,4 @@ def rest_state(simulator: FrankaSystem) -> np.ndarray:
 
 def pose_goal(simulator: FrankaSystem, q: np.ndarray) -> np.ndarray:
     """The goal pose of the TCP in the configuration ``q``."""
-    return simulator.pose_vector(simulator.tcp_placement(q))
+    return simulator.encode_pose_vector(simulator.tcp_placement(q))

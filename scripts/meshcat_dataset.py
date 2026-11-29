@@ -106,7 +106,7 @@ def load_episodes(
 def episode_summary(dyn: FrankaSystem, episode: Episode) -> dict[str, float]:
     """What the episode ends like and what its labels say: how far from the goal, how much of it at rest or 'stay'."""
     dyn.set_goal(episode.goal)
-    position_error, rotation_error = dyn.goal_errors(episode.positions[-1])
+    position_error, rotation_error = dyn.compute_goal_errors(episode.positions[-1])
     plans = plan_positions(episode)
     excursion = np.abs(plans[:, 1:] - plans[:, :1]).max(axis=(1, 2))
     return {

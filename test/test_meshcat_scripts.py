@@ -18,8 +18,8 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
 from systems.franka.franka_system import Q_READY, FrankaSystem
-from learning.models.policy_factory import PolicyFactory
-from learning.models.policy_spec import PolicySpec
+from learning.policy_factory import PolicyFactory
+from learning.policy_spec import PolicySpec
 from planning.planner_factory import PlannerFactory
 from scripts.evaluate_policy import load_policy
 from scripts.meshcat_dataset import episode_summary, load_episodes, plan_positions, read_frames
@@ -35,7 +35,7 @@ from scripts.meshcat_utils import (
 )
 from scripts.meshcat_policy import rollout_policy
 from systems.franka.workspace_sampler import WORKSPACE_BOX
-from systems.position_history import PositionHistory
+from systems.rollout.position_history import PositionHistory
 from test.planner_fixtures import pinned_config, pose_goal
 
 PLAN_HORIZON = 4  # of the synthetic dataset
@@ -247,9 +247,14 @@ class ThickPathDrawingTests(unittest.TestCase):
 
 def _spec(simulator: FrankaSystem, **overrides) -> PolicySpec:
     fields = dict(
-        policy_type="flow", action_dim=N, cond_dim=simulator.environment_dim + HISTORY * N, history_length=HISTORY,
-        execution_horizon=EXECUTION, prediction_horizon=CHUNK, unet_dim=8, unet_dim_mults=(1, 2), num_inference_steps=2,
-        action_scale=tuple(simulator.position_scale.tolist()),
+        policy_type="flow",
+        position_dim=N,
+        cond_dim=simulator.environment_dim + HISTORY * N,
+        history_length=HISTORY,
+        execution_horizon=EXECUTION,
+        prediction_horizon=CHUNK,
+        position_scale=tuple(simulator.position_scale.tolist()),
+        policy_params={"unet_dim": 8, "unet_dim_mults": (1, 2), "num_inference_steps": 2},
     )
     return PolicySpec(**{**fields, **overrides})
 
@@ -262,7 +267,8 @@ class PolicyRolloutTests(unittest.TestCase):
         cls.state = _rest_state(cls.simulator)
         cls.simulator.set_goal(pose_goal(cls.simulator, cls.state[:N] + 0.3))
         torch.manual_seed(0)
-        cls.policy = PolicyFactory.create(_spec(cls.simulator), cls.simulator, cls.config).eval()
+        cls.policy = PolicyFactory.create(_spec(cls.simulator), cls.simulator, cls.config)
+        cls.policy.network.eval()
 
     def test_a_rollout_records_the_visited_states_and_the_chunk_planned_at_each(self) -> None:
         rollout = rollout_policy(self.simulator, self.policy, self.state, 3, torch.device("cpu"))
@@ -329,7 +335,7 @@ class PolicyRolloutTests(unittest.TestCase):
 class LoadPolicyTests(unittest.TestCase):
     def _checkpoint(self, simulator: FrankaSystem, template, averaged: dict, **overrides) -> dict:
         return {
-            "model_state_dict": template.state_dict(),
+            "model_state_dict": template.network.state_dict(),
             "ema_model_state_dict": averaged,
             "cond_dim": simulator.environment_dim + HISTORY * N,
             "action_dim": N,
@@ -338,31 +344,31 @@ class LoadPolicyTests(unittest.TestCase):
             "execution_horizon": EXECUTION,
             "unet": {"dim": 8, "dim_mults": [1, 2]},
             "policy_type": "flow",
-            "flow_config": {"num_inference_steps": 2, "action_scale": [1.0] * N},
+            "flow_config": {"num_inference_steps": 2, "position_scale": [1.0] * N},
             **overrides,
         }
 
     def test_the_policy_of_a_checkpoint_runs_with_its_ema_weights_in_eval_mode(self) -> None:
         config = pinned_config()
         simulator = FrankaSystem(config)
-        template = PolicyFactory.create(_spec(simulator, action_scale=(1.0,) * N), simulator, config)
-        averaged = {name: torch.full_like(tensor, 0.25) for name, tensor in template.state_dict().items()}
+        template = PolicyFactory.create(_spec(simulator, position_scale=(1.0,) * N), simulator, config)
+        averaged = {name: torch.full_like(tensor, 0.25) for name, tensor in template.network.state_dict().items()}
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "checkpoint.pt")
             torch.save(self._checkpoint(simulator, template, averaged), path)
 
             policy = load_policy("flow", path, simulator, config, torch.device("cpu"))
 
-        self.assertFalse(policy.training)
+        self.assertFalse(policy.network.training)
         self.assertEqual((policy.history_length, policy.execution_horizon), (HISTORY, EXECUTION))
-        for name, tensor in policy.state_dict().items():
+        for name, tensor in policy.network.state_dict().items():
             torch.testing.assert_close(tensor, averaged[name])
 
     def test_a_checkpoint_without_an_execution_horizon_executes_one_step_per_call(self) -> None:
         config = pinned_config()
         simulator = FrankaSystem(config)
-        template = PolicyFactory.create(_spec(simulator, action_scale=(1.0,) * N), simulator, config)
-        checkpoint = self._checkpoint(simulator, template, template.state_dict())
+        template = PolicyFactory.create(_spec(simulator, position_scale=(1.0,) * N), simulator, config)
+        checkpoint = self._checkpoint(simulator, template, template.network.state_dict())
         del checkpoint["execution_horizon"]
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "checkpoint.pt")
@@ -375,8 +381,8 @@ class LoadPolicyTests(unittest.TestCase):
     def test_a_policy_config_yaml_overrides_execution_horizon_and_inference_steps(self) -> None:
         config = pinned_config()
         simulator = FrankaSystem(config)
-        template = PolicyFactory.create(_spec(simulator, action_scale=(1.0,) * N), simulator, config)
-        checkpoint = self._checkpoint(simulator, template, template.state_dict())
+        template = PolicyFactory.create(_spec(simulator, position_scale=(1.0,) * N), simulator, config)
+        checkpoint = self._checkpoint(simulator, template, template.network.state_dict())
         with tempfile.TemporaryDirectory() as directory:
             ckpt_path = os.path.join(directory, "checkpoint.pt")
             torch.save(checkpoint, ckpt_path)

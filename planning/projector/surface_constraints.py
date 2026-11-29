@@ -5,14 +5,9 @@ from __future__ import annotations
 import numpy as np
 
 from systems.manifolds.surface_model import SurfaceModel
-from systems.triple_integrator_base import TripleIntegratorBase
+from systems.dynamics.triple_integrator_base import TripleIntegratorBase
 
 TILT_CONSTRAINT_SCALE = 0.1  # scales half-angle tilt rows so 0.01 rad corresponds to 0.001 m slack
-
-
-def num_tcp_rows(surface: SurfaceModel) -> int:
-    """Linearized TCP surface rows per stage: 1 standoff + 2 tangent tilt + L lateral bounds."""
-    return 3 + surface.num_lateral_constraints
 
 
 def num_tcp_slacks(surface: SurfaceModel) -> int:
@@ -31,8 +26,10 @@ def linearize_tcp_surface_constraints(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """First-order Taylor linearization ``lb <= A q <= ub`` of TCP surface rows across ``H`` nodes.
 
-    Linearizes standoff ``|h_0| <= tol``, scaled half-angle tilt ``|h_{1,2}| <= 2 sin(max_tilt / 2) / sqrt(2)``,
-    and any lateral patch bounds around ``q_trajectory`` (``H, n``), returning ``(A (H, P_tcp, n), lb, ub)``.
+    Linearizes standoff ``|h_0| <= tol``, scaled half-angle tilt ``|h_{1,2}| <= 2 sin(max_tilt / 2) / sqrt(2)``
+    (inscribing an ``l_inf`` box inside the ``l_2`` tilt disk ``||h_{1,2}||_2 = 2 sin(theta / 2) <= 2 sin(max_tilt / 2)``
+    so each row is bounded independently inside the linear QP), and any lateral patch bounds around ``q_trajectory``
+    (``H, n``), returning ``(A (H, P_tcp, n), lb, ub)``.
     """
     surface = simulator.surface
     if surface is None:
@@ -40,7 +37,7 @@ def linearize_tcp_surface_constraints(
 
     q_traj = np.asarray(q_trajectory, dtype=float)[:, : simulator.n]
     tcp_positions, tcp_rotations, tcp_pos_jacobians, tcp_z_jacobians = simulator.tcp_kinematics_along(q_traj)
-    h, j_h = surface.equality_constraint_and_jacobian(
+    h, j_h = surface.compute_equality_constraint_and_jacobian(
         tcp_positions, tcp_rotations, tcp_pos_jacobians, tcp_z_jacobians
     )
     a_standoff = j_h[:, 0, :]
@@ -58,7 +55,7 @@ def linearize_tcp_surface_constraints(
         ub_blocks.append((TILT_CONSTRAINT_SCALE * (tilt_bound + shift_t))[:, None])
 
     if surface.num_lateral_constraints > 0:
-        a_lat, lb_lat, ub_lat = surface.lateral_constraints(tcp_positions, tcp_pos_jacobians, q_traj)
+        a_lat, lb_lat, ub_lat = surface.linearize_lateral_constraints(tcp_positions, tcp_pos_jacobians, q_traj)
         A_blocks.append(a_lat)
         lb_blocks.append(lb_lat)
         ub_blocks.append(ub_lat)
@@ -88,7 +85,7 @@ def linearize_surface_body_constraints(
     horizon = len(q_traj)
     sphere_centers, sphere_jacobians, sphere_radii = simulator.collision_spheres_along(q_traj)
 
-    d_sph, n_sph = surface.body_clearance_and_normal(sphere_centers)
+    d_sph, n_sph = surface.compute_body_clearance_and_normal(sphere_centers)
     a_sph = np.einsum("hsc,hscn->hsn", n_sph, sphere_jacobians)
     lb_sph = (
         (np.asarray(sphere_radii, dtype=float)[None, :] + surface.sphere_margin)

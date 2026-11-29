@@ -9,7 +9,7 @@ import numpy as np
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-from systems.position_history import PositionHistory
+from systems.rollout.position_history import PositionHistory
 
 
 class PositionHistoryTests(unittest.TestCase):

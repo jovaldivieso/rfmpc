@@ -2,15 +2,15 @@ from __future__ import annotations
 
 from typing import Any, Callable, Mapping
 
-from planning.expert_config import ExpertConfig
-from planning.ompl_planner import OmplPlanner
-from planning.path_tracking_expert import PathTrackingExpert
 from planning.planner import Planner
+from planning.planners.expert_config import ExpertConfig
+from planning.planners.ompl_path_generator import OmplPathGenerator
+from planning.planners.path_tracking_planner import PathTrackingPlanner
+from planning.planners.surface_path_generator import SurfacePathGenerator
 from planning.projector.projection_config import ProjectionConfig
 from planning.projector.surface_trajectory_projector import SurfaceTrajectoryProjector
 from planning.projector.trajectory_projector import TrajectoryProjector
-from planning.surface_path_generator import SurfacePathGenerator
-from systems.triple_integrator_base import TripleIntegratorBase
+from systems.dynamics.triple_integrator_base import TripleIntegratorBase
 
 PlannerBuilder = Callable[[TripleIntegratorBase, Mapping[str, Any]], Planner]
 
@@ -19,14 +19,14 @@ def build_ompl_casadi_planner(simulator: TripleIntegratorBase, config: Mapping[s
     """The expert that follows an OMPL RRT-Connect path timed by 3rd-order jerk-limited trajectory generation."""
     expert_cfg = ExpertConfig.from_mapping(config)
     tracker = TrajectoryProjector(simulator, ProjectionConfig.from_mapping(config), horizon=expert_cfg.horizon)
-    return PathTrackingExpert(simulator, expert_cfg, OmplPlanner(simulator, expert_cfg), tracker)
+    return PathTrackingPlanner(simulator, expert_cfg, OmplPathGenerator(simulator, expert_cfg), tracker)
 
 
 def build_surface_planner(simulator: TripleIntegratorBase, config: Mapping[str, Any]) -> Planner:
     """The expert that follows a smooth surface-constrained wiping/painting path timed with 3rd-order jerk-limited path timing."""
     expert_cfg = ExpertConfig.from_mapping(config)
     tracker = SurfaceTrajectoryProjector(simulator, ProjectionConfig.from_mapping(config), horizon=expert_cfg.horizon)
-    return PathTrackingExpert(simulator, expert_cfg, SurfacePathGenerator(simulator), tracker)
+    return PathTrackingPlanner(simulator, expert_cfg, SurfacePathGenerator(simulator), tracker)
 
 
 # The experts the config can choose (``expert``)

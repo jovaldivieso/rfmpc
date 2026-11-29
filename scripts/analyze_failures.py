@@ -36,13 +36,13 @@ from learning.dagger.episode_starts import EpisodeStarts
 from learning.dagger.policy_action import build_policy_actions
 from learning.dagger.utils import apply_config_overrides, evaluation_seed_specs
 from planning.config import load_and_validate_system_config, validate_system_config
-from planning.ompl_planner import initialize_ompl
 from planning.planner_factory import PlannerFactory
 from planning.planner_solve_error import PlannerSolveError
+from planning.planners.ompl_path_generator import initialize_ompl
 from scripts.evaluate_policy import checkpoint_policy_type, load_policy
-from systems.position_history import PositionHistory
-from systems.rollout_termination_tracker import RolloutTerminationTracker
-from systems.seed_utils import default_action_noise_seed_for_config, torch_inference_seed_for_rollout
+from systems.rollout.position_history import PositionHistory
+from systems.rollout.rollout_termination_tracker import RolloutTerminationTracker
+from systems.rollout.seed_utils import default_action_noise_seed_for_config, torch_inference_seed_for_rollout
 from systems.system_factory import SystemFactory
 
 NEAR = 0.05  # m: an obstacle this close (surface to surface) to the start, the goal or the straight line is "in the way"
@@ -90,7 +90,7 @@ def joint_speed(simulator, state: np.ndarray) -> float:
 
 
 def task_geometry(simulator, initial_state: np.ndarray) -> dict[str, Any]:
-    goal = simulator.vector_pose(simulator.goal).translation
+    goal = simulator.decode_pose_vector(simulator.goal).translation
     start = simulator.tcp_position(initial_state[: simulator.n])
     try:
         q_goal = simulator.goal_configuration(simulator.goal, initial_state[: simulator.n])
@@ -143,7 +143,7 @@ def run_policy(
     policy.reset()
     history = PositionHistory(simulator.n, policy.history_length)
     history.reset(state)
-    initial_error = simulator.goal_errors(state)[0]
+    initial_error = simulator.compute_goal_errors(state)[0]
     record: dict[str, Any] = {"outcome": "timeout", "steps": num_steps, "min_clearance": clearance(simulator, state)}
     if termination.update(state):
         return {**record, "outcome": "success", "steps": 0}, state, history
@@ -161,7 +161,7 @@ def run_policy(
             step += 1
             state = simulator.step(state, action)
             history.push(state)
-            goal_distance.append(simulator.goal_errors(state)[0])
+            goal_distance.append(simulator.compute_goal_errors(state)[0])
             clearances.append(clearance(simulator, state))
             speeds.append(joint_speed(simulator, state))
             tcp_y.append(float(simulator.tcp_position(state[: simulator.n])[1]))
@@ -277,7 +277,7 @@ def analyze(
         episode = {"seed": seed, **task_geometry(simulator, initial_state)}
         record, state, history = run_policy(simulator, policy, initial_state, num_steps, seed, noise_seed)
         episode.update(record)
-        episode["rotation_error"] = float(simulator.goal_errors(state)[1])
+        episode["rotation_error"] = float(simulator.compute_goal_errors(state)[1])
         if planner is not None and episode["outcome"] != "success":
             expert_simulator.set_goal(simulator.goal)
             episode.update(run_expert(expert_simulator, planner, initial_state, num_steps * 2))

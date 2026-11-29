@@ -26,17 +26,17 @@ import numpy as np
 import torch
 from pinocchio.visualize import MeshcatVisualizer
 
-from systems.position_history import PositionHistory
-from systems.rollout_termination_tracker import RolloutTerminationTracker
+from systems.rollout.position_history import PositionHistory
+from systems.rollout.rollout_termination_tracker import RolloutTerminationTracker
 from systems.system_factory import SystemFactory
 from systems.franka.franka_system import FrankaSystem
 from learning.dagger.utils import sample_initial_state
-from learning.models.policy_factory import PolicyFactory
+from learning.policy_factory import PolicyFactory
 from planning.config import load_and_validate_system_config, validate_system_config
-from planning.ompl_planner import initialize_ompl
 from planning.planner import Planner
 from planning.planner_factory import PlannerFactory
 from planning.planner_solve_error import PlannerSolveError
+from planning.planners.ompl_path_generator import initialize_ompl
 
 from .evaluate_policy import checkpoint_policy_type, load_policy
 from .meshcat_utils import action_tcp_points, draw_collision_spheres, draw_frame, draw_obstacles, draw_plan, draw_surface, draw_workspace_box, load_robot, move_collision_spheres
@@ -158,7 +158,7 @@ def main() -> None:
         initial_state = sample_initial_state(dyn, seed)
         goal = dyn.goal.copy()
         rollout = rollout_policy(dyn, policy, initial_state, args.num_steps, device, planner)
-        position_error, rotation_error = dyn.goal_errors(rollout.states[-1])
+        position_error, rotation_error = dyn.compute_goal_errors(rollout.states[-1])
         surface_note = ""
         if dyn.surface is not None:
             standoff_errs, tilt_errs = dyn.surface_errors_along(rollout.states[:, : dyn.n])

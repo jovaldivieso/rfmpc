@@ -6,8 +6,8 @@ from typing import Any, Mapping
 
 import yaml
 
-from planning.expert_config import ExpertConfig
 from planning.planner_factory import PlannerFactory
+from planning.planners.expert_config import ExpertConfig
 from planning.projector.projection_config import ProjectionConfig
 from systems.config_fields import read_float, require_only_known_keys
 from systems.configuration_error import ConfigurationError

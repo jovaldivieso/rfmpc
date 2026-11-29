@@ -15,7 +15,7 @@ import yaml
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-from systems.initial_state_utils import parse_goal_states_argument, parse_initial_states_argument
+from systems.rollout.initial_state_utils import parse_goal_states_argument, parse_initial_states_argument
 from learning.config_loaders import (
     default_checkpoint_dir,
     default_dataset_root,
@@ -30,7 +30,7 @@ from learning.config_loaders import (
 from learning.dagger.dagger_config import DaggerConfig
 from learning.dagger.dagger_trainer import DaggerTrainer
 from planning.config import load_and_validate_system_config
-from planning.ompl_planner import initialize_ompl
+from planning.planners.ompl_path_generator import initialize_ompl
 
 """High-level CLI plumbing and orchestration for DAgger training.
 
@@ -308,6 +308,9 @@ def main() -> None:
         dataset_root=dataset_root,
     )
 
+    prediction_horizon = load_prediction_horizon(args.policy_config)
+    unet_config = load_unet_config(args.policy_config)
+    flow_config = load_flow_config(args.policy_config)
     cfg = DaggerConfig(
         experiment_config=validated,
         repo_id=repo_id,
@@ -332,11 +335,15 @@ def main() -> None:
         eval_action_noise_std=float(option("eval_action_noise_std", 0.0)),
         batch_size=int(option("batch_size", 1024)),
         learning_rate=float(option("learning_rate", 1e-4)),
-        unet=load_unet_config(args.policy_config),
-        prediction_horizon=load_prediction_horizon(args.policy_config),
-        execution_horizon=load_execution_horizon(args.policy_config, load_prediction_horizon(args.policy_config)),
+        prediction_horizon=prediction_horizon,
+        execution_horizon=load_execution_horizon(args.policy_config, prediction_horizon),
+        history_length=flow_config.history_length,
         policy_type=load_policy_type(args.policy_config),
-        flow_config=load_flow_config(args.policy_config),
+        policy_params={
+            "unet_dim": unet_config.dim,
+            "unet_dim_mults": tuple(unet_config.dim_mults),
+            "num_inference_steps": flow_config.num_inference_steps,
+        },
         checkpoint_dir=experiment_dir,
         seed=int(option("seed", 99)),
         max_train_steps=option("max_train_steps", None),

@@ -19,8 +19,8 @@ import torch
 from planning.config import validate_system_config
 from systems.configuration_error import ConfigurationError
 from learning.data_utils import build_dataset_features, format_dataset_frame
-from systems.position_history import PositionHistory
-from systems.rollout_termination_tracker import RolloutTerminationTracker
+from systems.rollout.position_history import PositionHistory
+from systems.rollout.rollout_termination_tracker import RolloutTerminationTracker
 from systems.system_simulator import SystemSimulator
 from systems.system_factory import SystemFactory
 from systems.franka import pose_sampler
@@ -31,11 +31,11 @@ from systems.franka.collision_spheres import RADIUS_MARGIN, fit_collision_sphere
 from systems.franka.franka_kinematics import COLLISION_SPHERE_MAX_RADIUS
 from systems.franka import franka_model
 from systems.franka.franka_model import build_robot
-from systems.point_mass_system import PointMassSystem
-from systems.sphere_collision_model import SphereCollisionModel
-from systems.triple_integrator_base import TripleIntegratorBase
-from learning.models.policy_factory import PolicyFactory
-from learning.models.policy_spec import PolicySpec
+from systems.dynamics.point_mass_system import PointMassSystem
+from systems.collision.sphere_collision_model import SphereCollisionModel
+from systems.dynamics.triple_integrator_base import TripleIntegratorBase
+from learning.policy_factory import PolicyFactory
+from learning.policy_spec import PolicySpec
 from planning.planner_factory import PlannerFactory
 from test.planner_fixtures import pose_goal
 
@@ -185,11 +185,11 @@ class SimulatorContractTests(unittest.TestCase):
             self.assertEqual(str(frame[name].dtype), feature["dtype"], name)
             self.assertEqual(len(feature["names"]), feature["shape"][0], name)
 
-        relative = simulator.tcp_placement(state[: simulator.n]).actInv(simulator.vector_pose(simulator.goal))
+        relative = simulator.tcp_placement(state[: simulator.n]).actInv(simulator.decode_pose_vector(simulator.goal))
         sphere_centers = simulator.collision_spheres(state[: simulator.n])[0]
         np.testing.assert_allclose(
             frame["observation.environment_state"],
-            np.concatenate([simulator.pose_vector(relative), sphere_centers.ravel()]),
+            np.concatenate([simulator.encode_pose_vector(relative), sphere_centers.ravel()]),
             atol=1e-6,
         )
         np.testing.assert_allclose(frame["observation.state"], state, atol=1e-6)
@@ -233,7 +233,7 @@ class SimulatorContractTests(unittest.TestCase):
         simulator.randomize_goal_for_reset(rng)
         state = simulator.reset(simulator.random_initial_state(rng))
         placement = simulator.tcp_placement(state[: simulator.n])
-        goal = simulator.vector_pose(simulator.goal)
+        goal = simulator.decode_pose_vector(simulator.goal)
 
         seen = _observed(simulator, state)["observation.environment_state"].astype(float)
 
@@ -407,7 +407,7 @@ class DynamicsModelTests(unittest.TestCase):
         state = _rest_state(simulator)
         simulator.set_goal(pose_goal(simulator, state[: simulator.n]))
 
-        position_error, rotation_error = simulator.goal_errors(state)
+        position_error, rotation_error = simulator.compute_goal_errors(state)
         self.assertAlmostEqual(position_error, 0.0, places=9)
         self.assertAlmostEqual(rotation_error, 0.0, places=9)
         self.assertTrue(simulator.is_done(state))
@@ -418,8 +418,8 @@ class DynamicsModelTests(unittest.TestCase):
         for turn, done in ((2.0 * simulator.rot_tol, False), (0.5 * simulator.rot_tol, True)):
             turned = state.copy()
             turned[6] += turn
-            self.assertLess(simulator.goal_errors(turned)[0], simulator.pos_tol)
-            self.assertEqual(simulator.goal_errors(turned)[1] < simulator.rot_tol, done)
+            self.assertLess(simulator.compute_goal_errors(turned)[0], simulator.pos_tol)
+            self.assertEqual(simulator.compute_goal_errors(turned)[1] < simulator.rot_tol, done)
             self.assertEqual(simulator.is_done(turned), done)
         simulator.set_goal(pose_goal(simulator, state[: simulator.n]))
 
@@ -431,7 +431,7 @@ class DynamicsModelTests(unittest.TestCase):
         displaced[0] += 0.05
         self.assertFalse(simulator.is_done(displaced))
         self.assertFalse(simulator.at_goal_pose(displaced))
-        self.assertGreater(simulator.goal_errors(displaced)[0], simulator.pos_tol)
+        self.assertGreater(simulator.compute_goal_errors(displaced)[0], simulator.pos_tol)
 
     def test_the_goal_ratio_is_below_one_exactly_in_the_goal_set(self) -> None:
         simulator = _build_simulator()
@@ -442,7 +442,7 @@ class DynamicsModelTests(unittest.TestCase):
         for joint, move in ((0, 0.005), (0, 0.05), (6, 0.5 * simulator.rot_tol), (6, 2.0 * simulator.rot_tol)):
             displaced = state.copy()
             displaced[joint] += move
-            position_error, rotation_error = simulator.goal_errors(displaced)
+            position_error, rotation_error = simulator.compute_goal_errors(displaced)
             self.assertAlmostEqual(simulator.goal_ratio(displaced), max(position_error / simulator.pos_tol, rotation_error / simulator.rot_tol))
             self.assertEqual(simulator.goal_ratio(displaced) < 1.0, simulator.at_goal_pose(displaced))
 
@@ -451,13 +451,13 @@ class DynamicsModelTests(unittest.TestCase):
         state = _rest_state(simulator)
         simulator.set_goal(pose_goal(simulator, state[: simulator.n]))
         q = state[: simulator.n] + 0.02 * np.random.default_rng(0).standard_normal(simulator.n)
-        error, jacobian, _ = simulator.goal_task_error(q, simulator.goal)
+        error, jacobian, _ = simulator.compute_goal_task_error(q, simulator.goal)
 
-        step = simulator.goal_step(error, jacobian)
+        step = simulator.compute_goal_step(error, jacobian)
 
-        self.assertLess(np.linalg.norm(simulator.goal_task_error(q + step, simulator.goal)[0]), 0.1 * np.linalg.norm(error))
+        self.assertLess(np.linalg.norm(simulator.compute_goal_task_error(q + step, simulator.goal)[0]), 0.1 * np.linalg.norm(error))
         self.assertLess(abs(np.linalg.svd(jacobian)[2][-1] @ step), 1e-9)
-        batched = simulator.goal_step(np.stack([error, 2 * error]), np.stack([jacobian, jacobian]))
+        batched = simulator.compute_goal_step(np.stack([error, 2 * error]), np.stack([jacobian, jacobian]))
         np.testing.assert_allclose(batched, np.stack([step, 2 * step]), atol=1e-9)
 
 
@@ -709,7 +709,7 @@ class SamplingTests(unittest.TestCase):
             np.testing.assert_array_equal(state[simulator.n :], 0.0)
             self.assertTrue(np.all(state >= simulator.state_lower_bounds - 1e-12))
             self.assertTrue(np.all(state <= simulator.state_upper_bounds + 1e-12))
-            self.assertGreater(simulator.goal_errors(state)[0], simulator.min_start_goal_distance)
+            self.assertGreater(simulator.compute_goal_errors(state)[0], simulator.min_start_goal_distance)
             for point in (simulator.goal[:3], tcp):
                 self.assertTrue(_in_region(point, WORKSPACE_BOX))
             pin_data = simulator.model.createData()
@@ -1019,7 +1019,7 @@ class PointMassSystemTests(unittest.TestCase):
                 state = simulator.step(state, plan.actions[0])
                 if simulator.is_done(state):
                     break
-            self.assertTrue(simulator.is_done(state), simulator.goal_errors(state))
+            self.assertTrue(simulator.is_done(state), simulator.compute_goal_errors(state))
         self.assertEqual(planner.statistics["ompl_paths"], 5)
 
     def test_both_policies_run_on_it(self) -> None:
@@ -1031,17 +1031,30 @@ class PointMassSystemTests(unittest.TestCase):
         for policy_type in ("flow", "safeflow"):
             with self.subTest(policy_type=policy_type):
                 spec = PolicySpec(
-                    policy_type=policy_type, action_dim=2, cond_dim=cond_dim, history_length=HISTORY_LENGTH,
-                    execution_horizon=2, prediction_horizon=CHUNK, unet_dim=8, unet_dim_mults=(1, 2), num_inference_steps=2, action_scale=(1.0, 1.0),
+                    policy_type=policy_type,
+                    position_dim=2,
+                    cond_dim=cond_dim,
+                    history_length=HISTORY_LENGTH,
+                    execution_horizon=2,
+                    prediction_horizon=CHUNK,
+                    position_scale=(1.0, 1.0),
+                    policy_params={"unet_dim": 8, "unet_dim_mults": (1, 2), "num_inference_steps": 2},
                 )
-                policy = PolicyFactory.create(spec, simulator, self.config).eval()
+                policy = PolicyFactory.create(spec, simulator, self.config)
+                policy.network.eval()
                 self.assertEqual(tuple(policy.select_action(batch).shape), (1, CHUNK, 2))
                 self.assertEqual(policy.execution_horizon, 2)
         for policy_type in ("maniflow", "safemaniflow"):
             with self.subTest(policy_type=policy_type), self.assertRaises(ValueError):
                 spec = PolicySpec(
-                    policy_type=policy_type, action_dim=2, cond_dim=cond_dim, history_length=HISTORY_LENGTH,
-                    execution_horizon=2, prediction_horizon=CHUNK, unet_dim=8, unet_dim_mults=(1, 2), num_inference_steps=2, action_scale=(1.0, 1.0),
+                    policy_type=policy_type,
+                    position_dim=2,
+                    cond_dim=cond_dim,
+                    history_length=HISTORY_LENGTH,
+                    execution_horizon=2,
+                    prediction_horizon=CHUNK,
+                    position_scale=(1.0, 1.0),
+                    policy_params={"unet_dim": 8, "unet_dim_mults": (1, 2), "num_inference_steps": 2},
                 )
                 PolicyFactory.create(spec, simulator, self.config)
 
@@ -1091,7 +1104,7 @@ class PointMassSystemTests(unittest.TestCase):
         self.assertAlmostEqual(float(cos_tilts.mean()), float(expected_mean), delta=0.03)
 
     def test_discrete_integrator_matrices_match_closed_form_and_condensed_rollouts(self) -> None:
-        from systems.discrete_integrator import condensed_scalar_matrices, condensed_state_matrices, step_matrices
+        from systems.dynamics.discrete_integrator import condensed_scalar_matrices, condensed_state_matrices, step_matrices
 
         sim = _TripleIntegratorFactory.build()
         a_d, b_d, c = sim.discrete_dynamics_matrices()

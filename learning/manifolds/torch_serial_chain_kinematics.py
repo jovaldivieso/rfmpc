@@ -1,0 +1,105 @@
+"""Differentiable batched serial-chain forward kinematics and TCP Jacobians in PyTorch."""
+
+from __future__ import annotations
+
+import numpy as np
+import pinocchio as pin
+import torch
+
+_AXIS_INDEX = {"X": 0, "Y": 1, "Z": 2}
+
+
+class TorchSerialChainKinematics:
+    """Differentiable batched forward kinematics and geometric TCP Jacobians from a Pinocchio serial chain."""
+
+    def __init__(self, model: pin.Model, frame_id: int) -> None:
+        frame = model.frames[frame_id]
+        if frame.parentJoint != model.njoints - 1 or any(
+            model.parents[joint] != joint - 1 for joint in range(1, model.njoints)
+        ):
+            raise ValueError("TorchSerialChainKinematics requires a serial chain with TCP on the last joint.")
+        self.n = int(model.nq)
+        joint_transforms = []
+        axes: list[int] = []
+        idx_q_list: list[int] = []
+        for joint in range(1, model.njoints):
+            shortname = model.joints[joint].shortname()
+            axis_char = shortname[-1]
+            if shortname != f"JointModelR{axis_char}" or axis_char not in _AXIS_INDEX:
+                raise ValueError(f"Joint {model.names[joint]} is not a revolute coordinate-axis joint.")
+            joint_transforms.append(model.jointPlacements[joint].homogeneous.astype(np.float64))
+            axes.append(_AXIS_INDEX[axis_char])
+            idx_q_list.append(int(model.joints[joint].idx_q))
+        self._axes: tuple[int, ...] = tuple(axes)
+        self._idx_q: tuple[int, ...] = tuple(idx_q_list)
+        self._joint_transforms_f64 = np.stack(joint_transforms)
+        self._tcp_transform_f64 = frame.placement.homogeneous.astype(np.float64)
+        self._transforms_cache: dict[
+            tuple[torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = {}
+
+    def _placement_tensors(
+        self, device: torch.device, dtype: torch.dtype
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        key = (device, dtype)
+        cached = self._transforms_cache.get(key)
+        if cached is not None:
+            return cached
+        jt = torch.as_tensor(self._joint_transforms_f64, dtype=dtype, device=device)
+        tcp = torch.as_tensor(self._tcp_transform_f64, dtype=dtype, device=device)
+        entry = (
+            jt[:, :3, :3].contiguous(),
+            jt[:, :3, 3].contiguous(),
+            tcp[:3, :3].contiguous(),
+            tcp[:3, 3].contiguous(),
+        )
+        self._transforms_cache[key] = entry
+        return entry
+
+    def tcp_kinematics(self, q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute batched TCP pose and base-frame geometric Jacobians for serial revolute joints.
+
+        Formula (standard serial-chain forward kinematics & geometric Jacobian):
+        with cumulative joint frame origins ``o_j`` and unit rotation axes ``omega_j`` in the base frame:
+            p_tcp   = o_n + R_n p_{n,tcp},     R_tcp = R_n R_{n,tcp},     z_tcp = R_tcp[:, 2]
+            J_{p,j} = omega_j x (p_tcp - o_j),
+            J_{z,j} = omega_j x z_tcp.
+
+        Shapes & frames (world/base frame; physical meters and radians):
+            ``q (..., n) -> (positions (..., 3), rotations (..., 3, 3), pos_jacobians (..., 3, n), z_jacobians (..., 3, n))``.
+        """
+        dtype = q.dtype
+        jt_r, jt_t, tcp_r, tcp_t = self._placement_tensors(q.device, dtype)
+
+        batch_shape = q.shape[:-1]
+        rot = torch.eye(3, dtype=dtype, device=q.device).expand(*batch_shape, 3, 3)
+        pos = torch.zeros((*batch_shape, 3), dtype=dtype, device=q.device)
+        cos_q, sin_q = torch.cos(q), torch.sin(q)
+
+        origins: list[torch.Tensor] = []
+        axes: list[torch.Tensor] = []
+        for idx, axis in enumerate(self._axes):
+            pos = pos + torch.matmul(rot, jt_t[idx])
+            rot = torch.matmul(rot, jt_r[idx])
+            j_idx = self._idx_q[idx]
+            c = cos_q[..., j_idx].unsqueeze(-1)
+            s = sin_q[..., j_idx].unsqueeze(-1)
+            if axis == 0:
+                c1, c2 = rot[..., :, 1], rot[..., :, 2]
+                rot = torch.stack([rot[..., :, 0], c * c1 + s * c2, -s * c1 + c * c2], dim=-1)
+            elif axis == 1:
+                c0, c2 = rot[..., :, 0], rot[..., :, 2]
+                rot = torch.stack([c * c0 - s * c2, rot[..., :, 1], s * c0 + c * c2], dim=-1)
+            else:
+                c0, c1 = rot[..., :, 0], rot[..., :, 1]
+                rot = torch.stack([c * c0 + s * c1, -s * c0 + c * c1, rot[..., :, 2]], dim=-1)
+            origins.append(pos)
+            axes.append(rot[..., :, axis])
+
+        positions = pos + torch.matmul(rot, tcp_t)
+        rotations = torch.matmul(rot, tcp_r)
+        z_axis = rotations[..., :, 2]
+
+        pos_jac = torch.stack([torch.linalg.cross(axes[j], positions - origins[j], dim=-1) for j in range(self.n)], dim=-1)
+        z_jac = torch.stack([torch.linalg.cross(axes[j], z_axis, dim=-1) for j in range(self.n)], dim=-1)
+        return positions, rotations, pos_jac, z_jac

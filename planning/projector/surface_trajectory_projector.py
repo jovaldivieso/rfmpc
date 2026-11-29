@@ -10,7 +10,7 @@ from planning.projector.surface_acados_kinematic_graph import SurfaceAcadosKinem
 from planning.projector.surface_constraints import TILT_CONSTRAINT_SCALE
 from planning.projector.tracking_cost import TrackingCost
 from planning.projector.trajectory_projector import TrajectoryProjector
-from systems.triple_integrator_base import TripleIntegratorBase
+from systems.dynamics.triple_integrator_base import TripleIntegratorBase
 
 
 class SurfaceTrajectoryProjector(TrajectoryProjector):

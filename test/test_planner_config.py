@@ -12,8 +12,8 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
 from planning.config import load_and_validate_system_config, validate_system_config
-from planning.expert_config import ExpertConfig
 from planning.planner_factory import PlannerFactory
+from planning.planners.expert_config import ExpertConfig
 from planning.projector.projection_config import ProjectionConfig
 from systems.configuration_error import ConfigurationError
 
