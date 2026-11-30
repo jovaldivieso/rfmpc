@@ -26,9 +26,15 @@ from learning.flow.conditional_samples import (
     simulate_conditional_samples,
 )
 from learning.flow.pooled_conditional_samples import PooledConditionalSamples
-from learning.flow.safe_source import PATH_SEGMENTS, SURFACE_FALLBACK_JERK_SCALE, SafeSource
+from learning.flow.safe_source import (
+    PATH_SEGMENTS,
+    SURFACE_FALLBACK_ACTION_SCALE,
+    SURFACE_SOURCE_ACTION_SCALE,
+    SafeSource,
+)
 from learning.action_policy import PreparedTrainingData
-from learning.manifolds.discrete_geodesic_solver import GEODESIC_SEGMENTS, SAFE_GEODESIC_SUBSEGMENTS
+from learning.manifolds.discrete_geodesic_solver import GEODESIC_SEGMENTS, GEODESIC_TOL, SAFE_GEODESIC_SUBSEGMENTS
+from learning.manifolds.manifold_tangent_projector import compute_box_step_limit
 from learning.manifolds.euclidean_manifold import EuclideanManifold
 from learning.flow.flow_policy import FlowPolicy
 from learning.manifolds.manifold_factory import ManifoldFactory, build_manifold_for_system
@@ -379,6 +385,111 @@ class TorchKinematicsAndManifoldTests(unittest.TestCase):
             if bool(at_hi.any()):
                 self.assertTrue(bool((ub_t[0][at_hi] <= 1e-6).all()))
 
+    def test_compute_box_step_limit_blocks_exact_boundary_and_marks_hit_coords(self) -> None:
+        lo = torch.tensor([-1.0, -2.0, 0.0], dtype=torch.float64)
+        hi = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64)
+        x = torch.tensor(
+            [
+                [0.0, 0.0, 1.0],  # interior, no hit at max_alpha=0.5
+                [0.8, 0.0, 1.0],  # hits hi[0]=1.0 at alpha=0.2/0.8=0.25
+                [-0.5, -1.7, 0.0],  # hits lo[1]=-2.0 at alpha=0.3/1.0=0.3; x[2]=0 with step[2]=0 must not block
+                [0.5, 1.5, 2.5],  # simultaneous hit on coord 0 & 1 at alpha=0.5 < max_alpha=0.8
+            ],
+            dtype=torch.float64,
+        )
+        step = torch.tensor(
+            [
+                [0.2, -0.4, 0.5],
+                [0.8, 0.1, 0.1],
+                [-0.1, -1.0, 0.0],
+                [1.0, 1.0, 0.2],
+            ],
+            dtype=torch.float64,
+        )
+        max_alpha = torch.tensor([0.5, 0.5, 0.5, 0.8], dtype=torch.float64)
+        alpha, hit = compute_box_step_limit(x, step, lo, hi, max_alpha=max_alpha)
+        torch.testing.assert_close(alpha[:, 0], torch.tensor([0.5, 0.25, 0.3, 0.5], dtype=torch.float64))
+        expected_hit = torch.tensor(
+            [
+                [False, False, False],
+                [True, False, False],
+                [False, True, False],
+                [True, True, False],
+            ],
+            dtype=torch.bool,
+        )
+        self.assertTrue(torch.equal(hit, expected_hit))
+        y = x + alpha * step
+        self.assertTrue(bool((y >= lo - 1e-12).all() and (y <= hi + 1e-12).all()))
+        self.assertAlmostEqual(float(y[1, 0]), float(hi[0]), places=12)
+        self.assertAlmostEqual(float(y[2, 1]), float(lo[1]), places=12)
+
+    def test_restore_step_to_boundary_preserves_linearized_feasibility_on_bound_crossing(self) -> None:
+        scale = torch.tensor(self.simulator.position_scale, dtype=torch.float64)
+        state0 = sample_initial_state(self.simulator, 0)[: self.simulator.n]
+        q_on = self.manifold.project((torch.tensor(state0, dtype=torch.float64) / scale).unsqueeze(0), scale)
+        lower = self.simulator.state_lower_bounds[: self.simulator.n].copy()
+        upper = self.simulator.state_upper_bounds[: self.simulator.n].copy()
+        upper[3] = float(q_on[0, 3] * scale[3]) + 0.01  # tight upper bound crossed during restoration
+        limited = ManifoldFactory.create_surface_manifold(
+            self.simulator.model, self.simulator.tcp_id, self.simulator.surface, lower, upper
+        )
+        lo_l, hi_l = (b / scale for b in limited.bounds_tensors(torch.float64, torch.device("cpu")))
+        _, j_h = limited.compute_constraint_and_jacobian(q_on * scale)
+        j_tilde = j_h * scale
+        # Perturb off-manifold along an outward normal direction pushing joint 3 above upper[3].
+        q_pert = q_on + 0.05 * j_tilde[:, 0]
+        q_pert = torch.clamp(q_pert, lo_l, hi_l)
+        restored, h_res, _ = limited.closest_point_projector.restore(q_pert, scale, lo_l, hi_l, tol=1e-9)
+        self.assertLess(float(h_res.abs().max()), 1e-9)
+        self.assertTrue(bool((restored >= lo_l - 1e-12).all() and (restored <= hi_l + 1e-12).all()))
+
+    def test_discrete_geodesic_bound_crossing_satisfies_kkt_and_monotone_energy(self) -> None:
+        scale = torch.tensor(self.simulator.position_scale, dtype=torch.float64)
+        _, targets = _policy_batch(self.simulator, self.planner, (1,))
+        x_mid = self.manifold.project(targets[:1, 0].to(torch.float64) / scale, scale)[0]
+        lower = self.simulator.state_lower_bounds[: self.simulator.n].copy()
+        upper = self.simulator.state_upper_bounds[: self.simulator.n].copy()
+        upper[3] = float(x_mid[3] * scale[3]) + 0.005  # interior geodesic path crosses upper[3] bound
+        limited = ManifoldFactory.create_surface_manifold(
+            self.simulator.model, self.simulator.tcp_id, self.simulator.surface, lower, upper
+        )
+        lo_l, hi_l = (b / scale for b in limited.bounds_tensors(torch.float64, torch.device("cpu")))
+        x_0 = limited.project((x_mid + torch.tensor([0.14, 0.05, -0.06, -0.01, 0.05, -0.02, 0.02], dtype=torch.float64))[None], scale)
+        x_1 = limited.project((x_mid + torch.tensor([-0.14, -0.05, 0.06, -0.01, -0.05, 0.02, -0.02], dtype=torch.float64))[None], scale)
+        knots = limited.compute_geodesic_knots(x_0, x_1, scale)
+        self.assertTrue(torch.isfinite(knots).all())
+        h_knots, j_h = limited.compute_constraint_and_jacobian(knots * scale)
+        self.assertLess(float(h_knots.abs().max()), 1e-6)
+        self.assertTrue(bool((knots >= lo_l - 1e-12).all() and (knots <= hi_l + 1e-12).all()))
+
+        q_int = knots[0, 1:-1]
+        j_int = j_h[0, 1:-1] * scale
+        lap = knots[0, :-2] + knots[0, 2:] - 2.0 * q_int
+        kkt_grad = limited.tangent_projector.project_tangent_cone(q_int, j_int, lap, lo_l, hi_l)
+        chord = float(torch.linalg.norm(x_1[0] - x_0[0]).clamp(min=1e-4))
+        self.assertLess(float(kkt_grad.abs().max()), GEODESIC_TOL * chord)
+
+        diffs = knots[0, 1:] - knots[0, :-1]
+        geo_energy = 0.5 * GEODESIC_SEGMENTS * float((diffs * diffs).sum())
+        alpha = torch.linspace(0.0, 1.0, GEODESIC_SEGMENTS + 1, dtype=torch.float64).view(-1, 1)
+        chord_knots = limited.project((1.0 - alpha) * x_0 + alpha * x_1, scale)
+        chord_diffs = chord_knots[1:] - chord_knots[:-1]
+        chord_energy = 0.5 * GEODESIC_SEGMENTS * float((chord_diffs * chord_diffs).sum())
+        self.assertLessEqual(geo_energy, chord_energy + 1e-9)
+
+    def test_flow_policy_integrate_uses_tangent_cone_at_active_bound(self) -> None:
+        maniflow = PolicyFactory.create(_policy_spec(self.simulator, "maniflow", num_inference_steps=2), self.simulator, self.config)
+        maniflow.network.eval()
+        assert isinstance(maniflow, FlowPolicy)
+        obs_dict, _ = _policy_batch(self.simulator, self.planner, (0,))
+        single_obs = {k: v[:1] for k, v in obs_dict.items()}
+        with mock.patch.object(
+            maniflow.manifold, "project_tangent_cone", wraps=maniflow.manifold.project_tangent_cone
+        ) as cone_spy:
+            maniflow.integrate(single_obs, lambda p: p)
+        self.assertEqual(cone_spy.call_count, 2)
+
     def test_conditional_samples_diversity_pooling_and_nan_filtering(self) -> None:
         obs_batch, pos_batch = _policy_batch(self.simulator, self.planner, (0, 1))
         states = obs_batch["observation.state"].numpy().astype(float)
@@ -401,7 +512,12 @@ class TorchKinematicsAndManifoldTests(unittest.TestCase):
         label0 = pos_batch[0].numpy().astype(float)
         projector = TrajectoryProjector(self.simulator, ProjectionConfig.from_mapping(self.config), horizon=HORIZON)
         source = SafeSource(
-            self.simulator, projector, HORIZON, seed=0, source_retry_scale=SURFACE_FALLBACK_JERK_SCALE
+            self.simulator,
+            projector,
+            HORIZON,
+            seed=0,
+            source_action_scale=SURFACE_SOURCE_ACTION_SCALE,
+            source_retry_scale=SURFACE_FALLBACK_ACTION_SCALE,
         )
         safe_path = source.build_safe_path(state0, label0, index=1)
         assert safe_path is not None
@@ -571,7 +687,12 @@ class RiemannianFlowMatchingTests(unittest.TestCase):
         label0 = self.pos_batch[0].numpy().astype(float)
         projector = TrajectoryProjector(self.simulator, ProjectionConfig.from_mapping(self.config), horizon=HORIZON)
         source = SafeSource(
-            self.simulator, projector, HORIZON, seed=0, source_retry_scale=SURFACE_FALLBACK_JERK_SCALE
+            self.simulator,
+            projector,
+            HORIZON,
+            seed=0,
+            source_action_scale=SURFACE_SOURCE_ACTION_SCALE,
+            source_retry_scale=SURFACE_FALLBACK_ACTION_SCALE,
         )
         path = source.build_safe_path(state0, label0, index=1)
         self.assertIsNotNone(path)

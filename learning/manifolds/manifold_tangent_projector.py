@@ -10,11 +10,46 @@ MANIFOLD_DAMPING = 1e-6
 CHOLESKY_DIAG_FLOOR = 1e-12
 PROJECTION_BOUND_EPS = 1e-12  # normalized margin for detecting a joint sitting on an active bound
 FLOAT32_BOUND_EPS = 1e-5  # normalized margin for detecting active bounds in float32 tangent-cone projection
+BOX_STEP_DIRECTION_EPS = 1e-12  # minimum normalized direction magnitude for computing step-to-boundary ratios
+BOX_HIT_REL_TOL = 1e-12  # relative tolerance identifying coordinates that hit a box bound at alpha_box
+BOX_HIT_ABS_TOL = 1e-12  # absolute tolerance identifying coordinates that hit a box bound at alpha_box
 
 
 def to_cpu_float64(tensor: torch.Tensor) -> torch.Tensor:
     """Convert ``tensor`` to float64 on CPU (MPS has no float64 support)."""
     return tensor.detach().cpu().to(torch.float64)
+
+
+def compute_box_step_limit(
+    x: torch.Tensor,
+    step: torch.Tensor,
+    lo: torch.Tensor,
+    hi: torch.Tensor,
+    max_alpha: float | torch.Tensor = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Largest feasible step scale ``alpha <= max_alpha`` keeping ``lo <= x + alpha * step <= hi``:
+    ``alpha_box = min(min_{d_i > eps} (u_i - x_i) / d_i, min_{d_i < -eps} (l_i - x_i) / d_i)``,
+    ``alpha = min(max_alpha, alpha_box)`` (active-set step-to-boundary blocking; Bertsekas, 1982).
+
+    Inputs ``x, step (..., n)`` and bounds ``lo, hi`` are in normalized coordinates. Returns
+    ``(alpha (..., 1), hit_bound (..., n))`` where ``hit_bound`` marks coordinates blocking at ``alpha_box < max_alpha``.
+    """
+    max_alpha_t = torch.as_tensor(max_alpha, dtype=x.dtype, device=x.device)
+    if max_alpha_t.ndim == x.ndim - 1:
+        max_alpha_t = max_alpha_t.unsqueeze(-1)
+    pos = step > BOX_STEP_DIRECTION_EPS
+    neg = step < -BOX_STEP_DIRECTION_EPS
+    safe_step = torch.where(pos | neg, step, torch.ones_like(step))
+    ratio_hi = (hi - x).clamp(min=0.0) / safe_step
+    ratio_lo = (lo - x).clamp(max=0.0) / safe_step
+    inf = torch.full_like(step, float("inf"))
+    alpha_per_coord = torch.where(pos, ratio_hi, torch.where(neg, ratio_lo, inf))
+    alpha_box = alpha_per_coord.amin(dim=-1, keepdim=True)
+    alpha = torch.minimum(max_alpha_t, alpha_box)
+    hit_bound = (alpha_box < max_alpha_t) & (
+        alpha_per_coord <= alpha_box * (1.0 + BOX_HIT_REL_TOL) + BOX_HIT_ABS_TOL
+    )
+    return alpha, hit_bound
 
 
 def _solve_3x3_spd(G: torch.Tensor, b: torch.Tensor) -> torch.Tensor:

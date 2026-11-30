@@ -8,7 +8,11 @@ from typing import Any
 import torch
 
 from learning.manifolds.closest_point_projector import BoundsFn, ClosestPointProjector, ConstraintEvalFn
-from learning.manifolds.manifold_tangent_projector import ManifoldTangentProjector, to_cpu_float64
+from learning.manifolds.manifold_tangent_projector import (
+    ManifoldTangentProjector,
+    compute_box_step_limit,
+    to_cpu_float64,
+)
 
 PATH_PROJECTION_TOL = 1e-7  # per-step projection tolerance inside discrete geodesic refinement
 GEODESIC_SEGMENTS = 8  # discrete geodesic segments (power of 2 for dyadic midpoint initialization)
@@ -21,6 +25,7 @@ GEODESIC_STEP_GROWTH = 1.25  # step-size growth factor on accepted monotone geod
 GEODESIC_MAX_STEP = 0.85  # upper cap on adaptive geodesic step size
 GEODESIC_MIN_STEP = 1e-3  # lower floor on adaptive geodesic step size before stopping backtracking
 GEODESIC_ENERGY_EPS = 1e-12  # float64 tolerance for monotone energy acceptance
+GEODESIC_ARMIJO = 1e-4  # Armijo sufficient-decrease coefficient evaluated on actual displaced step
 GEODESIC_FEASIBILITY_FACTOR = 10.0  # allowed multiplier over PATH_PROJECTION_TOL during trial restoration
 EVAL_RESTORE_ITERS = 8  # Gauss-Newton restoration iterations when evaluating a geodesic segment at continuous t
 EVAL_RESTORE_TOL_F32 = 1e-4  # float32 restoration tolerance during evaluate_geodesic on training devices
@@ -47,6 +52,7 @@ class DiscreteGeodesicSolver:
             "safe_geodesic_subsegments": SAFE_GEODESIC_SUBSEGMENTS,
             "geodesic_max_iters": GEODESIC_MAX_ITERS,
             "geodesic_tol": GEODESIC_TOL,
+            "geodesic_armijo": GEODESIC_ARMIJO,
             "path_projection_tol": PATH_PROJECTION_TOL,
         }
 
@@ -62,7 +68,8 @@ class DiscreteGeodesicSolver:
         adaptive step size ``eta`` so ``eta = 0.5`` corresponds to the exact Jacobi midpoint update in flat space.
 
         Algorithm: recursive dyadic midpoint initialization via ``restore``, followed by adaptive-step Riemannian
-        tangent-cone gradient descent on ``M`` with monotone energy acceptance, growth/backtracking on step size, and
+        tangent-cone gradient descent on ``M`` using per-knot step-to-boundary blocking (``compute_box_step_limit``),
+        bound-held ``restore``, Armijo sufficient decrease on the actual displaced step (Bertsekas, 1982), and
         active-curve early stopping once the tangent-cone discrete Laplacian infinity norm falls below
         ``GEODESIC_TOL * chord`` or step size shrinks below ``GEODESIC_MIN_STEP`` (up to ``GEODESIC_MAX_ITERS``)."""
         if segments < 1 or (segments & (segments - 1)) != 0:
@@ -126,23 +133,34 @@ class DiscreteGeodesicSolver:
                 if not bool(keep.any()):
                     break
                 idx = idx[keep]
-                x0_a, x1_a, q_a, step_dir = x0_a[keep], x1_a[keep], q_a[keep], step_dir[keep]
+                x0_a, x1_a, q_a = x0_a[keep], x1_a[keep], q_a[keep]
+                discrete_laplacian = discrete_laplacian[keep]
+                step_dir = step_dir[keep]
+            alpha_k, hit_bound = compute_box_step_limit(
+                q_a, step_dir, lo, hi, max_alpha=eta[idx].view(-1, 1, 1)
+            )
+            q_trial = torch.clamp(q_a + alpha_k * step_dir, lo, hi)
             q_cand, h_cand, j_cand = self._closest_point.restore(
-                torch.clamp(q_a + eta[idx].view(-1, 1, 1) * step_dir, lo, hi),
+                q_trial,
                 scale_64,
                 lo,
                 hi,
                 tol=PATH_PROJECTION_TOL,
+                held=hit_bound,
             )
             e_cand = curve_energy(x0_a, q_cand, x1_a)
             feasible = h_cand.abs().amax(dim=(1, 2)) < PATH_PROJECTION_TOL * GEODESIC_FEASIBILITY_FACTOR
-            accept = feasible & (e_cand <= e_cur[idx] + GEODESIC_ENERGY_EPS)
+            lin_dec = float(segments) * (discrete_laplacian * (q_cand - q_a)).sum(dim=(1, 2)).clamp(min=0.0)
+            accept = feasible & (e_cand <= e_cur[idx] - GEODESIC_ARMIJO * lin_dec + GEODESIC_ENERGY_EPS)
             if bool(accept.any()):
                 acc_idx = idx[accept]
                 q_int[acc_idx] = q_cand[accept]
                 j_int[acc_idx] = j_cand[accept]
                 e_cur[acc_idx] = e_cand[accept]
-                eta[acc_idx] = torch.clamp(eta[acc_idx] * GEODESIC_STEP_GROWTH, max=GEODESIC_MAX_STEP)
+                was_blocked = hit_bound[accept].any(dim=(1, 2))
+                eta[acc_idx] = torch.where(
+                    was_blocked, eta[acc_idx], torch.clamp(eta[acc_idx] * GEODESIC_STEP_GROWTH, max=GEODESIC_MAX_STEP)
+                )
             rej = ~accept
             if bool(rej.any()):
                 rej_idx = idx[rej]

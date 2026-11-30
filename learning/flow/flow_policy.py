@@ -163,7 +163,7 @@ class FlowPolicy(ActionPolicy):
         self, observation_dict: Mapping[str, torch.Tensor], correct: Correction, initial: np.ndarray | None = None
     ) -> CorrectionResult:
         """Euler integration of the flow for the single observation in ``observation_dict``, from the physical chunk
-        ``initial (H, n)`` or a manifold base sample around the current joint positions. Each step applies tangent
+        ``initial (H, n)`` or a manifold base sample around the current joint positions. Each step applies tangent-cone
         projection followed by manifold retraction before calling ``correct(proposal)``."""
         net = self.velocity_net
         obs_cond = observation_features(observation_dict)
@@ -182,8 +182,8 @@ class FlowPolicy(ActionPolicy):
         for step in range(net.num_inference_steps):
             t = torch.full((1,), step * dt, device=obs_cond.device, dtype=obs_cond.dtype)
             velocity = net.predict_velocity(x.flatten(1), obs_cond, t).view_as(x)
-            # Tangent-project predicted flow velocity and retract onto M before goal guidance and safety correction.
-            x_step = self.manifold.project(x + dt * self.manifold.project_tangent(x, velocity, scale_t), scale_t)
+            # Tangent-cone project predicted velocity and retract onto M before goal guidance and safety correction.
+            x_step = self.manifold.project(x + dt * self.manifold.project_tangent_cone(x, velocity, scale_t), scale_t)
             corrected = correct(x_step[0].detach().cpu().numpy() * scale_np)
             if isinstance(corrected, CorrectionResult):
                 last_actions = corrected.actions

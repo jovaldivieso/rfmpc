@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import functools
+from typing import Any
 
+from klimits.limit_calculation import PosVelJerkLimitation
 import numpy as np
 import scipy.sparse as sp
 from scipy.optimize import linprog
@@ -12,10 +14,29 @@ from systems.dynamics.discrete_integrator import condensed_scalar_matrices
 from systems.dynamics.triple_integrator_base import TripleIntegratorBase
 
 PATH_SEGMENTS = 10  # the projected path from the source to the target is kept at PATH_SEGMENTS + 1 flow times
-SURFACE_FALLBACK_JERK_SCALE = 0.25
+DEFAULT_SOURCE_ACTION_SCALE = 1.0  # full normalized safe-acceleration range for free-space systems
+SURFACE_SOURCE_ACTION_SCALE = 0.25  # narrower safe-acceleration range so surface sources stay near the manifold
+SURFACE_FALLBACK_ACTION_SCALE = 0.25  # retry multiplier on source_action_scale when initial surface projection fails
 _STATE_BOUND_TOLERANCE = 1e-4  # absorbs float32 position quantization and solver rounding
 _POSITION_MATCH_TOLERANCE = 1e-4
 _INFEASIBLE_BOUND_FILL = 1e9
+
+
+def resolve_safe_source_scales(simulator: TripleIntegratorBase) -> tuple[float, float | None]:
+    """Return ``(source_action_scale, source_retry_scale)`` suited to free-space vs. surface-constrained systems."""
+    if simulator.surface is not None:
+        return SURFACE_SOURCE_ACTION_SCALE, SURFACE_FALLBACK_ACTION_SCALE
+    return DEFAULT_SOURCE_ACTION_SCALE, None
+
+
+def build_safe_source_metadata(seed: int, source_action_scale: float, source_retry_scale: float | None) -> dict[str, Any]:
+    """Metadata key identifying ``SafePairs`` / ``ConditionalSamples`` caches produced by ``SafeSource``."""
+    return {
+        "seed": int(seed),
+        "source_sampler": "klimits",
+        "source_action_scale": float(source_action_scale),
+        "source_retry_scale": None if source_retry_scale is None else float(source_retry_scale),
+    }
 
 
 @functools.lru_cache(maxsize=16)
@@ -47,19 +68,20 @@ class SafeSource:
     """The safe path from a safe source to a safe target of a labeled state, for training the flow on the safe set
     (SafeFlowMPC, Oelerich et al., 2026, Sec. II-B and Eq. 7).
 
-    The source is a chunk of jerks drawn uniformly within the plant's jerk limits, whose positions from the state are made
-    safe by the injected projector; the target is the label made safe by the same projector, or the label itself with
-    ``reuse_safe_targets`` when it is a safe plan from the state already (the expert labels with projected positions).
-    The projector enforces the limits, linear dynamics, obstacles and terminal rest: a plan that is not clear of the
-    obstacles is not safe. The flow learns the target flow of Eq. 7, the derivative with respect to the flow time s of
-    the projection of the straight line between the two, ``P(source + s (target - source))``, kept at
-    ``PATH_SEGMENTS + 1`` values of s and differentiated by finite differences as in the authors' dataset. A point of
-    the line that is safe already is its own projection (the limits, linear dynamics and terminal rest are convex, so
-    only obstacles or surface body penetration can make it unsafe); the others are projected.
+    The source rollout draws per-step normalized actions ``u_k in [-source_action_scale, source_action_scale]^nu`` mapped
+    through Kiemel & Kröger's analytical safe acceleration bounds ``PosVelJerkLimitation`` (ICRA 2021,
+    arXiv:2011.00563v2), guaranteeing all position, velocity, acceleration, and jerk box limits before the injected
+    projector enforces obstacles and terminal rest; the target is the label made safe by the same projector, or the label
+    itself with ``reuse_safe_targets`` when it is a safe plan from the state already. The flow learns the target flow of
+    Eq. 7, the derivative with respect to the flow time s of the projection of the straight line between the two,
+    ``P(source + s (target - source))``, kept at ``PATH_SEGMENTS + 1`` values of s and differentiated by finite
+    differences as in the authors' dataset. A point of the line that is safe already is its own projection (the limits,
+    linear dynamics and terminal rest are convex, so only obstacles or surface body penetration can make it unsafe); the
+    others are projected.
 
-    A source is drawn from the index of its frame alone, so the paths of a dataset do not depend on how they are computed. A
-    path whose source, target or a point has no safe plan (no plan within the limits that is clear of the obstacles and comes
-    to rest) is left out: the frame is not trained on.
+    A source is drawn from the index of its frame alone, so the paths of a dataset do not depend on how they are
+    computed. A path whose source, target or a point has no safe plan (no plan within the limits that is clear of the
+    obstacles and comes to rest) is left out: the frame is not trained on.
     """
 
     def __init__(
@@ -70,14 +92,72 @@ class SafeSource:
         seed: int,
         *,
         reuse_safe_targets: bool = False,
+        source_action_scale: float = DEFAULT_SOURCE_ACTION_SCALE,
         source_retry_scale: float | None = None,
     ) -> None:
+        action_scale = float(source_action_scale)
+        if not 0.0 < action_scale <= 1.0:
+            raise ValueError(f"'source_action_scale' must lie in (0, 1], got {source_action_scale}.")
+        retry_scale = None if source_retry_scale is None else float(source_retry_scale)
+        if retry_scale is not None and not 0.0 < retry_scale <= 1.0:
+            raise ValueError(f"'source_retry_scale' must lie in (0, 1], got {source_retry_scale}.")
+
         self._sim = simulator
         self._projector = projector
         self._horizon = int(horizon)
         self._seed = int(seed)
         self._reuse_safe_targets = bool(reuse_safe_targets)
-        self._source_retry_scale = None if source_retry_scale is None else float(source_retry_scale)
+        self._source_action_scale = action_scale
+        self._source_retry_scale = retry_scale
+
+        n = simulator.n
+        lo = np.asarray(simulator.state_lower_bounds, dtype=float)
+        hi = np.asarray(simulator.state_upper_bounds, dtype=float)
+        self._has_pos_limits = bool(np.isfinite(lo[:n]).all() and np.isfinite(hi[:n]).all())
+        pos_limits = np.column_stack([lo[:n], hi[:n]]) if self._has_pos_limits else None
+        vel_limits = np.column_stack([lo[n : 2 * n], hi[n : 2 * n]])
+        acc_limits = np.column_stack([lo[2 * n :], hi[2 * n :]])
+        max_jerk = np.asarray(simulator.max_action, dtype=float)
+        jerk_limits = np.column_stack([-max_jerk, max_jerk])
+        self._acc_lo = acc_limits[:, 0].copy()
+        self._acc_hi = acc_limits[:, 1].copy()
+        self._limiter = PosVelJerkLimitation(
+            time_step=float(simulator.dt),
+            pos_limits=pos_limits,
+            vel_limits=vel_limits,
+            acc_limits=acc_limits,
+            jerk_limits=jerk_limits,
+            limit_position=self._has_pos_limits,
+            num_workers=1,
+        )
+
+    def sample_kinematic_source(
+        self, state: np.ndarray, unit_samples: np.ndarray, action_scale: float
+    ) -> np.ndarray:
+        """Roll out a recursively feasible ``(H, n)`` source position trajectory within box limits using ``klimits``.
+
+        At each step ``k = 0, ..., H - 1``, queries ``PosVelJerkLimitation.calculate_valid_acceleration_range``
+        (Kiemel & Kröger, ICRA 2021, arXiv:2011.00563v2, Sec. III) for normalized bounds ``[a_lo_norm, a_hi_norm]`` in
+        ``[-1, 1]^n``, sets ``a_norm = 0.5 * (a_lo_norm + a_hi_norm) + (action_scale * u_k) * 0.5 * (a_hi_norm - a_lo_norm)``,
+        denormalizes ``a_next = a_lo + 0.5 * (a_norm + 1) * (a_hi - a_lo)``, converts to jerk
+        ``j_k = clip((a_next - a_k) / dt, -j_max, j_max)``, and advances the triple integrator in physical coordinates.
+        """
+        n, dt = self._sim.n, float(self._sim.dt)
+        max_jerk = np.asarray(self._sim.max_action, dtype=float)
+        s = np.asarray(state, dtype=float).copy()
+        positions = np.empty((self._horizon, n), dtype=float)
+        for step in range(self._horizon):
+            q = s[:n] if self._has_pos_limits else None
+            norm_range, _ = self._limiter.calculate_valid_acceleration_range(q, s[n : 2 * n], s[2 * n :])
+            norm_arr = np.asarray(norm_range, dtype=float)
+            mid = 0.5 * (norm_arr[:, 0] + norm_arr[:, 1])
+            half = 0.5 * (norm_arr[:, 1] - norm_arr[:, 0])
+            a_norm = mid + (float(action_scale) * unit_samples[step]) * half
+            a_next = self._acc_lo + 0.5 * (a_norm + 1.0) * (self._acc_hi - self._acc_lo)
+            jerk = np.clip((a_next - s[2 * n :]) / dt, -max_jerk, max_jerk)
+            s = self._sim.predict_next_state(s, jerk)
+            positions[step] = s[:n]
+        return positions
 
     def _is_trajectory_within_safety_tolerance(self, q_trajectory: np.ndarray) -> bool:
         if not self._sim.collision.trajectory_is_collision_free(q_trajectory):
@@ -140,11 +220,13 @@ class SafeSource:
         from its safe source to its safe target, or None when any of its points has no safe plan."""
         state = np.asarray(state, dtype=float)
         label_arr = np.asarray(label, dtype=float)
-        limit = np.asarray(self._sim.max_action, dtype=float)
-        jerks = np.random.default_rng([self._seed, int(index)]).uniform(-limit, limit, (self._horizon, self._sim.nu))
-        source = self._make_safe(state, self._sim.rollout_positions(state, jerks)[1:])
+        unit_samples = np.random.default_rng([self._seed, int(index)]).uniform(-1.0, 1.0, (self._horizon, self._sim.nu))
+        source = self._make_safe(state, self.sample_kinematic_source(state, unit_samples, self._source_action_scale))
         if source is None and self._source_retry_scale is not None:
-            source = self._make_safe(state, self._sim.rollout_positions(state, self._source_retry_scale * jerks)[1:])
+            source = self._make_safe(
+                state,
+                self.sample_kinematic_source(state, unit_samples, self._source_action_scale * self._source_retry_scale),
+            )
         if self._reuse_safe_targets and self._is_feasible_safe_target(state, label_arr):
             target: np.ndarray | None = label_arr.copy()
         else:

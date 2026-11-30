@@ -6,7 +6,7 @@ from typing import Any
 
 import numpy as np
 
-from learning.flow.safe_source import SURFACE_FALLBACK_JERK_SCALE, SafeSource
+from learning.flow.safe_source import SafeSource, resolve_safe_source_scales
 from planning.projector.projection_config import ProjectionConfig
 from planning.projector.trajectory_projector import TrajectoryProjector
 from systems.system_factory import SystemFactory
@@ -23,14 +23,15 @@ def _init_pair_worker(
     global _worker_source
     simulator = SystemFactory.create(config["system"], config)
     projector = TrajectoryProjector(simulator, ProjectionConfig.from_mapping(config), horizon=horizon)
-    source_retry_scale = SURFACE_FALLBACK_JERK_SCALE if simulator.surface is not None else None
+    action_scale, retry_scale = resolve_safe_source_scales(simulator)
     _worker_source = SafeSource(
         simulator,
         projector,
         horizon,
         seed,
         reuse_safe_targets=reuse_safe_targets,
-        source_retry_scale=source_retry_scale,
+        source_action_scale=action_scale,
+        source_retry_scale=retry_scale,
     )
 
 

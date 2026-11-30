@@ -17,11 +17,19 @@ sys.path.insert(0, PROJECT_ROOT)
 
 from learning.flow.pooled_pairs import PooledPairs
 from learning.flow.safe_pairs import PAIRS_FILE, SafePairs
-from learning.flow.safe_source import PATH_SEGMENTS, SURFACE_FALLBACK_JERK_SCALE, SafeSource
+from learning.flow.safe_source import (
+    DEFAULT_SOURCE_ACTION_SCALE,
+    PATH_SEGMENTS,
+    SURFACE_FALLBACK_ACTION_SCALE,
+    SURFACE_SOURCE_ACTION_SCALE,
+    SafeSource,
+)
 from planning.planner_solve_error import PlannerSolveError
 from planning.projector.projection import Projection
 from planning.projector.projection_config import ProjectionConfig
 from planning.projector.trajectory_projector import TrajectoryProjector
+from systems.dynamics.discrete_integrator import condensed_scalar_matrices
+from systems.dynamics.point_mass_system import PointMassSystem
 from systems.franka.franka_system import FrankaSystem
 from test.planner_fixtures import pinned_config, rest_state
 
@@ -254,6 +262,65 @@ class SafeSourceTests(unittest.TestCase):
             path = self.source.build_safe_path(self.states[0], self.labels[0], 0)
         self.assertIsNotNone(path)
 
+    def test_klimits_candidate_source_respects_all_kinematic_limits_near_bounds_and_for_point_mass(self) -> None:
+        n, dt = self.simulator.n, float(self.simulator.dt)
+        t = np.arange(1, HORIZON + 1, dtype=float) * dt
+        a_q, _, _ = condensed_scalar_matrices(HORIZON, dt)
+        unit_samples = np.random.default_rng(11).uniform(-1.0, 1.0, (HORIZON, self.simulator.nu))
+        q_near_upper = rest_state(self.simulator)[:n].copy()
+        q_near_upper[0] = self.simulator.state_upper_bounds[0] - 0.06
+        v_toward_upper = np.zeros(n)
+        v_toward_upper[0] = 0.35
+        near_bound_state = np.concatenate([q_near_upper, v_toward_upper, np.zeros(n)])
+
+        positions = self.source.sample_kinematic_source(near_bound_state, unit_samples, DEFAULT_SOURCE_ACTION_SCALE)
+        self.assertEqual(positions.shape, (HORIZON, n))
+        self.assertTrue(np.isfinite(positions).all())
+        q_free = (
+            near_bound_state[:n][None, :]
+            + t[:, None] * near_bound_state[n : 2 * n][None, :]
+            + 0.5 * (t**2)[:, None] * near_bound_state[2 * n :][None, :]
+        )
+        jerks = np.linalg.solve(a_q, positions - q_free)
+        states = self.simulator.rollout_states(near_bound_state, jerks)[1:]
+        np.testing.assert_allclose(states[:, :n], positions, atol=1e-9)
+        self.assertTrue(np.all(np.abs(jerks) <= self.simulator.max_action + 1e-4))
+        self.assertTrue(np.all(states <= self.simulator.state_upper_bounds + 1e-6))
+        self.assertTrue(np.all(states >= self.simulator.state_lower_bounds - 1e-6))
+
+        # PointMassSystem has infinite position bounds: PosVelJerkLimitation must still enforce vel/acc/jerk limits.
+        pm_sim = PointMassSystem({"dimension": 2, "horizon": HORIZON, "dt": 0.1})
+        pm_proj = TrajectoryProjector(pm_sim, ProjectionConfig.from_mapping({"horizon": HORIZON}), horizon=HORIZON)
+        pm_source = SafeSource(pm_sim, pm_proj, HORIZON, seed=5)
+        pm_state = np.array([0.0, 0.0, 0.9, -0.8, 0.5, -0.5])
+        pm_samples = np.random.default_rng(13).uniform(-1.0, 1.0, (HORIZON, pm_sim.nu))
+        pm_positions = pm_source.sample_kinematic_source(pm_state, pm_samples, DEFAULT_SOURCE_ACTION_SCALE)
+        pm_q_free = (
+            pm_state[:2][None, :]
+            + t[:, None] * pm_state[2:4][None, :]
+            + 0.5 * (t**2)[:, None] * pm_state[4:][None, :]
+        )
+        pm_jerks = np.linalg.solve(a_q, pm_positions - pm_q_free)
+        pm_states = pm_sim.rollout_states(pm_state, pm_jerks)[1:]
+        np.testing.assert_allclose(pm_states[:, : pm_sim.n], pm_positions, atol=1e-9)
+        self.assertTrue(np.all(np.abs(pm_jerks) <= pm_sim.max_action + 1e-4))
+        self.assertTrue(np.all(pm_states[:, pm_sim.n :] <= pm_sim.state_upper_bounds[pm_sim.n :] + 1e-6))
+        self.assertTrue(np.all(pm_states[:, pm_sim.n :] >= pm_sim.state_lower_bounds[pm_sim.n :] - 1e-6))
+
+    def test_source_action_scale_validation_and_spread(self) -> None:
+        projector = self.source._projector
+        for bad_scale in (0.0, -0.1, 1.2):
+            with self.subTest(bad_scale=bad_scale):
+                with self.assertRaises(ValueError):
+                    SafeSource(self.simulator, projector, HORIZON, seed=0, source_action_scale=bad_scale)
+                with self.assertRaises(ValueError):
+                    SafeSource(self.simulator, projector, HORIZON, seed=0, source_retry_scale=bad_scale)
+
+        unit_samples = np.random.default_rng(7).uniform(-1.0, 1.0, (HORIZON, self.simulator.nu))
+        wide = self.source.sample_kinematic_source(self.states[0], unit_samples, DEFAULT_SOURCE_ACTION_SCALE)
+        narrow = self.source.sample_kinematic_source(self.states[0], unit_samples, SURFACE_SOURCE_ACTION_SCALE)
+        self.assertLess(float(np.linalg.norm(narrow[-1] - self.states[0][: self.simulator.n])), float(np.linalg.norm(wide[-1] - self.states[0][: self.simulator.n])))
+
 
 class SafeSourceObstacleTests(unittest.TestCase):
     """With an obstacle in the workspace, every point of the path is clear of it."""
@@ -447,7 +514,8 @@ class SafeSourceCutLineTests(unittest.TestCase):
             projector,
             surf_horizon,
             seed=0,
-            source_retry_scale=SURFACE_FALLBACK_JERK_SCALE,
+            source_action_scale=SURFACE_SOURCE_ACTION_SCALE,
+            source_retry_scale=SURFACE_FALLBACK_ACTION_SCALE,
         )
         q0 = rest_state(surf_sim)[: surf_sim.n]
         tcp0, _, jp0, _ = surf_sim.tcp_kinematics_along(q0[None])

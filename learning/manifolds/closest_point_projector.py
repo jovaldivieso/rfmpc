@@ -11,6 +11,7 @@ from learning.manifolds.manifold_tangent_projector import (
     MANIFOLD_DAMPING,
     PROJECTION_BOUND_EPS,
     ManifoldTangentProjector,
+    compute_box_step_limit,
     solve_damped_gram,
 )
 
@@ -68,7 +69,8 @@ class ClosestPointProjector:
         """Restore ``y`` onto ``M`` by damped minimum-norm Gauss-Newton steps ``-J^+ h``, returning ``(y, h, J_tilde)``.
 
         ``held`` joints and joints pushing against an active bound are held fixed so remaining joints absorb ``h``.
-        Steps longer than ``PROJECTION_MAX_STEP`` [rad] are shortened; stops when ``||h||_inf < tol`` or at ``max_iters``.
+        Steps longer than ``PROJECTION_MAX_STEP`` [rad] are shortened and scaled to the first hit joint bound
+        (``compute_box_step_limit``) to preserve linearized feasibility; stops when ``||h||_inf < tol`` or at ``max_iters``.
         """
         orig_shape = y.shape
         n = orig_shape[-1]
@@ -83,25 +85,23 @@ class ClosestPointProjector:
             if not bool(active.any()):
                 break
             y_a, h_a, j_a = y_flat[active], h_flat[active], j_flat[active]
-            if held_flat is not None:
-                h_mask = held_flat[active]
-                j_work = j_a * (~h_mask).to(dtype=y.dtype).unsqueeze(-2)
-            else:
-                h_mask = None
-                j_work = j_a
+            blocked = held_flat[active].clone() if held_flat is not None else torch.zeros_like(y_a, dtype=torch.bool)
+            j_work = j_a * (~blocked).to(dtype=y.dtype).unsqueeze(-2) if bool(blocked.any()) else j_a
             gram = j_work @ j_work.transpose(-1, -2) + MANIFOLD_DAMPING * eye
             step = -torch.einsum("...mn,...m->...n", j_work, solve_damped_gram(gram, h_a))
-            blocked = ((y_a <= lo + bound_eps) & (step < 0)) | ((y_a >= hi - bound_eps) & (step > 0))
-            if h_mask is not None:
-                blocked = blocked | h_mask
-            newly_blocked = blocked if h_mask is None else (blocked & ~h_mask)
-            if bool(newly_blocked.any()):
+            for _ in range(n):
+                outward = (~blocked) & (((y_a <= lo + bound_eps) & (step < 0)) | ((y_a >= hi - bound_eps) & (step > 0)))
+                if not bool(outward.any()):
+                    break
+                blocked = blocked | outward
                 j_free = j_a * (~blocked).to(dtype=y.dtype).unsqueeze(-2)
                 gram_free = j_free @ j_free.transpose(-1, -2) + MANIFOLD_DAMPING * eye
                 step_free = -torch.einsum("...mn,...m->...n", j_free, solve_damped_gram(gram_free, h_a))
-                step = torch.where(newly_blocked.any(dim=-1, keepdim=True), step_free, step)
+                step = torch.where(outward.any(dim=-1, keepdim=True), step_free, step)
             length = torch.linalg.norm(step * scale, dim=-1, keepdim=True).clamp(min=PROJECTION_STEP_FLOOR)
-            y_new = torch.clamp(y_a + step * torch.clamp(PROJECTION_MAX_STEP / length, max=1.0), lo, hi)
+            step_capped = step * torch.clamp(PROJECTION_MAX_STEP / length, max=1.0)
+            alpha_box, _ = compute_box_step_limit(y_a, step_capped, lo, hi, max_alpha=1.0)
+            y_new = torch.clamp(y_a + alpha_box * step_capped, lo, hi)
             h_new, j_h_new = self._constraint_and_jacobian(y_new * scale)
             y_flat[active] = y_new
             h_flat[active] = h_new

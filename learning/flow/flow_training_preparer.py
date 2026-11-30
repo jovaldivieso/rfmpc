@@ -12,7 +12,7 @@ from learning.flow.conditional_samples import ConditionalSamples, simulate_condi
 from learning.flow.pooled_conditional_samples import PooledConditionalSamples
 from learning.flow.pooled_pairs import PooledPairs
 from learning.flow.safe_pairs import SafePairs
-from learning.flow.safe_source import SURFACE_FALLBACK_JERK_SCALE, SafeSource
+from learning.flow.safe_source import SafeSource, build_safe_source_metadata, resolve_safe_source_scales
 from learning.action_policy import PreparedTrainingData
 from learning.manifolds.embedded_manifold import EmbeddedManifold
 from planning.projector.projection_config import ProjectionConfig
@@ -90,11 +90,12 @@ class FlowTrainingPreparer:
     ) -> SafePairs | None:
         if not self._use_safe_paths:
             return None
+        action_scale, retry_scale = resolve_safe_source_scales(self._simulator)
         pairs = SafePairs(
             dataset_root,
             self._prediction_horizon,
             position_dim,
-            metadata={"seed": int(seed)},
+            metadata=build_safe_source_metadata(seed, action_scale, retry_scale),
         )
         started, before = time.perf_counter(), len(pairs)
         if num_workers > 1 and dataset_size - before > PooledPairs.CHUNK:
@@ -113,13 +114,13 @@ class FlowTrainingPreparer:
                     ProjectionConfig.from_mapping(self._planner_config),
                     horizon=self._prediction_horizon,
                 )
-                retry_scale = SURFACE_FALLBACK_JERK_SCALE if self._simulator.surface is not None else None
                 self._safe_source = SafeSource(
                     self._simulator,
                     projector,
                     self._prediction_horizon,
                     seed,
                     reuse_safe_targets=self._reuse_safe_targets,
+                    source_action_scale=action_scale,
                     source_retry_scale=retry_scale,
                 )
             pairs.update(dataset_size, load_slice, self._safe_source.build_safe_paths)
@@ -142,12 +143,17 @@ class FlowTrainingPreparer:
     ) -> ConditionalSamples | None:
         if self._manifold.simulation_free:
             return None
+        source_metadata = (
+            build_safe_source_metadata(seed, *resolve_safe_source_scales(self._simulator))
+            if pairs is not None
+            else {"seed": int(seed)}
+        )
         samples = ConditionalSamples(
             dataset_root,
             self._prediction_horizon,
             position_dim,
             safe_paths=pairs is not None,
-            metadata={"seed": int(seed), **self._manifold.cache_metadata()},
+            metadata={**source_metadata, **self._manifold.cache_metadata()},
         )
         started, before = time.perf_counter(), len(samples)
         paths_array = None if pairs is None else pairs.paths

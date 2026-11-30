@@ -35,6 +35,12 @@ class EmbeddedManifold(ABC):
     ) -> torch.Tensor:
         """Orthogonally project ambient velocity ``v_norm`` onto ``T_{q_norm} M``."""
 
+    def project_tangent_cone(
+        self, q_norm: torch.Tensor, v_norm: torch.Tensor, position_scale: torch.Tensor
+    ) -> torch.Tensor:
+        """Orthogonally project ambient velocity ``v_norm`` onto the boundary tangent cone ``T_{q_norm}^{cone} M``."""
+        return self.project_tangent(q_norm, v_norm, position_scale)
+
     @abstractmethod
     def project(self, q_norm: torch.Tensor, position_scale: torch.Tensor) -> torch.Tensor:
         """Closest point ``pi(q) = argmin_{y in M} ||q - y||`` of ambient normalized configurations (Eq. 27)."""

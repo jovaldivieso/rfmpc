@@ -12,7 +12,12 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
 from learning.dagger.utils import sample_initial_state
-from learning.flow.safe_source import PATH_SEGMENTS, SURFACE_FALLBACK_JERK_SCALE, SafeSource
+from learning.flow.safe_source import (
+    PATH_SEGMENTS,
+    SURFACE_FALLBACK_ACTION_SCALE,
+    SURFACE_SOURCE_ACTION_SCALE,
+    SafeSource,
+)
 from learning.manifolds.manifold_factory import build_manifold_for_system
 from learning.manifolds.surface_constraint_manifold import SurfaceConstraintManifold
 from planning.config import load_and_validate_system_config, validate_system_config
@@ -284,7 +289,8 @@ class SurfaceProjectionAndPlannerTests(unittest.TestCase):
             projector,
             horizon=self.config["horizon"],
             seed=0,
-            source_retry_scale=SURFACE_FALLBACK_JERK_SCALE,
+            source_action_scale=SURFACE_SOURCE_ACTION_SCALE,
+            source_retry_scale=SURFACE_FALLBACK_ACTION_SCALE,
         )
         path = source.build_safe_path(state, label, index=0)
         self.assertIsNotNone(path)
