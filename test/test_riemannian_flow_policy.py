@@ -490,6 +490,48 @@ class TorchKinematicsAndManifoldTests(unittest.TestCase):
             maniflow.integrate(single_obs, lambda p: p)
         self.assertEqual(cone_spy.call_count, 2)
 
+    def test_flow_policy_integrate_evaluates_velocity_and_tangent_cone_on_manifold(self) -> None:
+        maniflow = PolicyFactory.create(_policy_spec(self.simulator, "maniflow", num_inference_steps=2), self.simulator, self.config)
+        maniflow.network.eval()
+        assert isinstance(maniflow, FlowPolicy)
+        assert isinstance(maniflow.manifold, SurfaceConstraintManifold)
+        obs_dict, pos_batch = _policy_batch(self.simulator, self.planner, (0,))
+        single_obs = {k: v[:1] for k, v in obs_dict.items()}
+        init_off = pos_batch[0].numpy() + 0.08
+        h_init, _ = maniflow.manifold.compute_constraint_and_jacobian(torch.as_tensor(init_off, dtype=torch.float32))
+        self.assertGreater(float(h_init.abs().max()), 1e-3)
+
+        scale = maniflow.velocity_net.position_scale
+        lo_f32, hi_f32 = maniflow.manifold.bounds_tensors(torch.float32, torch.device("cpu"))
+        net_inputs: list[torch.Tensor] = []
+        cone_inputs: list[torch.Tensor] = []
+        orig_predict = maniflow.velocity_net.predict_velocity
+        orig_cone = maniflow.manifold.project_tangent_cone
+
+        def spy_predict(x_flat: torch.Tensor, obs_cond: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            net_inputs.append(x_flat.detach().view(1, HORIZON, self.simulator.n).clone())
+            return orig_predict(x_flat, obs_cond, t)
+
+        def spy_cone(x_in: torch.Tensor, vel: torch.Tensor, scale_t: torch.Tensor) -> torch.Tensor:
+            cone_inputs.append(x_in.detach().clone())
+            return orig_cone(x_in, vel, scale_t)
+
+        with (
+            mock.patch.object(maniflow.velocity_net, "predict_velocity", side_effect=spy_predict),
+            mock.patch.object(maniflow.manifold, "project_tangent_cone", side_effect=spy_cone),
+        ):
+            maniflow.integrate(single_obs, lambda prop: prop + 0.08, initial=init_off)
+
+        self.assertEqual(len(net_inputs), 2)
+        self.assertEqual(len(cone_inputs), 2)
+        for x_net, x_cone in zip(net_inputs, cone_inputs):
+            torch.testing.assert_close(x_net, x_cone)
+            q_phys = x_cone * scale
+            h_eval, _ = maniflow.manifold.compute_constraint_and_jacobian(q_phys)
+            self.assertLess(float(h_eval.abs().max()), 1e-4)
+            self.assertTrue(bool((q_phys >= lo_f32 - 1e-6).all()))
+            self.assertTrue(bool((q_phys <= hi_f32 + 1e-6).all()))
+
     def test_conditional_samples_diversity_pooling_and_nan_filtering(self) -> None:
         obs_batch, pos_batch = _policy_batch(self.simulator, self.planner, (0, 1))
         states = obs_batch["observation.state"].numpy().astype(float)

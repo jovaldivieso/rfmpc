@@ -36,9 +36,11 @@ class FlowPolicy(ActionPolicy):
     ``velocity_net`` holds learned weights, ``flow``, ``maniflow``, ``safeflow``, and ``safemaniflow`` expose the
     exact same ``network`` parameter tree.
 
-    Every Euler step projects the predicted velocity onto ``T_x M``, projects the updated point onto ``M`` (App. H),
-    and applies ``correct`` (goal guidance projected back onto ``M``, plus safety projection when wrapped). The jerks
-    executing the final chunk come from ``tracker``; an outer ``SafeFlowMPCPolicy`` passes ``tracker=None``.
+    Every Euler step retracts ``x`` onto ``M`` via ``pi(x)``, evaluates ``velocity_net`` and tangent-cone projection
+    at ``pi(x)`` (``u_bar_t(x) = P_{T_{pi(x)}^{cone} M}(v_theta(pi(x), t))``, Chen & Lipman, ICLR 2024, Eq. 27),
+    retracts the stepped point onto ``M`` (App. H), and applies ``correct`` (goal guidance projected back onto ``M``,
+    plus safety projection when wrapped). The jerks executing the final chunk come from ``tracker``; an outer
+    ``SafeFlowMPCPolicy`` passes ``tracker=None``.
     """
 
     def __init__(
@@ -163,8 +165,9 @@ class FlowPolicy(ActionPolicy):
         self, observation_dict: Mapping[str, torch.Tensor], correct: Correction, initial: np.ndarray | None = None
     ) -> CorrectionResult:
         """Euler integration of the flow for the single observation in ``observation_dict``, from the physical chunk
-        ``initial (H, n)`` or a manifold base sample around the current joint positions. Each step applies tangent-cone
-        projection followed by manifold retraction before calling ``correct(proposal)``."""
+        ``initial (H, n)`` or a manifold base sample around the current joint positions. Each step retracts the current
+        iterate onto ``M``, evaluates ``u_bar_t(x) = P_{T_{pi(x)}^{cone} M}(v_theta(pi(x), t))`` (Chen & Lipman,
+        ICLR 2024, Eq. 27), and retracts onto ``M`` before calling ``correct(proposal)``."""
         net = self.velocity_net
         obs_cond = observation_features(observation_dict)
         net.require_one_system(obs_cond)
@@ -181,9 +184,11 @@ class FlowPolicy(ActionPolicy):
         last_actions: np.ndarray | None = None
         for step in range(net.num_inference_steps):
             t = torch.full((1,), step * dt, device=obs_cond.device, dtype=obs_cond.dtype)
-            velocity = net.predict_velocity(x.flatten(1), obs_cond, t).view_as(x)
-            # Tangent-cone project predicted velocity and retract onto M before goal guidance and safety correction.
-            x_step = self.manifold.project(x + dt * self.manifold.project_tangent_cone(x, velocity, scale_t), scale_t)
+            x_on = self.manifold.project(x, scale_t)
+            velocity = net.predict_velocity(x_on.flatten(1), obs_cond, t).view_as(x_on)
+            # Evaluate the vector field and tangent-cone projection at pi(x) (Chen & Lipman, Eq. 27), then retract onto M.
+            v_tan = self.manifold.project_tangent_cone(x_on, velocity, scale_t)
+            x_step = self.manifold.project(x_on + dt * v_tan, scale_t)
             corrected = correct(x_step[0].detach().cpu().numpy() * scale_np)
             if isinstance(corrected, CorrectionResult):
                 last_actions = corrected.actions
