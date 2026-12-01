@@ -6,15 +6,19 @@ import unittest
 
 import numpy as np
 import pinocchio as pin
+import torch
 import yaml
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-from planning.config import validate_system_config
+from learning.dagger.utils import sample_initial_state
+from learning.flow.pose_guidance import MAX_GUIDANCE_STEP, PoseGuidance
+from learning.manifolds.manifold_factory import ManifoldFactory
+from learning.manifolds.surface_constraint_manifold import SurfaceConstraintManifold
+from planning.config import load_and_validate_system_config, validate_system_config
 from systems.dynamics.point_mass_system import PointMassSystem
 from systems.franka.franka_system import Q_READY, FrankaSystem
-from learning.flow.pose_guidance import PoseGuidance
 from test.planner_fixtures import pose_goal
 
 CONFIG_PATH = os.path.join(PROJECT_ROOT, "scripts", "config", "franka_config.yaml")
@@ -141,6 +145,45 @@ class PoseGuidanceOnTheArmTests(unittest.TestCase):
             chunks.append(guidance.guide(*observation, proposal))
 
         np.testing.assert_allclose(chunks[0], chunks[1])
+
+    def test_far_current_state_suppresses_tail_knot_snap(self) -> None:
+        guidance = PoseGuidance(self.simulator, HORIZON)
+        environment_state, state = _rest_at(self.simulator, Q_READY)
+        proposal = _hold(Q_READY)
+        proposal[-3:] = Q_GOAL + 0.01
+
+        guided = guidance.guide(environment_state, state, proposal)
+
+        self.assertLess(np.abs(guided - proposal).max(), 1e-2)
+
+    def test_manifold_guidance_projects_step_onto_tangent_cone_and_caps_norm(self) -> None:
+        wipe_cfg = load_and_validate_system_config(os.path.join(PROJECT_ROOT, "scripts", "config", "franka_window_wipe_config.yaml"))
+        wipe_sim = FrankaSystem(wipe_cfg)
+        scale = torch.tensor(wipe_sim.position_scale, dtype=torch.float64)
+        base_manifold = ManifoldFactory.create_for_system(wipe_sim)
+        assert isinstance(base_manifold, SurfaceConstraintManifold)
+        q_start = sample_initial_state(wipe_sim, 0)[: wipe_sim.n]
+        q_on = base_manifold.project(torch.as_tensor(q_start / wipe_sim.position_scale, dtype=torch.float64)[None], scale)[0].numpy() * wipe_sim.position_scale
+
+        lower = wipe_sim.state_lower_bounds[: wipe_sim.n].copy()
+        upper = wipe_sim.state_upper_bounds[: wipe_sim.n].copy()
+        upper[3] = float(q_on[3])
+        limited = ManifoldFactory.create_surface_manifold(wipe_sim.model, wipe_sim.tcp_id, wipe_sim.surface, lower, upper)
+        wipe_sim.set_goal(pose_goal(wipe_sim, q_on + np.array([0.35, 0.25, -0.2, 0.6, 0.2, -0.3, 0.2])))
+        env_state, state = _rest_at(wipe_sim, q_on)
+
+        guidance = PoseGuidance(wipe_sim, HORIZON, manifold=limited, position_scale=scale)
+        guidance.reset(start_distance=5.0)
+        proposal = _hold(q_on)
+
+        guided = guidance.guide(env_state, state, proposal)
+        dq = guided - proposal
+        self.assertGreater(float(np.linalg.norm(dq[-1])), 1e-3)
+        self.assertLessEqual(float(np.linalg.norm(dq, axis=1).max()), MAX_GUIDANCE_STEP + 1e-9)
+        _, j_h = limited.compute_constraint_and_jacobian(torch.as_tensor(proposal, dtype=torch.float64))
+        residual = np.einsum("kmn,kn->km", j_h.numpy(), dq)
+        self.assertLess(float(np.abs(residual).max()), 1e-5)
+        self.assertLessEqual(float(dq[:, 3].max()), 1e-7)
 
 
 class PoseGuidanceOnThePointMassTests(unittest.TestCase):

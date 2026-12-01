@@ -69,8 +69,8 @@ class DiscreteGeodesicSolver:
 
         Algorithm: recursive dyadic midpoint initialization via ``restore``, followed by adaptive-step Riemannian
         tangent-cone gradient descent on ``M`` using per-knot step-to-boundary blocking (``compute_box_step_limit``),
-        bound-held ``restore``, Armijo sufficient decrease on the actual displaced step (Bertsekas, 1982), and
-        active-curve early stopping once the tangent-cone discrete Laplacian infinity norm falls below
+        bound-held restore, Armijo-like sufficient decrease evaluated on the actual displaced step (Bertsekas, 1982, Eq. 7b), 
+        and active-curve early stopping once the tangent-cone discrete Laplacian infinity norm falls below
         ``GEODESIC_TOL * chord`` or step size shrinks below ``GEODESIC_MIN_STEP`` (up to ``GEODESIC_MAX_ITERS``)."""
         if segments < 1 or (segments & (segments - 1)) != 0:
             raise ValueError(f"'segments' must be a positive power of 2, got {segments}.")

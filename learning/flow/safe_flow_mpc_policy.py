@@ -13,6 +13,7 @@ from torch import nn
 from learning.flow.flow_training_preparer import FlowTrainingPreparer
 from learning.action_policy import ActionPolicy, PreparedTrainingData, observation_features
 from learning.flow.flow_policy import CorrectionResult, FlowPolicy
+from learning.flow.nullspace_conflict_resolver import NullspaceConflictResolver
 from planning.projector.trajectory_projector import TrajectoryProjector
 
 
@@ -21,8 +22,8 @@ class SafeFlowMPCPolicy(ActionPolicy):
 
     Loss and reset delegate to ``inner_policy``. ``select_action`` integrates the flow over the chunk of positions via
     ``FlowPolicy.integrate``: after every flow step (tangent-projected and projected onto its manifold), the proposal
-    is guided toward the goal, projected onto ``inner_policy.manifold``, and projected onto the safe set by
-    ``TrajectoryProjector``.
+    is guided toward the goal, projected onto ``inner_policy.manifold``, resolved against active safety-boundary
+    conflicts by ``conflict_resolver`` (when supplied), and projected onto the safe set by ``TrajectoryProjector``.
 
     Integration starts from the previous tick's safe positions shifted forward by ``execution_horizon`` control
     periods (projected onto ``inner_policy.manifold``), or on the first tick from the safe projection nearest to the
@@ -33,10 +34,12 @@ class SafeFlowMPCPolicy(ActionPolicy):
         self,
         inner_policy: FlowPolicy,
         projector: TrajectoryProjector,
+        conflict_resolver: NullspaceConflictResolver | None = None,
         training_preparer: FlowTrainingPreparer | None = None,
     ) -> None:
         self.inner_policy = inner_policy
         self.projector = projector
+        self.conflict_resolver = conflict_resolver
         self._training_preparer = training_preparer
 
     def reset(self, start_distance: float | None = None) -> None:
@@ -47,10 +50,14 @@ class SafeFlowMPCPolicy(ActionPolicy):
         # The projector carries persistent primal/dual warm-start state across calls: clearing it here prevents a new
         # episode's first solve from warm-starting from the previous episode's unrelated final trajectory.
         self.projector.reset()
+        if self.conflict_resolver is not None:
+            self.conflict_resolver.reset()
 
     def notify_external_step(self) -> None:
         """Clear stale projector warm-start and cached chunk after an external (expert) block while preserving guidance ``d_0``."""
         self.projector.reset()
+        if self.conflict_resolver is not None:
+            self.conflict_resolver.notify_external_step()
 
     def compute_loss(
         self,
@@ -112,10 +119,34 @@ class SafeFlowMPCPolicy(ActionPolicy):
         def on_surface(positions: np.ndarray) -> np.ndarray:
             return inner.manifold.project_positions(positions, inner.velocity_net.position_scale)
 
+        initial_chunk = on_surface(self._initial_chunk(state))
+        resolver = self.conflict_resolver
+        goal: np.ndarray | None = None
+        if resolver is not None:
+            sim = self.projector.sim
+            env_state = observation_dict["observation.environment_state"][0].detach().cpu().numpy().astype(float)
+            goal = sim.observation_from_policy(env_state, state)[: sim.goal_dim]
+            resolver.begin_tick(state, goal)
+
+        current_on = [initial_chunk]
+        prev_projected: list[np.ndarray | None] = [None]
+
         def project(proposal: np.ndarray) -> CorrectionResult:
-            projection = self.projector.project(state, on_surface(inner.guide(observation_dict, proposal)))
+            x_task = on_surface(inner.guide(observation_dict, proposal))
+            if resolver is not None:
+                assert goal is not None
+                if prev_projected[0] is not None:
+                    current_on[0] = on_surface(prev_projected[0])
+                x_prop = resolver.resolve_proposal(current_on[0], x_task, goal)
+                projection = self.projector.project(state, x_prop)
+                resolver.record_projection(current_on[0], x_prop, projection.positions)
+                prev_projected[0] = projection.positions
+            else:
+                projection = self.projector.project(state, x_task)
             return CorrectionResult(positions=projection.positions, actions=projection.actions)
 
-        result = inner.integrate(observation_dict, project, initial=on_surface(self._initial_chunk(state)))
+        result = inner.integrate(observation_dict, project, initial=initial_chunk)
+        if resolver is not None:
+            resolver.end_tick()
         assert result.actions is not None
         return torch.as_tensor(result.actions, dtype=torch.float32).unsqueeze(0)

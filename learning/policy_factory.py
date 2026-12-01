@@ -13,6 +13,7 @@ from learning.action_policy import ActionPolicy
 from learning.manifolds.euclidean_manifold import EuclideanManifold
 from learning.flow.flow_policy import FlowPolicy
 from learning.flow.flow_velocity_net import FlowVelocityNet
+from learning.flow.nullspace_conflict_resolver import NullspaceConflictResolver
 from learning.manifolds.manifold_factory import ManifoldFactory
 from learning.policy_spec import PolicySpec
 from learning.flow.pose_guidance import PoseGuidance
@@ -60,7 +61,12 @@ def build_policy_variant(
         use_safe_paths=variant.use_safety_filter,
         reuse_safe_targets=reuse_safe_targets,
     )
-    guidance = PoseGuidance(simulator, spec.prediction_horizon)
+    guidance = PoseGuidance(
+        simulator,
+        spec.prediction_horizon,
+        manifold=manifold,
+        position_scale=velocity_net.position_scale,
+    )
     if variant.use_safety_filter:
         projector = TrajectoryProjector(
             simulator,
@@ -76,7 +82,13 @@ def build_policy_variant(
             history_length=spec.history_length,
             execution_horizon=spec.execution_horizon,
         )
-        return SafeFlowMPCPolicy(inner, projector, training_preparer=training_preparer)
+        conflict_resolver = NullspaceConflictResolver(simulator, manifold, velocity_net.position_scale)
+        return SafeFlowMPCPolicy(
+            inner,
+            projector,
+            conflict_resolver=conflict_resolver,
+            training_preparer=training_preparer,
+        )
 
     tracker = TrajectoryProjector(
         simulator,

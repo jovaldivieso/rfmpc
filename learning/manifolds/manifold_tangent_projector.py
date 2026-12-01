@@ -29,7 +29,9 @@ def compute_box_step_limit(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Largest feasible step scale ``alpha <= max_alpha`` keeping ``lo <= x + alpha * step <= hi``:
     ``alpha_box = min(min_{d_i > eps} (u_i - x_i) / d_i, min_{d_i < -eps} (l_i - x_i) / d_i)``,
-    ``alpha = min(max_alpha, alpha_box)`` (active-set step-to-boundary blocking; Bertsekas, 1982).
+    ``alpha = min(max_alpha, alpha_box)`` (active-set step-to-boundary blocking to preserve 
+    linearized feasibility J_tilde dq = 0, contrasted with componentwise box projection in Bertsekas, 
+    1982).
 
     Inputs ``x, step (..., n)`` and bounds ``lo, hi`` are in normalized coordinates. Returns
     ``(alpha (..., 1), hit_bound (..., n))`` where ``hit_bound`` marks coordinates blocking at ``alpha_box < max_alpha``.
