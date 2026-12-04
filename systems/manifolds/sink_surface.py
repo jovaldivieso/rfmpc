@@ -115,7 +115,12 @@ class SinkSurface(SurfaceModel):
         """``u = (y - center) / radii``, the gradient ``g`` and the diagonal Hessian ``D`` in ``y`` of
         ``f(y) = (sum |u|^p - 1) / p``."""
         u = (y - center) / radii
-        abs_u_pm2 = xp.ones_like(u) if self.exponent == 2.0 else xp.abs(u) ** (self.exponent - 2.0)
+        if self.exponent == 2.0:
+            abs_u_pm2 = xp.ones_like(u)
+        elif self.exponent == 4.0:
+            abs_u_pm2 = u * u
+        else:
+            abs_u_pm2 = xp.abs(u) ** (self.exponent - 2.0)
         return u, abs_u_pm2 * u / radii, (self.exponent - 1.0) * abs_u_pm2 / (radii * radii)
 
     def _ray_initial(
@@ -161,8 +166,8 @@ class SinkSurface(SurfaceModel):
             d_lam = (f_val - (gw * r_y).sum(-1)) / (g * gw).sum(-1).clip(min=NEWTON_STEP_FLOOR)
             d_y = -(r_y + g * d_lam[..., None]) * inv_w
 
-            step_norm = xp.sqrt((d_y * d_y).sum(-1)).clip(min=NEWTON_STEP_FLOOR)
-            scale = (self._max_newton_step / step_norm).clip(max=1.0)
+            raw_step_norm = xp.sqrt((d_y * d_y).sum(-1))
+            scale = (self._max_newton_step / raw_step_norm.clip(min=NEWTON_STEP_FLOOR)).clip(max=1.0)
             y_new = y_a + d_y * scale[..., None]
             lam_new = lam_a + d_lam * scale
             if active is None:
@@ -171,7 +176,7 @@ class SinkSurface(SurfaceModel):
                 y_flat[active] = y_new
                 lam_flat[active] = lam_new
 
-            still = (step_norm >= NEWTON_TOL) | (xp.abs(f_val) >= NEWTON_TOL)
+            still = (raw_step_norm >= NEWTON_TOL) | (xp.abs(f_val) >= NEWTON_TOL)
             if not bool(still.any()):
                 break
             if it >= NEWTON_MASK_START_ITER:
@@ -265,15 +270,19 @@ class SinkSurface(SurfaceModel):
     def compute_body_clearance_and_normal(self, sphere_centers: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Signed clearance and outward push normal from the open-top ceramic sink shell of thickness ``SINK_WALL_THICKNESS``."""
         pts = np.asarray(sphere_centers, dtype=float)
-        d_in, n_in = self.compute_signed_distance_and_normal(pts)
-
-        # Below the rim: inner cavity (d_in >= 0), inner and outer half of the wall, exterior (d_out > thickness).
-        d_out = -d_in
-        on_outer_side = d_out > 0.5 * SINK_WALL_THICKNESS
-        clearance = np.where(on_outer_side, d_out - SINK_WALL_THICKNESS, d_in)
-        normal = np.where(on_outer_side[..., None], -n_in, n_in)
-
         above_rim = pts[..., 2] > self.center[2]
+        below_rim = ~above_rim
+        clearance = np.empty(pts.shape[:-1], dtype=float)
+        normal = np.empty_like(pts)
+
+        if np.any(below_rim):
+            d_in, n_in = self.compute_signed_distance_and_normal(pts[below_rim])
+            # Below the rim: inner cavity (d_in >= 0), inner and outer half of the wall, exterior (d_out > thickness).
+            d_out = -d_in
+            on_outer_side = d_out > 0.5 * SINK_WALL_THICKNESS
+            clearance[below_rim] = np.where(on_outer_side, d_out - SINK_WALL_THICKNESS, d_in)
+            normal[below_rim] = np.where(on_outer_side[..., None], -n_in, n_in)
+
         if not np.any(above_rim):
             return clearance, normal
 

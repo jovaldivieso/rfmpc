@@ -7,9 +7,15 @@ import pinocchio as pin
 
 from learning.manifolds.embedded_manifold import EmbeddedManifold
 from learning.manifolds.euclidean_manifold import EuclideanManifold
+from learning.manifolds.euclidean_metric import EuclideanMetric
 from learning.manifolds.manifold_tangent_projector import ManifoldTangentProjector
+from learning.manifolds.mass_matrix_metric import MassMatrixMetric
+from learning.manifolds.sobolev_mass_metric import SobolevMassMetric
+from learning.manifolds.sobolev_metric import SobolevMetric
 from learning.manifolds.surface_constraint_manifold import SurfaceConstraintManifold
+from learning.manifolds.torch_serial_chain_inertia import TorchSerialChainInertia
 from learning.manifolds.torch_serial_chain_kinematics import TorchSerialChainKinematics
+from learning.manifolds.trajectory_metric import DEFAULT_SOBOLEV_ALPHA, METRIC_NAMES, TrajectoryMetric
 from systems.manifolds.surface_model import SurfaceModel
 from systems.dynamics.triple_integrator_base import TripleIntegratorBase
 
@@ -17,7 +23,25 @@ SURFACE_CONSTRAINT_DIM = 3  # standoff residual + two half-angle tilt residuals
 
 
 class ManifoldFactory:
-    """Factory building ``EmbeddedManifold`` instances with injected kinematics and numerical solvers."""
+    """Factory building ``EmbeddedManifold`` instances with injected kinematics, metric, and numerical solvers."""
+
+    @staticmethod
+    def create_metric(
+        model: pin.Model,
+        trajectory_metric: str = "euclidean",
+        sobolev_alpha: float = DEFAULT_SOBOLEV_ALPHA,
+    ) -> TrajectoryMetric:
+        """Instantiate a ``TrajectoryMetric`` for ``trajectory_metric`` in ``METRIC_NAMES``."""
+        name = trajectory_metric.strip().lower()
+        if name == "euclidean":
+            return EuclideanMetric()
+        if name == "sobolev":
+            return SobolevMetric(sobolev_alpha=sobolev_alpha)
+        if name == "mass_matrix":
+            return MassMatrixMetric(TorchSerialChainInertia(model))
+        if name == "sobolev_mass":
+            return SobolevMassMetric(TorchSerialChainInertia(model), sobolev_alpha=sobolev_alpha)
+        raise ValueError(f"Unknown trajectory metric '{trajectory_metric}'. Available: {METRIC_NAMES}.")
 
     @staticmethod
     def create_surface_manifold(
@@ -26,18 +50,28 @@ class ManifoldFactory:
         surface: SurfaceModel,
         lower: np.ndarray,
         upper: np.ndarray,
+        *,
+        trajectory_metric: str = "euclidean",
+        sobolev_alpha: float = DEFAULT_SOBOLEV_ALPHA,
     ) -> SurfaceConstraintManifold:
-        """Build a ``SurfaceConstraintManifold`` with injected ``TorchSerialChainKinematics`` and tangent projector."""
+        """Build a ``SurfaceConstraintManifold`` with injected kinematics, tangent projector, and metric."""
+        metric = ManifoldFactory.create_metric(model, trajectory_metric=trajectory_metric, sobolev_alpha=sobolev_alpha)
         return SurfaceConstraintManifold(
             kinematics=TorchSerialChainKinematics(model, frame_id),
             surface=surface,
             lower=lower,
             upper=upper,
             tangent_projector=ManifoldTangentProjector(SURFACE_CONSTRAINT_DIM),
+            metric=metric,
         )
 
     @staticmethod
-    def create_for_system(simulator: TripleIntegratorBase) -> EmbeddedManifold:
+    def create_for_system(
+        simulator: TripleIntegratorBase,
+        *,
+        trajectory_metric: str = "euclidean",
+        sobolev_alpha: float = DEFAULT_SOBOLEV_ALPHA,
+    ) -> EmbeddedManifold:
         """Build the embedded manifold for ``simulator`` (surface manifold if attached, else ``EuclideanManifold``)."""
         if simulator.surface is None:
             return EuclideanManifold()
@@ -47,9 +81,18 @@ class ManifoldFactory:
             simulator.surface,
             simulator.state_lower_bounds[: simulator.n],
             simulator.state_upper_bounds[: simulator.n],
+            trajectory_metric=trajectory_metric,
+            sobolev_alpha=sobolev_alpha,
         )
 
 
-def build_manifold_for_system(simulator: TripleIntegratorBase) -> EmbeddedManifold:
+def build_manifold_for_system(
+    simulator: TripleIntegratorBase,
+    *,
+    trajectory_metric: str = "euclidean",
+    sobolev_alpha: float = DEFAULT_SOBOLEV_ALPHA,
+) -> EmbeddedManifold:
     """Build the embedded constraint manifold for ``simulator`` (surface manifold if attached, else Euclidean)."""
-    return ManifoldFactory.create_for_system(simulator)
+    return ManifoldFactory.create_for_system(
+        simulator, trajectory_metric=trajectory_metric, sobolev_alpha=sobolev_alpha
+    )

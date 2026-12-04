@@ -9,6 +9,51 @@ import torch
 _AXIS_INDEX = {"X": 0, "Y": 1, "Z": 2}
 
 
+def parse_serial_revolute_chain(model: pin.Model) -> tuple[tuple[int, ...], tuple[int, ...], np.ndarray]:
+    """Validate a serial revolute Pinocchio chain and return ``(axes, idx_q, joint_transforms_f64)``."""
+    joint_transforms = []
+    axes: list[int] = []
+    idx_q_list: list[int] = []
+    for joint in range(1, model.njoints):
+        shortname = model.joints[joint].shortname()
+        axis_char = shortname[-1]
+        if shortname != f"JointModelR{axis_char}" or axis_char not in _AXIS_INDEX:
+            raise ValueError(f"Joint {model.names[joint]} is not a revolute coordinate-axis joint.")
+        joint_transforms.append(model.jointPlacements[joint].homogeneous.astype(np.float64))
+        axes.append(_AXIS_INDEX[axis_char])
+        idx_q_list.append(int(model.joints[joint].idx_q))
+    return tuple(axes), tuple(idx_q_list), np.stack(joint_transforms)
+
+
+def advance_revolute_joint_frame(
+    pos: torch.Tensor,
+    rot: torch.Tensor,
+    jt_t: torch.Tensor,
+    jt_r: torch.Tensor,
+    cos_q: torch.Tensor,
+    sin_q: torch.Tensor,
+    axis: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Advance ``(pos, rot)`` across one fixed placement ``(jt_t, jt_r)`` and coordinate-axis rotation ``(cos_q, sin_q)``.
+
+    Returns ``(new_pos, new_rot, axis_world)`` in the base frame.
+    """
+    pos = pos + torch.matmul(rot, jt_t)
+    rot = torch.matmul(rot, jt_r)
+    c = cos_q.unsqueeze(-1)
+    s = sin_q.unsqueeze(-1)
+    if axis == 0:
+        c1, c2 = rot[..., :, 1], rot[..., :, 2]
+        rot = torch.stack([rot[..., :, 0], c * c1 + s * c2, -s * c1 + c * c2], dim=-1)
+    elif axis == 1:
+        c0, c2 = rot[..., :, 0], rot[..., :, 2]
+        rot = torch.stack([c * c0 - s * c2, rot[..., :, 1], s * c0 + c * c2], dim=-1)
+    else:
+        c0, c1 = rot[..., :, 0], rot[..., :, 1]
+        rot = torch.stack([c * c0 + s * c1, -s * c0 + c * c1, rot[..., :, 2]], dim=-1)
+    return pos, rot, rot[..., :, axis]
+
+
 class TorchSerialChainKinematics:
     """Differentiable batched forward kinematics and geometric TCP Jacobians from a Pinocchio serial chain."""
 
@@ -19,20 +64,7 @@ class TorchSerialChainKinematics:
         ):
             raise ValueError("TorchSerialChainKinematics requires a serial chain with TCP on the last joint.")
         self.n = int(model.nq)
-        joint_transforms = []
-        axes: list[int] = []
-        idx_q_list: list[int] = []
-        for joint in range(1, model.njoints):
-            shortname = model.joints[joint].shortname()
-            axis_char = shortname[-1]
-            if shortname != f"JointModelR{axis_char}" or axis_char not in _AXIS_INDEX:
-                raise ValueError(f"Joint {model.names[joint]} is not a revolute coordinate-axis joint.")
-            joint_transforms.append(model.jointPlacements[joint].homogeneous.astype(np.float64))
-            axes.append(_AXIS_INDEX[axis_char])
-            idx_q_list.append(int(model.joints[joint].idx_q))
-        self._axes: tuple[int, ...] = tuple(axes)
-        self._idx_q: tuple[int, ...] = tuple(idx_q_list)
-        self._joint_transforms_f64 = np.stack(joint_transforms)
+        self._axes, self._idx_q, self._joint_transforms_f64 = parse_serial_revolute_chain(model)
         self._tcp_transform_f64 = frame.placement.homogeneous.astype(np.float64)
         self._transforms_cache: dict[
             tuple[torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
@@ -79,27 +111,19 @@ class TorchSerialChainKinematics:
         origins: list[torch.Tensor] = []
         axes: list[torch.Tensor] = []
         for idx, axis in enumerate(self._axes):
-            pos = pos + torch.matmul(rot, jt_t[idx])
-            rot = torch.matmul(rot, jt_r[idx])
             j_idx = self._idx_q[idx]
-            c = cos_q[..., j_idx].unsqueeze(-1)
-            s = sin_q[..., j_idx].unsqueeze(-1)
-            if axis == 0:
-                c1, c2 = rot[..., :, 1], rot[..., :, 2]
-                rot = torch.stack([rot[..., :, 0], c * c1 + s * c2, -s * c1 + c * c2], dim=-1)
-            elif axis == 1:
-                c0, c2 = rot[..., :, 0], rot[..., :, 2]
-                rot = torch.stack([c * c0 - s * c2, rot[..., :, 1], s * c0 + c * c2], dim=-1)
-            else:
-                c0, c1 = rot[..., :, 0], rot[..., :, 1]
-                rot = torch.stack([c * c0 + s * c1, -s * c0 + c * c1, rot[..., :, 2]], dim=-1)
+            pos, rot, axis_w = advance_revolute_joint_frame(
+                pos, rot, jt_t[idx], jt_r[idx], cos_q[..., j_idx], sin_q[..., j_idx], axis
+            )
             origins.append(pos)
-            axes.append(rot[..., :, axis])
+            axes.append(axis_w)
 
         positions = pos + torch.matmul(rot, tcp_t)
         rotations = torch.matmul(rot, tcp_r)
         z_axis = rotations[..., :, 2]
 
-        pos_jac = torch.stack([torch.linalg.cross(axes[j], positions - origins[j], dim=-1) for j in range(self.n)], dim=-1)
-        z_jac = torch.stack([torch.linalg.cross(axes[j], z_axis, dim=-1) for j in range(self.n)], dim=-1)
+        axes_t = torch.stack(axes, dim=-2)
+        orig_t = torch.stack(origins, dim=-2)
+        pos_jac = torch.linalg.cross(axes_t, positions.unsqueeze(-2) - orig_t, dim=-1).transpose(-1, -2)
+        z_jac = torch.linalg.cross(axes_t, z_axis.unsqueeze(-2).expand_as(axes_t), dim=-1).transpose(-1, -2)
         return positions, rotations, pos_jac, z_jac

@@ -7,17 +7,26 @@ from typing import Any
 
 import numpy as np
 import torch
+from torch.nn import functional as F
 
 from learning.manifolds.closest_point_projector import ClosestPointProjector
 from learning.manifolds.discrete_geodesic_solver import DiscreteGeodesicSolver
-from learning.manifolds.embedded_manifold import RFM_BASE_NOISE_STD, EmbeddedManifold
-from learning.manifolds.manifold_tangent_projector import ManifoldTangentProjector, to_cpu_float64
+from learning.manifolds.embedded_manifold import RETRACTION_TOL, RFM_BASE_NOISE_STD, EmbeddedManifold
+from learning.manifolds.euclidean_metric import EuclideanMetric
+from learning.manifolds.manifold_tangent_projector import (
+    ManifoldTangentProjector,
+    assemble_block_jacobian,
+    to_cpu_float64,
+)
 from learning.manifolds.torch_serial_chain_kinematics import TorchSerialChainKinematics
+from learning.manifolds.trajectory_metric import TrajectoryMetric
 from systems.manifolds.surface_model import SurfaceModel
+
+NUMPY_SURFACE_EVAL_MAX_POINTS = 64  # small no-grad CPU batches run faster in NumPy with zero numeric difference
 
 
 class SurfaceConstraintManifold(EmbeddedManifold):
-    """Embedded joint-space surface manifold ``{q : h(q) = 0, lower <= q <= upper}``."""
+    """Embedded joint-space surface manifold ``{q : h(q) = 0, lower <= q <= upper}`` under metric ``G``."""
 
     def __init__(
         self,
@@ -28,6 +37,7 @@ class SurfaceConstraintManifold(EmbeddedManifold):
         tangent_projector: ManifoldTangentProjector,
         closest_point_projector: ClosestPointProjector | None = None,
         geodesic_solver: DiscreteGeodesicSolver | None = None,
+        metric: TrajectoryMetric | None = None,
     ) -> None:
         self.kinematics = kinematics
         self.surface = surface
@@ -35,6 +45,7 @@ class SurfaceConstraintManifold(EmbeddedManifold):
         self._upper_f64 = np.asarray(upper, dtype=np.float64).copy()
         self._bounds_cache: dict[tuple[torch.dtype, torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
         self.tangent_projector = tangent_projector
+        self.metric: TrajectoryMetric = EuclideanMetric() if metric is None else metric
         self.closest_point_projector = (
             closest_point_projector
             if closest_point_projector is not None
@@ -43,6 +54,7 @@ class SurfaceConstraintManifold(EmbeddedManifold):
                 self.tangent_projector,
                 self.bounds_tensors,
                 self.constraint_dim,
+                metric=self.metric,
             )
         )
         self.geodesic_solver = (
@@ -53,6 +65,7 @@ class SurfaceConstraintManifold(EmbeddedManifold):
                 self.tangent_projector,
                 self.closest_point_projector,
                 self.bounds_tensors,
+                metric=self.metric,
             )
         )
 
@@ -85,18 +98,54 @@ class SurfaceConstraintManifold(EmbeddedManifold):
             **self.geodesic_solver.cache_metadata(),
         }
 
+    def metric_config(self) -> dict[str, Any]:
+        return self.metric.config_metadata()
+
+    def compute_velocity_loss(
+        self,
+        x_t: torch.Tensor,
+        pred_velocity: torch.Tensor,
+        target_velocity: torch.Tensor,
+        position_scale: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.metric.is_euclidean:
+            return F.mse_loss(pred_velocity, target_velocity)
+        per_elem_dim = float(pred_velocity[0].numel())
+        return self.metric.compute_squared_norm(x_t, pred_velocity - target_velocity, position_scale).mean() / per_elem_dim
+
     def compute_constraint_and_jacobian(self, q_phys: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute surface constraint residual ``h (..., 3)`` and physical joint Jacobian ``J_h (..., 3, n)``."""
         positions, rotations, pos_jac, z_jac = self.kinematics.tcp_kinematics(q_phys)
+        if (
+            not torch.is_grad_enabled()
+            and q_phys.device.type == "cpu"
+            and positions.shape[:-1].numel() <= NUMPY_SURFACE_EVAL_MAX_POINTS
+        ):
+            h_np, j_np = self.surface.compute_equality_constraint_and_jacobian(
+                positions.numpy(), rotations.numpy(), pos_jac.numpy(), z_jac.numpy(), xp=np
+            )
+            return torch.from_numpy(h_np).to(dtype=q_phys.dtype), torch.from_numpy(j_np).to(dtype=q_phys.dtype)
         return self.surface.compute_equality_constraint_and_jacobian(positions, rotations, pos_jac, z_jac, xp=torch)
+
+    def _tangent_jacobian_and_metric(
+        self, q_norm: torch.Tensor, position_scale: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        with torch.no_grad():
+            scale = position_scale.to(device=q_norm.device, dtype=q_norm.dtype)
+            _, j_h = self.compute_constraint_and_jacobian(q_norm * scale)
+            j_tilde = j_h * scale
+            if self.metric.is_euclidean:
+                return j_tilde, None
+            coupled = self.metric.is_temporally_coupled and q_norm.ndim >= 2 and q_norm.shape[-2] > 1
+            j_eff = assemble_block_jacobian(j_tilde) if coupled else j_tilde
+            g_mat = self.metric.compute_metric_matrix(q_norm, scale)
+            return j_eff, g_mat
 
     def build_tangent_projector(
         self, q_norm: torch.Tensor, position_scale: torch.Tensor
     ) -> Callable[[torch.Tensor], torch.Tensor]:
-        with torch.no_grad():
-            scale = position_scale.to(device=q_norm.device, dtype=q_norm.dtype)
-            _, j_h = self.compute_constraint_and_jacobian(q_norm * scale)
-        return self.tangent_projector.build_projector(j_h * scale)
+        j_eff, g_mat = self._tangent_jacobian_and_metric(q_norm, position_scale)
+        return self.tangent_projector.build_projector(j_eff, g_mat=g_mat)
 
     def project_tangent(
         self, q_norm: torch.Tensor, v_norm: torch.Tensor, position_scale: torch.Tensor
@@ -108,14 +157,31 @@ class SurfaceConstraintManifold(EmbeddedManifold):
     ) -> torch.Tensor:
         with torch.no_grad():
             scale = position_scale.to(device=q_norm.device, dtype=q_norm.dtype)
-            _, j_h = self.compute_constraint_and_jacobian(q_norm * scale)
+            j_eff, g_mat = self._tangent_jacobian_and_metric(q_norm, scale)
             lo, hi = self.bounds_tensors(q_norm.dtype, q_norm.device)
-            return self.tangent_projector.project_tangent_cone(q_norm, j_h * scale, v_norm, lo / scale, hi / scale)
+            return self.tangent_projector.project_tangent_cone(q_norm, j_eff, v_norm, lo / scale, hi / scale, g_mat=g_mat)
 
-    def project(self, q_norm: torch.Tensor, position_scale: torch.Tensor) -> torch.Tensor:
+    def project(
+        self, q_norm: torch.Tensor, position_scale: torch.Tensor, *, tol: float | None = None
+    ) -> torch.Tensor:
         with torch.no_grad():
             x, scale = to_cpu_float64(q_norm), to_cpu_float64(position_scale)
-            y, _ = self.closest_point_projector.project_closest_point(x, scale)
+            y, _ = (
+                self.closest_point_projector.project_closest_point(x, scale)
+                if tol is None
+                else self.closest_point_projector.project_closest_point(x, scale, tol=tol)
+            )
+            return y.to(q_norm.dtype).to(q_norm.device)
+
+    def retract(self, q_norm: torch.Tensor, position_scale: torch.Tensor) -> torch.Tensor:
+        """Metric-compatible Gauss-Newton retraction onto ``M`` stopping at ``RETRACTION_TOL``."""
+        with torch.no_grad():
+            x, scale = to_cpu_float64(q_norm), to_cpu_float64(position_scale)
+            lo_phys, hi_phys = self.bounds_tensors(torch.float64, scale.device)
+            lo, hi = lo_phys / scale, hi_phys / scale
+            y, _, _ = self.closest_point_projector.restore(
+                torch.clamp(x, lo, hi), scale, lo, hi, tol=RETRACTION_TOL
+            )
             return y.to(q_norm.dtype).to(q_norm.device)
 
     def sample_base(
@@ -128,8 +194,9 @@ class SurfaceConstraintManifold(EmbeddedManifold):
                 if torch.allclose(anchor_norm, anchor_head.expand_as(anchor_norm)):
                     on_manifold = self.project(anchor_head, position_scale)
                     eps = torch.randn_like(anchor_norm) * noise_std
+                    proj_base = on_manifold.expand_as(anchor_norm) if self.metric.is_temporally_coupled else on_manifold
                     return self.project(
-                        on_manifold + self.build_tangent_projector(on_manifold, position_scale)(eps),
+                        on_manifold + self.build_tangent_projector(proj_base, position_scale)(eps),
                         position_scale,
                     )
             on_manifold = self.project(anchor_norm, position_scale)
@@ -145,15 +212,37 @@ class SurfaceConstraintManifold(EmbeddedManifold):
         with torch.no_grad():
             return self.geodesic_solver.compute_geodesic_knots(x_0, x_1, position_scale)
 
-    def compute_geodesic_knots_along_path(
-        self, waypoints_norm: torch.Tensor, position_scale: torch.Tensor
-    ) -> torch.Tensor:
-        with torch.no_grad():
-            projected = self.project(waypoints_norm, position_scale)
-            return self.geodesic_solver.compute_geodesic_knots_along_path(projected, position_scale)
-
     def evaluate_geodesic(
         self, knots: torch.Tensor, t: torch.Tensor, position_scale: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, Callable[[torch.Tensor], torch.Tensor]]:
         with torch.no_grad():
             return self.geodesic_solver.evaluate_geodesic(knots, t, position_scale)
+
+    def evaluate_geodesic_and_loss_fn(
+        self, knots: torch.Tensor, t: torch.Tensor, position_scale: torch.Tensor
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        Callable[[torch.Tensor], torch.Tensor],
+        Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    ]:
+        with torch.no_grad():
+            x_t, target_velocity, projector, g_mat = self.geodesic_solver.evaluate_geodesic_with_metric(
+                knots, t, position_scale
+            )
+
+        if self.metric.is_euclidean or g_mat is None:
+            return x_t, target_velocity, projector, F.mse_loss
+
+        if self.metric.is_constant:
+            def constant_loss_fn(pred_velocity: torch.Tensor, tgt_velocity: torch.Tensor) -> torch.Tensor:
+                per_elem_dim = float(pred_velocity[0].numel())
+                return self.metric.compute_squared_norm(x_t, pred_velocity - tgt_velocity, position_scale).mean() / per_elem_dim
+
+            return x_t, target_velocity, projector, constant_loss_fn
+
+        def cached_loss_fn(pred_velocity: torch.Tensor, tgt_velocity: torch.Tensor) -> torch.Tensor:
+            per_elem_dim = float(pred_velocity[0].numel())
+            return self.metric.compute_squared_norm_with_matrix(g_mat, pred_velocity - tgt_velocity).mean() / per_elem_dim
+
+        return x_t, target_velocity, projector, cached_loss_fn

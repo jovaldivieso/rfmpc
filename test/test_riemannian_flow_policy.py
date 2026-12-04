@@ -26,6 +26,7 @@ from learning.flow.conditional_samples import (
     simulate_conditional_samples,
 )
 from learning.flow.pooled_conditional_samples import PooledConditionalSamples
+from learning.flow.pooled_pairs import PooledPairs
 from learning.flow.safe_source import (
     PATH_SEGMENTS,
     SURFACE_FALLBACK_ACTION_SCALE,
@@ -33,7 +34,7 @@ from learning.flow.safe_source import (
     SafeSource,
 )
 from learning.action_policy import PreparedTrainingData
-from learning.manifolds.discrete_geodesic_solver import GEODESIC_SEGMENTS, GEODESIC_TOL, SAFE_GEODESIC_SUBSEGMENTS
+from learning.manifolds.discrete_geodesic_solver import GEODESIC_SEGMENTS, GEODESIC_TOL
 from learning.manifolds.manifold_tangent_projector import compute_box_step_limit
 from learning.manifolds.euclidean_manifold import EuclideanManifold
 from learning.flow.flow_policy import FlowPolicy
@@ -43,7 +44,7 @@ from learning.policy_spec import PolicySpec
 from learning.flow.safe_flow_mpc_policy import SafeFlowMPCPolicy
 from learning.manifolds.surface_constraint_manifold import SurfaceConstraintManifold
 from learning.manifolds.torch_serial_chain_kinematics import TorchSerialChainKinematics
-from planning.config import load_and_validate_system_config
+from planning.config import load_and_validate_system_config, validate_system_config
 from planning.planners.expert_config import ExpertConfig
 from planning.planners.path_tracking_planner import PathTrackingPlanner
 from planning.planners.surface_path_generator import SurfacePathGenerator
@@ -541,7 +542,7 @@ class TorchKinematicsAndManifoldTests(unittest.TestCase):
         torch.manual_seed(123)
         expected_after = torch.randn(4)
         torch.manual_seed(123)
-        knots_s = simulate_conditional_samples(self.manifold, scale, states, labels, None, first_index=0, seed=7)
+        knots_s = simulate_conditional_samples(self.manifold, scale, states, labels, first_index=0, seed=7)
         torch.testing.assert_close(torch.randn(4), expected_after)
         self.assertEqual(knots_s.shape, (2, TRAJECTORIES_PER_FRAME, GEODESIC_SEGMENTS + 1, HORIZON, self.simulator.n))
         self.assertTrue(np.isfinite(knots_s).all())
@@ -549,7 +550,7 @@ class TorchKinematicsAndManifoldTests(unittest.TestCase):
         # Independent base draws per frame have distinct starting knots x_0.
         self.assertGreater(float(np.linalg.norm(knots_s[0, 0, 0] - knots_s[0, 1, 0])), 1e-3)
 
-        # Safe-path geodesic knots pin projected waypoints across S * SAFE_GEODESIC_SUBSEGMENTS + 1 knots.
+        # Riemannian SafeSource produces (GEODESIC_SEGMENTS + 1) finite knots directly without a second cache.
         state0 = obs_batch["observation.state"][0].numpy().astype(float)
         label0 = pos_batch[0].numpy().astype(float)
         projector = TrajectoryProjector(self.simulator, ProjectionConfig.from_mapping(self.config), horizon=HORIZON)
@@ -560,17 +561,12 @@ class TorchKinematicsAndManifoldTests(unittest.TestCase):
             seed=0,
             source_action_scale=SURFACE_SOURCE_ACTION_SCALE,
             source_retry_scale=SURFACE_FALLBACK_ACTION_SCALE,
+            manifold=self.manifold,
         )
         safe_path = source.build_safe_path(state0, label0, index=1)
         assert safe_path is not None
-        safe_knots = simulate_conditional_samples(
-            self.manifold, scale, states[:1], labels[:1], safe_path[None], first_index=0, seed=7
-        )
-        self.assertEqual(
-            safe_knots.shape,
-            (1, 1, PATH_SEGMENTS * SAFE_GEODESIC_SUBSEGMENTS + 1, HORIZON, self.simulator.n),
-        )
-        self.assertTrue(np.isfinite(safe_knots).all())
+        self.assertEqual(safe_path.shape, (GEODESIC_SEGMENTS + 1, HORIZON, self.simulator.n))
+        self.assertTrue(np.isfinite(safe_path).all())
 
         # Pooled worker output matches single-process geodesic computation.
         with PooledConditionalSamples(self.config, seed=7, workers=2) as pooled:
@@ -580,7 +576,7 @@ class TorchKinematicsAndManifoldTests(unittest.TestCase):
         # DatasetRepository.build_train_loader drops frames with non-finite ConditionalSamples.
         with tempfile.TemporaryDirectory() as tmpdir:
             samples = ConditionalSamples(
-                Path(tmpdir), HORIZON, self.simulator.n, safe_paths=False, metadata={"seed": 7}
+                Path(tmpdir), HORIZON, self.simulator.n, metadata={"seed": 7}
             )
             samples.knots = knots_s.copy()
             samples.knots[1] = np.nan
@@ -728,6 +724,7 @@ class RiemannianFlowMatchingTests(unittest.TestCase):
         state0 = self.obs_batch["observation.state"][0].numpy().astype(float)
         label0 = self.pos_batch[0].numpy().astype(float)
         projector = TrajectoryProjector(self.simulator, ProjectionConfig.from_mapping(self.config), horizon=HORIZON)
+        manifold = build_manifold_for_system(self.simulator)
         source = SafeSource(
             self.simulator,
             projector,
@@ -735,10 +732,12 @@ class RiemannianFlowMatchingTests(unittest.TestCase):
             seed=0,
             source_action_scale=SURFACE_SOURCE_ACTION_SCALE,
             source_retry_scale=SURFACE_FALLBACK_ACTION_SCALE,
+            manifold=manifold,
         )
         path = source.build_safe_path(state0, label0, index=1)
         self.assertIsNotNone(path)
         assert path is not None
+        self.assertEqual(path.shape, (GEODESIC_SEGMENTS + 1, HORIZON, self.simulator.n))
 
         safemaniflow = PolicyFactory.create(_policy_spec(self.simulator, "safemaniflow"), self.simulator, self.config)
         safemaniflow.network.train()
@@ -748,10 +747,127 @@ class RiemannianFlowMatchingTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(loss))
         loss.backward()
 
+    def test_safe_source_geodesic_then_safe_checks_safety_and_evaluates_on_manifold(self) -> None:
+        state0 = self.obs_batch["observation.state"][0].numpy().astype(float)
+        label0 = self.pos_batch[0].numpy().astype(float)
+        manifold = build_manifold_for_system(self.simulator)
+        assert isinstance(manifold, SurfaceConstraintManifold)
+        projector = TrajectoryProjector(self.simulator, ProjectionConfig.from_mapping(self.config), horizon=HORIZON)
+        source = SafeSource(
+            self.simulator,
+            projector,
+            HORIZON,
+            seed=0,
+            source_action_scale=SURFACE_SOURCE_ACTION_SCALE,
+            source_retry_scale=SURFACE_FALLBACK_ACTION_SCALE,
+            manifold=manifold,
+        )
+        with mock.patch.object(manifold, "compute_geodesic_knots", wraps=manifold.compute_geodesic_knots) as geo_spy:
+            path = source.build_safe_path(state0, label0, index=1)
+        geo_spy.assert_called_once()
+        self.assertIsNotNone(path)
+        assert path is not None
+        self.assertEqual(path.shape, (GEODESIC_SEGMENTS + 1, HORIZON, self.simulator.n))
+        for knot in path:
+            self.assertTrue(self.simulator.collision.trajectory_is_collision_free(knot))
+            self.assertFalse(self.simulator.surface_body_penetrates(knot))
+            self.assertTrue(source._is_feasible_safe_target(state0, knot))
+
+        scale = torch.as_tensor(self.simulator.position_scale, dtype=torch.float32)
+        knots_t = torch.as_tensor(path[None], dtype=torch.float32) / scale
+        t = torch.tensor([0.37], dtype=torch.float32)
+        x_t, v_t, proj_fn = manifold.evaluate_geodesic(knots_t, t, scale)
+        self.assertTrue(torch.isfinite(x_t).all() and torch.isfinite(v_t).all())
+        h_t, _ = manifold.compute_constraint_and_jacobian(x_t * scale)
+        self.assertLess(float(h_t.abs().max()), 1e-4)
+        torch.testing.assert_close(proj_fn(v_t), v_t, atol=1e-4, rtol=1e-4)
+
+    def test_safe_source_lifts_knot_off_manifold_when_obstacle_blocks_geodesic(self) -> None:
+        import copy
+
+        state0 = self.obs_batch["observation.state"][0].numpy().astype(float)
+        label0 = self.pos_batch[0].numpy().astype(float)
+        manifold = build_manifold_for_system(self.simulator)
+        base_projector = TrajectoryProjector(self.simulator, ProjectionConfig.from_mapping(self.config), horizon=HORIZON)
+        base_source = SafeSource(
+            self.simulator,
+            base_projector,
+            HORIZON,
+            seed=0,
+            source_action_scale=SURFACE_SOURCE_ACTION_SCALE,
+            source_retry_scale=SURFACE_FALLBACK_ACTION_SCALE,
+            manifold=manifold,
+        )
+        base_path = base_source.build_safe_path(state0, label0, index=1)
+        assert base_path is not None
+
+        # Place an obstacle in front of an interior geodesic knot so the unconstrained geodesic collides.
+        mid_knot = base_path[len(base_path) // 2]
+        obs_pos = self.simulator.tcp_position(mid_knot[-1]) + np.array([0.045, 0.0, 0.0])
+        obs_cfg = copy.deepcopy(dict(self.config))
+        obs_cfg["obstacles"] = [{"position": obs_pos.tolist(), "radius": 0.03}]
+        obs_cfg = validate_system_config(raw_config=obs_cfg)
+        obs_sim = FrankaSystem(obs_cfg)
+        self.assertFalse(obs_sim.collision.trajectory_is_collision_free(mid_knot))
+        obs_manifold = build_manifold_for_system(obs_sim)
+        obs_projector = TrajectoryProjector(obs_sim, ProjectionConfig.from_mapping(obs_cfg), horizon=HORIZON)
+        obs_source = SafeSource(
+            obs_sim,
+            obs_projector,
+            HORIZON,
+            seed=0,
+            source_action_scale=SURFACE_SOURCE_ACTION_SCALE,
+            source_retry_scale=SURFACE_FALLBACK_ACTION_SCALE,
+            manifold=obs_manifold,
+        )
+        with mock.patch.object(obs_source, "_make_safe", wraps=obs_source._make_safe) as safe_spy:
+            obs_path = obs_source.build_safe_path(state0, label0, index=1)
+        self.assertIsNotNone(obs_path)
+        assert obs_path is not None
+        self.assertGreater(safe_spy.call_count, 2)
+        for knot in obs_path:
+            self.assertTrue(obs_sim.collision.trajectory_is_collision_free(knot))
+            self.assertFalse(obs_sim.surface_body_penetrates(knot))
+        safemaniflow = PolicyFactory.create(_policy_spec(obs_sim, "safemaniflow"), obs_sim, obs_cfg)
+        safemaniflow.network.train()
+        single_obs = {k: v[:1] for k, v in self.obs_batch.items()}
+        loss = safemaniflow.compute_loss(single_obs, self.pos_batch[:1], {"paths": torch.as_tensor(obs_path[None], dtype=torch.float32)})
+        self.assertTrue(torch.isfinite(loss))
+        loss.backward()
+
+    def test_pooled_pairs_riemannian_matches_serial(self) -> None:
+        states = self.obs_batch["observation.state"][:3].numpy().astype(float)
+        labels = self.pos_batch[:3].numpy().astype(float)
+        manifold = build_manifold_for_system(self.simulator)
+        projector = TrajectoryProjector(self.simulator, ProjectionConfig.from_mapping(self.config), horizon=HORIZON)
+        serial = SafeSource(
+            self.simulator,
+            projector,
+            HORIZON,
+            seed=0,
+            source_action_scale=SURFACE_SOURCE_ACTION_SCALE,
+            source_retry_scale=SURFACE_FALLBACK_ACTION_SCALE,
+            manifold=manifold,
+        ).build_safe_paths(states, labels, 1)
+
+        with mock.patch.object(PooledPairs, "CHUNK", 2), PooledPairs(
+            self.config, HORIZON, seed=0, workers=2, use_manifold=True
+        ) as pooled:
+            with contextlib.redirect_stdout(io.StringIO()):
+                paths = pooled(states, labels, 1)
+
+        self.assertEqual(paths.shape, (3, GEODESIC_SEGMENTS + 1, HORIZON, self.simulator.n))
+        np.testing.assert_allclose(paths, serial, atol=1e-5)
+
     def test_dagger_trainer_safe_pairs_and_checkpoint_equivalence(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
-            for policy_type, expects_pairs in (("maniflow", False), ("safeflow", True), ("safemaniflow", True)):
+            cases = (
+                ("maniflow", False, True, None),
+                ("safeflow", True, False, PATH_SEGMENTS),
+                ("safemaniflow", True, False, GEODESIC_SEGMENTS),
+            )
+            for policy_type, expects_pairs, expects_samples, expected_segments in cases:
                 cfg = DaggerConfig(
                     experiment_config=self.config,
                     dataset_root=root / f"ds_{policy_type}",
@@ -796,13 +912,14 @@ class RiemannianFlowMatchingTests(unittest.TestCase):
                     trainer.setup()
                 fake_pairs = mock.MagicMock()
                 fake_pairs.__len__.return_value = 1
-                fake_pairs.paths = np.zeros((1, 11, HORIZON, 7), dtype=np.float32)
+                num_seg = GEODESIC_SEGMENTS if expected_segments is None else expected_segments
+                fake_pairs.paths = np.zeros((1, num_seg + 1, HORIZON, 7), dtype=np.float32)
                 fake_samples = mock.MagicMock()
                 fake_samples.__len__.return_value = 1
-                fake_samples.knots = np.zeros((1, 1, 21, HORIZON, 7), dtype=np.float32)
+                fake_samples.knots = np.zeros((1, 1, GEODESIC_SEGMENTS + 1, HORIZON, 7), dtype=np.float32)
                 with (
                     mock.patch("learning.flow.flow_training_preparer.SafePairs", return_value=fake_pairs) as pairs_cls,
-                    mock.patch("learning.flow.flow_training_preparer.ConditionalSamples", return_value=fake_samples),
+                    mock.patch("learning.flow.flow_training_preparer.ConditionalSamples", return_value=fake_samples) as samples_cls,
                     contextlib.redirect_stdout(io.StringIO()),
                 ):
                     trainer.policy.prepare_training_data(
@@ -810,8 +927,13 @@ class RiemannianFlowMatchingTests(unittest.TestCase):
                     )
                 if expects_pairs:
                     pairs_cls.assert_called_once()
+                    self.assertEqual(pairs_cls.call_args.kwargs["num_segments"], expected_segments)
                 else:
                     pairs_cls.assert_not_called()
+                if expects_samples:
+                    samples_cls.assert_called_once()
+                else:
+                    samples_cls.assert_not_called()
 
         ckpt = {
             "history_length": HISTORY,
@@ -945,15 +1067,25 @@ class SphereManifoldAndPolicyTests(unittest.TestCase):
             manifold_project_calls += 1
             return real_manifold_project(*args, **kwargs)
 
+        manifold_retract_calls = 0
+        real_manifold_retract = safe_only.inner_policy.manifold.retract
+
+        def spying_manifold_retract(*args, **kwargs):
+            nonlocal manifold_retract_calls
+            manifold_retract_calls += 1
+            return real_manifold_retract(*args, **kwargs)
+
         single_obs = {k: v[:1] for k, v in self.obs_batch.items()}
         with (
             mock.patch.object(safe_only.projector, "project", side_effect=recording_project),
             mock.patch.object(safe_only.inner_policy.manifold, "project", side_effect=spying_manifold_project),
+            mock.patch.object(safe_only.inner_policy.manifold, "retract", side_effect=spying_manifold_retract),
         ):
             safe_only.select_action(single_obs)
 
-        # 1 initial chunk projection + 3 ODE step projections (each step projects once inside integrate and once before the safety projection)
-        self.assertGreaterEqual(manifold_project_calls, 7)
+        # 1 initial chunk + 3 ODE x_on exact Eq. 27 projects, plus >= 3 tangent-step retractions before safety projection
+        self.assertGreaterEqual(manifold_project_calls, 4)
+        self.assertGreaterEqual(manifold_project_calls + manifold_retract_calls, 7)
         for ref in recorded_refs:
             pos_errs, tilt_errs = self.simulator.surface_errors_along(ref)
             self.assertLess(float(pos_errs.max()), 5e-3)

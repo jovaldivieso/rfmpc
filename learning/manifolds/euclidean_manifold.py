@@ -30,11 +30,23 @@ class EuclideanManifold(EmbeddedManifold):
         del q_norm, position_scale
         return v_norm
 
-    def project(self, q_norm: torch.Tensor, position_scale: torch.Tensor) -> torch.Tensor:
+    def project(
+        self, q_norm: torch.Tensor, position_scale: torch.Tensor, *, tol: float | None = None
+    ) -> torch.Tensor:
+        del position_scale, tol
+        return q_norm
+
+    def retract(self, q_norm: torch.Tensor, position_scale: torch.Tensor) -> torch.Tensor:
         del position_scale
         return q_norm
 
-    def project_positions(self, positions: np.ndarray, position_scale: torch.Tensor) -> np.ndarray:
+    def project_positions(
+        self, positions: np.ndarray, position_scale: torch.Tensor, *, tol: float | None = None
+    ) -> np.ndarray:
+        del position_scale, tol
+        return positions
+
+    def retract_positions(self, positions: np.ndarray, position_scale: torch.Tensor) -> np.ndarray:
         del position_scale
         return positions
 
@@ -49,12 +61,6 @@ class EuclideanManifold(EmbeddedManifold):
     ) -> torch.Tensor:
         del position_scale
         return torch.stack([x_0, x_1], dim=1)
-
-    def compute_geodesic_knots_along_path(
-        self, waypoints_norm: torch.Tensor, position_scale: torch.Tensor
-    ) -> torch.Tensor:
-        del position_scale
-        return waypoints_norm
 
     def evaluate_geodesic(
         self, knots: torch.Tensor, t: torch.Tensor, position_scale: torch.Tensor

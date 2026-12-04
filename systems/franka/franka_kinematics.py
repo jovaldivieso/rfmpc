@@ -47,6 +47,9 @@ BOX_QP_MAX_ITERATIONS = 30
 BOX_QP_BOUND_TOL = 1e-12
 BOX_QP_STEP_EPS = 1e-15
 BOX_QP_DUAL_TOL = 1e-10
+SE3_SMALL_ANGLE_TOL = 1e-6  # Taylor threshold for sin/cos ratios in SE(3) log and Jlog6
+SE3_ANTIPODAL_TOL = 1e-4  # angle margin below pi using Pinocchio fallback near antipodal rotations
+_AXIS_COL = {"X": 0, "Y": 1, "Z": 2}
 
 
 @functools.lru_cache(maxsize=None)
@@ -69,6 +72,89 @@ def _axis_rotation(axis: str, angle: ca.SX) -> ca.SX:
 
 def _homogeneous(placement: pin.SE3) -> ca.DM:
     return ca.DM(placement.homogeneous)
+
+
+def _skew_batch(vectors: np.ndarray) -> np.ndarray:
+    """Skew-symmetric ``3 x 3`` matrices for batched vectors ``(..., 3)``."""
+    zeros = np.zeros(vectors.shape[:-1], dtype=vectors.dtype)
+    return np.stack(
+        [
+            np.stack([zeros, -vectors[..., 2], vectors[..., 1]], axis=-1),
+            np.stack([vectors[..., 2], zeros, -vectors[..., 0]], axis=-1),
+            np.stack([-vectors[..., 1], vectors[..., 0], zeros], axis=-1),
+        ],
+        axis=-2,
+    )
+
+
+def _se3_log_and_inv_left_jacobian(r_rel: np.ndarray, p_rel: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Exact batched SE(3) logarithm ``xi = [rho, phi]`` and inverse left Jacobian ``J_l(xi)^{-1}``.
+
+    Formula (Barfoot, *State Estimation for Robotics*, Eq. 7.85-7.86 / Pinocchio ``log6`` and ``Jlog6(rel^-1)``):
+        Phi = (theta / (2 sin theta)) (R - R^T),   J_SO3^{-1} = I - 0.5 Phi + ((1 - (theta/2) cot(theta/2)) / theta^2) Phi^2,
+        rho = J_SO3^{-1} p,   J_l(xi)^{-1} = [[J_SO3^{-1}, -J_SO3^{-1} Q(xi) J_SO3^{-1}], [0, J_SO3^{-1}]].
+    Falls back to Taylor series for ``theta < SE3_SMALL_ANGLE_TOL`` and Pinocchio near ``theta = pi``.
+    Shapes: ``r_rel (H, 3, 3)``, ``p_rel (H, 3)`` -> ``(xi (H, 6), j_inv (H, 6, 6))``.
+    """
+    batch = len(r_rel)
+    trace = np.einsum("hii->h", r_rel)
+    theta = np.arccos(np.clip(0.5 * (trace - 1.0), -1.0, 1.0))
+    antipodal = theta >= np.pi - SE3_ANTIPODAL_TOL
+    small = (theta < SE3_SMALL_ANGLE_TOL) & ~antipodal
+    regular = (~small) & ~antipodal
+
+    th2 = theta * theta
+    a_log = np.where(small, 0.5 + th2 / 12.0, 0.0)
+    beta = np.where(small, 1.0 / 12.0 + th2 / 720.0, 0.0)
+    c1 = np.where(small, 1.0 / 6.0 - th2 / 120.0, 0.0)
+    c2 = np.where(small, -1.0 / 24.0 + th2 / 720.0, 0.0)
+    c3 = np.where(small, 1.0 / 120.0 - th2 / 2520.0, 0.0)
+    if np.any(regular):
+        th = theta[regular]
+        th2_r = th * th
+        th3_r = th2_r * th
+        th4_r = th2_r * th2_r
+        th5_r = th4_r * th
+        s_th, c_th = np.sin(th), np.cos(th)
+        a_log[regular] = th / (2.0 * s_th)
+        beta[regular] = (1.0 - 0.5 * th / np.tan(0.5 * th)) / th2_r
+        c1[regular] = (th - s_th) / th3_r
+        c2[regular] = (th2_r + 2.0 * c_th - 2.0) / (2.0 * th4_r)
+        c3[regular] = (2.0 * th - 3.0 * s_th + th * c_th) / (2.0 * th5_r)
+
+    phi_skew = a_log[:, None, None] * (r_rel - np.swapaxes(r_rel, -1, -2))
+    phi = np.stack([phi_skew[:, 2, 1], phi_skew[:, 0, 2], phi_skew[:, 1, 0]], axis=-1)
+    eye3 = np.broadcast_to(np.eye(3, dtype=np.float64), (batch, 3, 3))
+    phi_sq = phi_skew @ phi_skew
+    j_so3_inv = eye3 - 0.5 * phi_skew + beta[:, None, None] * phi_sq
+    rho = np.einsum("hij,hj->hi", j_so3_inv, p_rel)
+
+    rho_skew = _skew_batch(rho)
+    pr = phi_skew @ rho_skew
+    rp = rho_skew @ phi_skew
+    prp = pr @ phi_skew
+    p2r = phi_sq @ rho_skew
+    rp2 = rho_skew @ phi_sq
+    q_mat = (
+        0.5 * rho_skew
+        + c1[:, None, None] * (pr + rp + prp)
+        + c2[:, None, None] * (p2r + rp2 - 3.0 * prp)
+        + c3[:, None, None] * (pr @ phi_sq + phi_sq @ rp)
+    )
+    q_inv = -j_so3_inv @ q_mat @ j_so3_inv
+
+    xi = np.concatenate([rho, phi], axis=-1)
+    j_inv = np.zeros((batch, 6, 6), dtype=np.float64)
+    j_inv[:, :3, :3] = j_so3_inv
+    j_inv[:, :3, 3:] = q_inv
+    j_inv[:, 3:, 3:] = j_so3_inv
+
+    if np.any(antipodal):
+        for idx in np.flatnonzero(antipodal):
+            rel = pin.SE3(r_rel[idx], p_rel[idx])
+            xi[idx] = pin.log6(rel).vector
+            j_inv[idx] = np.array(pin.Jlog6(rel.inverse()), dtype=float)
+    return xi, j_inv
 
 
 def _solve_spd(matrix: np.ndarray, rhs: np.ndarray) -> np.ndarray:
@@ -218,12 +304,14 @@ class FrankaKinematics:
         q = ca.SX.sym("q", self.n)
         transform = ca.SX.eye(4)
         joint_frames: list[ca.SX] = []
+        joint_axes: list[ca.SX] = []
         for joint in range(1, model.njoints):
             axis = model.joints[joint].shortname()[-1]
             if model.joints[joint].shortname() != f"JointModelR{axis}":
                 raise ValueError(f"Joint {model.names[joint]} is not a revolute joint about a coordinate axis.")
             transform = transform @ _homogeneous(model.jointPlacements[joint]) @ _axis_rotation(axis, q[model.joints[joint].idx_q])
             joint_frames.append(transform)
+            joint_axes.append(transform[:3, _AXIS_COL[axis]])
         transform = transform @ _homogeneous(frame.placement)
         tcp_origin = transform[:3, 3]
         tcp_rotation = transform[:3, :3]
@@ -233,7 +321,12 @@ class FrankaKinematics:
             [q],
             [tcp_origin, tcp_rotation, ca.jacobian(tcp_origin, q), ca.jacobian(tcp_rotation[:, 2], q)],
         )
+        j_v = ca.horzcat(*[ca.cross(joint_axes[j], tcp_origin - joint_frames[j][:3, 3]) for j in range(self.n)])
+        j_w = ca.horzcat(*joint_axes)
+        j_local = ca.vertcat(tcp_rotation.T @ j_v, tcp_rotation.T @ j_w)
+        self._tcp_local_jac_fn = ca.Function("tcp_local_jac", [q], [tcp_origin, tcp_rotation, j_local])
         self._tcp_kin_maps: dict[int, ca.Function] = {}
+        self._tcp_local_jac_maps: dict[int, ca.Function] = {}
 
         # Bounding spheres covering the collision meshes of the moving links, fixed in the frame of their joint
         sphere_centers = [(joint_frames[joint - 1] @ ca.DM([*center, 1.0]))[:3] for joint, center, _ in spheres]
@@ -335,8 +428,29 @@ class FrankaKinematics:
         self, q: np.ndarray, target: pin.SE3
     ) -> tuple[np.ndarray, np.ndarray, float]:
         """Relative SE(3) error twist ``xi = log6(T_tcp(q)^-1 T_d)``, its Jacobian ``J (6, n)``, and position error [m]."""
-        rel, xi, pos_err, _ = self._se3_error(q, target)
+        rel, xi, pos_err = self._se3_error(q, target)[:3]
         return xi, self.compute_se3_jacobian(q, rel), pos_err
+
+    def compute_se3_errors_and_jacobians_along(
+        self, q_trajectory: np.ndarray, target: pin.SE3
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Batched ``compute_se3_error_and_jacobian`` along ``q_trajectory (H, n)``."""
+        q_traj = np.asarray(q_trajectory, dtype=float)
+        horizon = len(q_traj)
+        if horizon == 0:
+            return np.zeros((0, 6), dtype=float), np.zeros((0, 6, self.n), dtype=float), np.zeros(0, dtype=float)
+        if horizon not in self._tcp_local_jac_maps:
+            self._tcp_local_jac_maps[horizon] = self._tcp_local_jac_fn.map(horizon)
+        pos_ca, rot_ca, j_local_ca = self._tcp_local_jac_maps[horizon](q_traj.T)
+        p_tcp = np.array(pos_ca, dtype=float).T
+        r_tcp = np.array(rot_ca, dtype=float).reshape(3, horizon, 3).transpose(1, 0, 2)
+        j_local = np.array(j_local_ca, dtype=float).reshape(6, horizon, self.n).transpose(1, 0, 2)
+        r_tcp_t = r_tcp.transpose(0, 2, 1)
+        r_rel = np.einsum("hij,jk->hik", r_tcp_t, target.rotation)
+        p_rel = np.einsum("hij,hj->hi", r_tcp_t, target.translation - p_tcp)
+        distances = np.linalg.norm(p_rel, axis=-1)
+        xi, j_inv = _se3_log_and_inv_left_jacobian(r_rel, p_rel)
+        return xi, j_inv @ j_local, distances
 
     def reaches_pose(self, q: np.ndarray, position: np.ndarray, rotation: np.ndarray) -> bool:
         """True if ``q`` already achieves the target TCP ``(position, rotation)`` within ``IK_TOLERANCE``."""

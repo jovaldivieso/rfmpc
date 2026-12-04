@@ -38,10 +38,18 @@ def build_policy_variant(
         raise ValueError(
             f"Policy type '{spec.policy_type}' requires a system with an attached 'surface' model."
         )
-    manifold = ManifoldFactory.create_for_system(simulator) if variant.use_manifold else EuclideanManifold()
     params = spec.policy_params
     default_unet = UnetConfig()
     default_flow = FlowConfig()
+    manifold = (
+        ManifoldFactory.create_for_system(
+            simulator,
+            trajectory_metric=str(params.get("trajectory_metric", default_flow.trajectory_metric)),
+            sobolev_alpha=float(params.get("sobolev_alpha", default_flow.sobolev_alpha)),
+        )
+        if variant.use_manifold
+        else EuclideanManifold()
+    )
     velocity_net = FlowVelocityNet(
         position_dim=spec.position_dim,
         obs_cond_dim=spec.cond_dim,

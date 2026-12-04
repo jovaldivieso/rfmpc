@@ -9,6 +9,7 @@ from systems.dynamics.triple_integrator_base import TripleIntegratorBase
 
 GUIDANCE_DECAY = 10.0  # alpha of the guidance weight (SafeFlowMPC, Eq. 14)
 GUIDANCE_ONSET = 0.09  # beta: the weight is 1 once the goal is closer than this fraction of the start distance
+GUIDANCE_SKIP_WEIGHT = 1e-4  # closeness threshold below which guidance step < 2.5e-5 rad is omitted
 MAX_GUIDANCE_STEP = 0.25  # [rad] cap on per-knot tangent-cone guidance step norm
 
 
@@ -59,7 +60,9 @@ class PoseGuidance:
         curr_distance = float(sim.compute_goal_task_error(np.asarray(state, dtype=float)[: sim.n], goal)[2])
         if self._start_distance is None:
             self._start_distance = max(curr_distance, 1e-6)
-        errors, jacobians, distances = (np.array(values) for values in zip(*[sim.compute_goal_task_error(q, goal) for q in proposal]))
+        if float(self._closeness(curr_distance)) < GUIDANCE_SKIP_WEIGHT:
+            return proposal
+        errors, jacobians, distances = sim.compute_goal_task_errors_along(proposal, goal)
         steps = sim.compute_goal_step(errors, jacobians)
         weights = self._closeness(np.maximum(distances, curr_distance)) * np.arange(1, horizon + 1) / horizon
         q_norm = torch.as_tensor(proposal / self._scale_np, dtype=torch.float64)

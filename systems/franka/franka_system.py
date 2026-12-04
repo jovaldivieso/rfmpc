@@ -229,6 +229,14 @@ class FrankaSystem(TripleIntegratorBase):
         q_arr = np.asarray(q, dtype=float)[: self.n]
         return self.kinematics.compute_se3_error_and_jacobian(q_arr, self.decode_pose_vector(goal))
 
+    def compute_goal_task_errors_along(
+        self, q_trajectory: np.ndarray, goal: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Batched SE(3) goal errors, Jacobians, and distances along ``q_trajectory (H, n)``."""
+        return self.kinematics.compute_se3_errors_and_jacobians_along(
+            np.asarray(q_trajectory, dtype=float)[:, : self.n], self.decode_pose_vector(goal)
+        )
+
     def tcp_position(self, q: np.ndarray) -> np.ndarray:
         """The 3-D position of the TCP in configuration ``q`` (what the viewers draw)."""
         return self.tcp_placement(q).translation

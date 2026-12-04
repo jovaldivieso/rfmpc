@@ -12,8 +12,9 @@ from learning.flow.conditional_samples import ConditionalSamples, simulate_condi
 from learning.flow.pooled_conditional_samples import PooledConditionalSamples
 from learning.flow.pooled_pairs import PooledPairs
 from learning.flow.safe_pairs import SafePairs
-from learning.flow.safe_source import SafeSource, build_safe_source_metadata, resolve_safe_source_scales
+from learning.flow.safe_source import PATH_SEGMENTS, SafeSource, build_safe_source_metadata, resolve_safe_source_scales
 from learning.action_policy import PreparedTrainingData
+from learning.manifolds.discrete_geodesic_solver import GEODESIC_SEGMENTS
 from learning.manifolds.embedded_manifold import EmbeddedManifold
 from planning.projector.projection_config import ProjectionConfig
 from planning.projector.trajectory_projector import TrajectoryProjector
@@ -21,7 +22,7 @@ from systems.dynamics.triple_integrator_base import TripleIntegratorBase
 
 
 class FlowTrainingPreparer:
-    """Prepares offline safe paths (SafeFlow) and discrete geodesic knots (Riemannian Flow) before policy updates."""
+    """Prepares offline safe paths (``SafePairs``) and unshielded geodesic knots (``ConditionalSamples``)."""
 
     def __init__(
         self,
@@ -57,7 +58,7 @@ class FlowTrainingPreparer:
             dataset_size, load_slice, dataset_root, position_dim, num_workers, seed
         )
         samples = self._prepare_conditional_samples(
-            dataset_size, load_slice, dataset_root, position_dim, num_workers, seed, pairs
+            dataset_size, load_slice, dataset_root, position_dim, num_workers, seed
         )
         if pairs is None and samples is None:
             return PreparedTrainingData()
@@ -91,20 +92,26 @@ class FlowTrainingPreparer:
         if not self._use_safe_paths:
             return None
         action_scale, retry_scale = resolve_safe_source_scales(self._simulator)
+        num_segments = PATH_SEGMENTS if self._manifold.simulation_free else GEODESIC_SEGMENTS
         pairs = SafePairs(
             dataset_root,
             self._prediction_horizon,
             position_dim,
-            metadata=build_safe_source_metadata(seed, action_scale, retry_scale),
+            metadata=build_safe_source_metadata(seed, action_scale, retry_scale, manifold=self._manifold),
+            num_segments=num_segments,
         )
         started, before = time.perf_counter(), len(pairs)
         if num_workers > 1 and dataset_size - before > PooledPairs.CHUNK:
+            metric_cfg = self._manifold.metric_config()
             with PooledPairs(
                 self._planner_config,
                 self._prediction_horizon,
                 seed,
                 num_workers,
                 reuse_safe_targets=self._reuse_safe_targets,
+                use_manifold=not self._manifold.simulation_free,
+                trajectory_metric=str(metric_cfg["trajectory_metric"]),
+                sobolev_alpha=float(metric_cfg["sobolev_alpha"]),
             ) as pairs_of:
                 pairs.update(dataset_size, load_slice, pairs_of)
         else:
@@ -122,6 +129,7 @@ class FlowTrainingPreparer:
                     reuse_safe_targets=self._reuse_safe_targets,
                     source_action_scale=action_scale,
                     source_retry_scale=retry_scale,
+                    manifold=self._manifold,
                 )
             pairs.update(dataset_size, load_slice, self._safe_source.build_safe_paths)
         usable = float(np.isfinite(pairs.paths).reshape(len(pairs), -1).all(axis=1).mean())
@@ -139,38 +147,31 @@ class FlowTrainingPreparer:
         position_dim: int,
         num_workers: int,
         seed: int,
-        pairs: SafePairs | None,
     ) -> ConditionalSamples | None:
-        if self._manifold.simulation_free:
+        if self._manifold.simulation_free or self._use_safe_paths:
             return None
-        source_metadata = (
-            build_safe_source_metadata(seed, *resolve_safe_source_scales(self._simulator))
-            if pairs is not None
-            else {"seed": int(seed)}
-        )
         samples = ConditionalSamples(
             dataset_root,
             self._prediction_horizon,
             position_dim,
-            safe_paths=pairs is not None,
-            metadata={**source_metadata, **self._manifold.cache_metadata()},
+            metadata={"seed": int(seed), **self._manifold.cache_metadata()},
         )
         started, before = time.perf_counter(), len(samples)
-        paths_array = None if pairs is None else pairs.paths
         if num_workers > 1 and dataset_size - before > PooledConditionalSamples.TASK_CHUNK:
+            metric_cfg = self._manifold.metric_config()
             with PooledConditionalSamples(
                 self._planner_config,
                 seed,
                 num_workers,
-                paths=paths_array,
+                trajectory_metric=str(metric_cfg["trajectory_metric"]),
+                sobolev_alpha=float(metric_cfg["sobolev_alpha"]),
             ) as samples_of:
                 samples.update(dataset_size, load_slice, samples_of)
         else:
 
             def samples_of(states: np.ndarray, labels: np.ndarray, first_index: int) -> np.ndarray:
-                chunk_paths = None if paths_array is None else paths_array[first_index : first_index + len(states)]
                 return simulate_conditional_samples(
-                    self._manifold, self._position_scale, states, labels, chunk_paths, first_index, seed
+                    self._manifold, self._position_scale, states, labels, first_index, seed
                 )
 
             samples.update(dataset_size, load_slice, samples_of)

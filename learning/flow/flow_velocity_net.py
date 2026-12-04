@@ -4,7 +4,6 @@ from collections.abc import Sequence
 
 import torch
 from torch import nn
-from torch.nn import functional as F
 
 from learning.manifolds.embedded_manifold import EmbeddedManifold
 from learning.manifolds.euclidean_manifold import EuclideanManifold
@@ -129,9 +128,10 @@ class FlowVelocityNet(nn.Module):
         """Conditional flow-matching MSE loss along discrete geodesics on ``manifold`` (Chen & Lipman, Eq. 9-10).
 
         Geodesic knots come from ``conditional_knots (B, K + 1, H, position_dim)`` when given, else from
-        ``paths (B, S + 1, H, position_dim)`` via ``compute_geodesic_knots_along_path``, else from base samples around
-        ``anchor_q`` toward ``positions``. At flow time ``t ~ 1 - Beta(1.5, 1)``, projects the predicted velocity onto
-        ``T_{x_t} M`` and regresses against the conditional geodesic velocity in ``T_{x_t}^{cone} M``.
+        precomputed safe path knots ``paths (B, S + 1, H, position_dim)``, else from base samples around
+        ``anchor_q`` toward ``positions``. At flow time ``t ~ 1 - Beta(1.5, 1)``, evaluates the path on
+        ``manifold`` (retracting off-manifold safety projections back onto ``M`` when needed), projects the predicted
+        velocity onto ``T_{x_t} M``, and regresses against the conditional tangent velocity in ``T_{x_t}^{cone} M``.
         """
         active_manifold: EmbeddedManifold = EuclideanManifold() if manifold is None else manifold
         scale = self.position_scale.to(device=positions.device, dtype=positions.dtype)
@@ -139,17 +139,19 @@ class FlowVelocityNet(nn.Module):
         if conditional_knots is not None:
             knots = conditional_knots.to(device=positions.device) if positions.device.type != "mps" else conditional_knots
         elif paths is not None:
-            paths = paths.to(device=positions.device, dtype=positions.dtype)
-            knots = active_manifold.compute_geodesic_knots_along_path(paths / scale, scale)
+            if positions.device.type == "mps" and not active_manifold.simulation_free:
+                knots = paths.to(dtype=positions.dtype) / scale.detach().cpu()
+            else:
+                knots = paths.to(device=positions.device, dtype=positions.dtype) / scale
         else:
             q_anchor = positions[:, 0, :] if anchor_q is None else anchor_q
             x_0 = active_manifold.sample_base((q_anchor / scale).unsqueeze(1).expand_as(positions), scale)
             x_1 = active_manifold.project(positions / scale, scale)
             knots = active_manifold.compute_geodesic_knots(x_0, x_1, scale)
-        x_t, target_velocity, projector = active_manifold.evaluate_geodesic(knots, t, scale)
+        x_t, target_velocity, projector, loss_fn = active_manifold.evaluate_geodesic_and_loss_fn(knots, t, scale)
         pred_velocity = self.predict_velocity(x_t.flatten(1), obs_cond, t)
-        pred_velocity = projector(pred_velocity.view_as(x_t)).flatten(1)
-        return F.mse_loss(pred_velocity, target_velocity.flatten(1))
+        pred_velocity = projector(pred_velocity.view_as(x_t))
+        return loss_fn(pred_velocity, target_velocity)
 
     @staticmethod
     def require_one_system(obs_cond: torch.Tensor) -> None:

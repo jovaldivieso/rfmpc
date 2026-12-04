@@ -5,8 +5,12 @@ from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
+import torch
 
 from learning.flow.safe_source import SafeSource, resolve_safe_source_scales
+from learning.manifolds.euclidean_manifold import EuclideanManifold
+from learning.manifolds.manifold_factory import build_manifold_for_system
+from learning.manifolds.trajectory_metric import DEFAULT_SOBOLEV_ALPHA
 from planning.projector.projection_config import ProjectionConfig
 from planning.projector.trajectory_projector import TrajectoryProjector
 from systems.system_factory import SystemFactory
@@ -19,11 +23,20 @@ def _init_pair_worker(
     horizon: int,
     seed: int,
     reuse_safe_targets: bool = False,
+    use_manifold: bool = False,
+    trajectory_metric: str = "euclidean",
+    sobolev_alpha: float = DEFAULT_SOBOLEV_ALPHA,
 ) -> None:
     global _worker_source
+    torch.set_num_threads(1)
     simulator = SystemFactory.create(config["system"], config)
     projector = TrajectoryProjector(simulator, ProjectionConfig.from_mapping(config), horizon=horizon)
     action_scale, retry_scale = resolve_safe_source_scales(simulator)
+    manifold = (
+        build_manifold_for_system(simulator, trajectory_metric=trajectory_metric, sobolev_alpha=sobolev_alpha)
+        if use_manifold
+        else EuclideanManifold()
+    )
     _worker_source = SafeSource(
         simulator,
         projector,
@@ -32,6 +45,7 @@ def _init_pair_worker(
         reuse_safe_targets=reuse_safe_targets,
         source_action_scale=action_scale,
         source_retry_scale=retry_scale,
+        manifold=manifold,
     )
 
 
@@ -56,8 +70,19 @@ class PooledPairs:
         workers: int,
         *,
         reuse_safe_targets: bool = False,
+        use_manifold: bool = False,
+        trajectory_metric: str = "euclidean",
+        sobolev_alpha: float = DEFAULT_SOBOLEV_ALPHA,
     ) -> None:
-        self._initargs = (dict(config), int(horizon), int(seed), bool(reuse_safe_targets))
+        self._initargs = (
+            dict(config),
+            int(horizon),
+            int(seed),
+            bool(reuse_safe_targets),
+            bool(use_manifold),
+            str(trajectory_metric),
+            float(sobolev_alpha),
+        )
         self._workers = int(workers)
         self._pool: Any = None
 

@@ -23,7 +23,10 @@ from learning.flow.safe_source import (
     SURFACE_FALLBACK_ACTION_SCALE,
     SURFACE_SOURCE_ACTION_SCALE,
     SafeSource,
+    build_safe_source_metadata,
 )
+from learning.manifolds.discrete_geodesic_solver import GEODESIC_SEGMENTS
+from learning.manifolds.manifold_factory import build_manifold_for_system
 from planning.planner_solve_error import PlannerSolveError
 from planning.projector.projection import Projection
 from planning.projector.projection_config import ProjectionConfig
@@ -613,6 +616,30 @@ class SafePairsTests(unittest.TestCase):
         self.assertEqual(len(reloaded), 2)
         with self.assertRaises(ValueError):
             SafePairs(self.root, HORIZON, self.N, metadata={"seed": 8})
+
+    def test_custom_num_segments_and_manifold_metadata_isolation(self) -> None:
+        wipe_cfg = os.path.join(PROJECT_ROOT, "scripts", "config", "franka_window_wipe_config.yaml")
+        from planning.config import load_and_validate_system_config
+
+        wipe_sim = FrankaSystem(load_and_validate_system_config(wipe_cfg))
+        manifold = build_manifold_for_system(wipe_sim)
+        meta = build_safe_source_metadata(7, SURFACE_SOURCE_ACTION_SCALE, SURFACE_FALLBACK_ACTION_SCALE, manifold=manifold)
+        self.assertEqual(meta["path_construction"], "geodesic_then_safe")
+
+        pairs = SafePairs(self.root, HORIZON, self.N, metadata=meta, num_segments=GEODESIC_SEGMENTS)
+        self.assertEqual(pairs.paths.shape, (0, GEODESIC_SEGMENTS + 1, HORIZON, self.N))
+        geo_vals = np.zeros((2, GEODESIC_SEGMENTS + 1, HORIZON, self.N), dtype=np.float32)
+        pairs.update(2, self._load_of(2), lambda states, labels, first_index: geo_vals)
+        reloaded = SafePairs(self.root, HORIZON, self.N, metadata=meta, num_segments=GEODESIC_SEGMENTS)
+        self.assertEqual(reloaded.paths.shape, (2, GEODESIC_SEGMENTS + 1, HORIZON, self.N))
+        with self.assertRaises(ValueError):
+            SafePairs(
+                self.root,
+                HORIZON,
+                self.N,
+                metadata=build_safe_source_metadata(7, SURFACE_SOURCE_ACTION_SCALE, SURFACE_FALLBACK_ACTION_SCALE),
+                num_segments=PATH_SEGMENTS,
+            )
 
 
 class PooledPairsTests(unittest.TestCase):
