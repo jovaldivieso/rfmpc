@@ -30,6 +30,7 @@ from systems.rollout.rollout_termination_tracker import RolloutTerminationTracke
 from systems.system_factory import SystemFactory
 from systems.system_simulator import SystemSimulator
 from learning.config_loaders import load_execution_horizon, load_flow_config
+from learning.flow.flow_config import FlowConfig
 from learning.dagger.episode_surface_stats import EpisodeSurfaceStats, aggregate_surface_eval, compute_trajectory_surface_stats
 from learning.dagger.policy_action import apply_execution_noise, build_policy_actions
 from learning.dagger.utils import apply_config_overrides, rng_for_seed_spec, sample_initial_state
@@ -370,6 +371,7 @@ def load_policy(
     else:
         execution_horizon = int(checkpoint.get("execution_horizon", 1))  # absent: a run that executed one step per call
         num_inference_steps = int(flow_config["num_inference_steps"])
+    default_flow = FlowConfig()
     spec = PolicySpec(
         policy_type=policy_type,
         position_dim=action_dim,
@@ -382,6 +384,8 @@ def load_policy(
             "unet_dim": unet.dim,
             "unet_dim_mults": unet.dim_mults,
             "num_inference_steps": num_inference_steps,
+            "trajectory_metric": str(flow_config.get("trajectory_metric", default_flow.trajectory_metric)),
+            "sobolev_alpha": float(flow_config.get("sobolev_alpha", default_flow.sobolev_alpha)),
         },
     )
     policy = PolicyFactory.create(spec, simulator, planner_config)

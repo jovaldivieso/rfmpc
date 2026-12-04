@@ -83,6 +83,27 @@ class PoseGuidanceOnTheArmTests(unittest.TestCase):
                 ) / (2 * step)
             np.testing.assert_allclose(derivative, -jacobian, atol=1e-6, err_msg=f"orientation error of {angle} rad")
 
+    def test_batched_goal_task_errors_match_pinocchio_across_small_and_large_rotations(self) -> None:
+        rng = np.random.default_rng(19)
+        q_batch = np.vstack(
+            [
+                Q_GOAL,
+                Q_GOAL + 1e-8 * rng.standard_normal(7),
+                Q_GOAL + np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, np.pi]),
+                Q_GOAL + np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, np.pi - 1e-5]),
+                Q_GOAL + 0.35 * rng.standard_normal((6, 7)),
+            ]
+        )
+        errors, jacobians, distances = self.simulator.compute_goal_task_errors_along(q_batch, self.goal)
+        ref = [self.simulator.compute_goal_task_error(q, self.goal) for q in q_batch]
+        ref_errors = np.array([row[0] for row in ref])
+        ref_jacobians = np.array([row[1] for row in ref])
+        ref_distances = np.array([row[2] for row in ref])
+
+        np.testing.assert_allclose(errors, ref_errors, atol=1e-12)
+        np.testing.assert_allclose(jacobians, ref_jacobians, atol=1e-12)
+        np.testing.assert_allclose(distances, ref_distances, atol=1e-12)
+
     def test_close_to_the_goal_the_positions_move_toward_it_the_more_the_later_they_are(self) -> None:
         guidance = PoseGuidance(self.simulator, HORIZON)
         q = Q_GOAL + 0.03 * np.random.default_rng(0).standard_normal(7)

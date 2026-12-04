@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
 
 from learning.flow.flow_config import FlowConfig
+from learning.manifolds.trajectory_metric import METRIC_NAMES
 from learning.policy_variant import POLICY_TYPE_NAMES
 from learning.flow.unet_config import UnetConfig
 from planning.config import load_yaml_config
@@ -133,9 +135,20 @@ def load_flow_config(policy_config_path: Path | None) -> FlowConfig:
     if isinstance(history_length, bool) or not isinstance(history_length, int) or history_length < 1:
         raise ValueError("'model.flow.history_length' must be a positive integer.")
 
+    metric_raw = flow_section.get("trajectory_metric", FlowConfig.trajectory_metric)
+    if not isinstance(metric_raw, str) or metric_raw.strip().lower() not in METRIC_NAMES:
+        raise ValueError(f"'model.flow.trajectory_metric' must be one of {METRIC_NAMES}, got {metric_raw!r}.")
+    trajectory_metric = metric_raw.strip().lower()
+
+    alpha_raw = flow_section.get("sobolev_alpha", FlowConfig.sobolev_alpha)
+    if isinstance(alpha_raw, bool) or not isinstance(alpha_raw, (int, float)) or not math.isfinite(alpha_raw) or alpha_raw <= 0:
+        raise ValueError(f"'model.flow.sobolev_alpha' must be a positive finite number, got {alpha_raw!r}.")
+
     return FlowConfig(
         num_inference_steps=int(flow_section.get("num_inference_steps", 10)),
         history_length=history_length,
+        trajectory_metric=trajectory_metric,
+        sobolev_alpha=float(alpha_raw),
     )
 
 

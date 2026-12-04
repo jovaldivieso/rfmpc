@@ -343,6 +343,8 @@ def main() -> None:
             "unet_dim": unet_config.dim,
             "unet_dim_mults": tuple(unet_config.dim_mults),
             "num_inference_steps": flow_config.num_inference_steps,
+            "trajectory_metric": flow_config.trajectory_metric,
+            "sobolev_alpha": flow_config.sobolev_alpha,
         },
         checkpoint_dir=experiment_dir,
         seed=int(option("seed", 99)),

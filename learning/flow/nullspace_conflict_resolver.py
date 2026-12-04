@@ -39,7 +39,7 @@ class NullspaceConflictResolver:
        (``move < 0.015`` m, ``pos_err > 0.050`` m, and ``cos(proposal - x_on, proj - proposal) < -0.5``), add a
        hysteresis-gated exploration step of magnitude ``NULLSPACE_ESCAPE_STEP`` in the orthogonal complement of
        ``span{g_safe^M, d_opp^M}`` inside ``T_{x_on}^{cone} M`` aligned with ``compute_goal_step`` (falling back to a
-       deterministic basis candidate if collinear), and retract onto ``M`` via ``manifold.project_positions``.
+       deterministic basis candidate if collinear), and retract onto ``M`` via ``manifold.retract_positions``.
     """
 
     def __init__(
@@ -113,11 +113,14 @@ class NullspaceConflictResolver:
     def _active_safety_gradients(self, q_traj: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Compute active safety-boundary gradients ``(g_safe_raw (H, n), w_max (H,))`` at ``q_traj (H, n)``."""
         sim = self.sim
-        centers, jacobians, radii = sim.collision_spheres_along(q_traj)
+        centers, radii = sim.collision_centers_along(q_traj)
         horizon = len(q_traj)
         g_safe = np.zeros((horizon, sim.n), dtype=float)
         w_max = np.zeros(horizon, dtype=float)
 
+        has_body = False
+        w_body = np.empty(0, dtype=float)
+        n_sph = np.empty(0, dtype=float)
         if sim.surface is not None:
             d_sph, n_sph = sim.surface.compute_body_clearance_and_normal(centers)
             m_body = d_sph - radii[None, :] - sim.surface.sphere_margin
@@ -126,11 +129,13 @@ class NullspaceConflictResolver:
                 1.0 - np.maximum(m_body, 0.0) / SAFETY_ACTIVATION_MARGIN,
                 0.0,
             )
-            if np.any(w_body > 0.0):
-                j_body = np.einsum("hsd,hsdn->hsn", n_sph, jacobians)
-                g_safe += np.einsum("hs,hsn->hn", w_body, j_body)
+            has_body = bool(np.any(w_body > 0.0))
+            if has_body:
                 w_max = np.maximum(w_max, w_body.max(axis=1))
 
+        has_obs = False
+        w_obs = np.empty(0, dtype=float)
+        n_obs = np.empty(0, dtype=float)
         if sim.collision.obstacles:
             obs_pos = np.array([pos for pos, _ in sim.collision.obstacles], dtype=float)
             obs_rad = np.array([rad for _, rad in sim.collision.obstacles], dtype=float)
@@ -142,11 +147,21 @@ class NullspaceConflictResolver:
                 1.0 - np.maximum(m_obs, 0.0) / SAFETY_ACTIVATION_MARGIN,
                 0.0,
             )
-            if np.any(w_obs > 0.0):
+            has_obs = bool(np.any(w_obs > 0.0))
+            if has_obs:
                 n_obs = diff / np.maximum(dist[..., None], 1e-8)
-                j_obs = np.einsum("hsod,hsdn->hson", n_obs, jacobians)
-                g_safe += np.einsum("hso,hson->hn", w_obs, j_obs)
                 w_max = np.maximum(w_max, w_obs.max(axis=(1, 2)))
+
+        if not (has_body or has_obs):
+            return g_safe, w_max
+
+        _, jacobians, _ = sim.collision_spheres_along(q_traj)
+        if has_body:
+            j_body = np.einsum("hsd,hsdn->hsn", n_sph, jacobians)
+            g_safe += np.einsum("hs,hsn->hn", w_body, j_body)
+        if has_obs:
+            j_obs = np.einsum("hsod,hsdn->hson", n_obs, jacobians)
+            g_safe += np.einsum("hso,hson->hn", w_obs, j_obs)
 
         return g_safe, w_max
 
@@ -208,7 +223,7 @@ class NullspaceConflictResolver:
                 if esc_norm > 1e-8:
                     resolved[k] = resolved[k] + (NULLSPACE_ESCAPE_STEP / esc_norm) * esc
 
-        return self.manifold.project_positions(x_on + resolved, self._scale_t)
+        return self.manifold.retract_positions(x_on + resolved, self._scale_t)
 
     @classmethod
     def _orthonormal_conflict_basis(cls, g_safe: np.ndarray, d_opp: np.ndarray | None) -> list[np.ndarray]:

@@ -14,6 +14,7 @@ from learning.flow.flow_training_preparer import FlowTrainingPreparer
 from learning.action_policy import ActionPolicy, PreparedTrainingData, observation_features
 from learning.flow.flow_policy import CorrectionResult, FlowPolicy
 from learning.flow.nullspace_conflict_resolver import NullspaceConflictResolver
+from learning.manifolds.embedded_manifold import INFERENCE_PROJECTION_TOL
 from planning.projector.trajectory_projector import TrajectoryProjector
 
 
@@ -117,9 +118,11 @@ class SafeFlowMPCPolicy(ActionPolicy):
         state = inner.decode_state(observation_dict)
 
         def on_surface(positions: np.ndarray) -> np.ndarray:
-            return inner.manifold.project_positions(positions, inner.velocity_net.position_scale)
+            return inner.manifold.retract_positions(positions, inner.velocity_net.position_scale)
 
-        initial_chunk = on_surface(self._initial_chunk(state))
+        initial_chunk = inner.manifold.project_positions(
+            self._initial_chunk(state), inner.velocity_net.position_scale, tol=INFERENCE_PROJECTION_TOL
+        )
         resolver = self.conflict_resolver
         goal: np.ndarray | None = None
         if resolver is not None:
@@ -129,23 +132,23 @@ class SafeFlowMPCPolicy(ActionPolicy):
             resolver.begin_tick(state, goal)
 
         current_on = [initial_chunk]
-        prev_projected: list[np.ndarray | None] = [None]
+
+        def set_origin(origin: np.ndarray) -> None:
+            current_on[0] = origin
 
         def project(proposal: np.ndarray) -> CorrectionResult:
-            x_task = on_surface(inner.guide(observation_dict, proposal))
+            guided = inner.guide(observation_dict, proposal)
+            x_task = proposal if guided is proposal else on_surface(guided)
             if resolver is not None:
                 assert goal is not None
-                if prev_projected[0] is not None:
-                    current_on[0] = on_surface(prev_projected[0])
                 x_prop = resolver.resolve_proposal(current_on[0], x_task, goal)
                 projection = self.projector.project(state, x_prop)
                 resolver.record_projection(current_on[0], x_prop, projection.positions)
-                prev_projected[0] = projection.positions
             else:
                 projection = self.projector.project(state, x_task)
             return CorrectionResult(positions=projection.positions, actions=projection.actions)
 
-        result = inner.integrate(observation_dict, project, initial=initial_chunk)
+        result = inner.integrate(observation_dict, project, initial=initial_chunk, on_origin=set_origin)
         if resolver is not None:
             resolver.end_tick()
         assert result.actions is not None

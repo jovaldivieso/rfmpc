@@ -7,13 +7,18 @@ from klimits.limit_calculation import PosVelJerkLimitation
 import numpy as np
 import scipy.sparse as sp
 from scipy.optimize import linprog
+import torch
 
+from learning.manifolds.discrete_geodesic_solver import GEODESIC_SEGMENTS
+from learning.manifolds.embedded_manifold import EmbeddedManifold
+from learning.manifolds.euclidean_manifold import EuclideanManifold
 from planning.planner_solve_error import PlannerSolveError
 from planning.projector.trajectory_projector import TrajectoryProjector
 from systems.dynamics.discrete_integrator import condensed_scalar_matrices
 from systems.dynamics.triple_integrator_base import TripleIntegratorBase
 
-PATH_SEGMENTS = 10  # the projected path from the source to the target is kept at PATH_SEGMENTS + 1 flow times
+PATH_SEGMENTS = 10  # Euclidean projected chord steps between source and target
+SAFE_SOURCE_GEODESIC_BATCH = 64  # batched frame count per Riemannian projection and geodesic solve
 DEFAULT_SOURCE_ACTION_SCALE = 1.0  # full normalized safe-acceleration range for free-space systems
 SURFACE_SOURCE_ACTION_SCALE = 0.25  # narrower safe-acceleration range so surface sources stay near the manifold
 SURFACE_FALLBACK_ACTION_SCALE = 0.25  # retry multiplier on source_action_scale when initial surface projection fails
@@ -29,14 +34,23 @@ def resolve_safe_source_scales(simulator: TripleIntegratorBase) -> tuple[float, 
     return DEFAULT_SOURCE_ACTION_SCALE, None
 
 
-def build_safe_source_metadata(seed: int, source_action_scale: float, source_retry_scale: float | None) -> dict[str, Any]:
-    """Metadata key identifying ``SafePairs`` / ``ConditionalSamples`` caches produced by ``SafeSource``."""
-    return {
+def build_safe_source_metadata(
+    seed: int,
+    source_action_scale: float,
+    source_retry_scale: float | None,
+    manifold: EmbeddedManifold | None = None,
+) -> dict[str, Any]:
+    """Metadata key identifying ``SafePairs`` caches produced by ``SafeSource``."""
+    metadata: dict[str, Any] = {
         "seed": int(seed),
         "source_sampler": "klimits",
         "source_action_scale": float(source_action_scale),
         "source_retry_scale": None if source_retry_scale is None else float(source_retry_scale),
     }
+    if manifold is not None and not manifold.simulation_free:
+        metadata["path_construction"] = "geodesic_then_safe"
+        metadata.update(manifold.cache_metadata())
+    return metadata
 
 
 @functools.lru_cache(maxsize=16)
@@ -65,23 +79,15 @@ def _feasibility_lp_matrices(n: int, horizon: int, dt: float) -> sp.csc_matrix:
 
 
 class SafeSource:
-    """The safe path from a safe source to a safe target of a labeled state, for training the flow on the safe set
-    (SafeFlowMPC, Oelerich et al., 2026, Sec. II-B and Eq. 7).
+    """Safe path generator from a kinematically feasible source to a safe target for training safe flows
+    (SafeFlowMPC, Oelerich et al., ICRA 2026, Eq. 7).
 
-    The source rollout draws per-step normalized actions ``u_k in [-source_action_scale, source_action_scale]^nu`` mapped
-    through Kiemel & Kröger's analytical safe acceleration bounds ``PosVelJerkLimitation`` (ICRA 2021,
-    arXiv:2011.00563v2), guaranteeing all position, velocity, acceleration, and jerk box limits before the injected
-    projector enforces obstacles and terminal rest; the target is the label made safe by the same projector, or the label
-    itself with ``reuse_safe_targets`` when it is a safe plan from the state already. The flow learns the target flow of
-    Eq. 7, the derivative with respect to the flow time s of the projection of the straight line between the two,
-    ``P(source + s (target - source))``, kept at ``PATH_SEGMENTS + 1`` values of s and differentiated by finite
-    differences as in the authors' dataset. A point of the line that is safe already is its own projection (the limits,
-    linear dynamics and terminal rest are convex, so only obstacles or surface body penetration can make it unsafe); the
-    others are projected.
-
-    A source is drawn from the index of its frame alone, so the paths of a dataset do not depend on how they are
-    computed. A path whose source, target or a point has no safe plan (no plan within the limits that is clear of the
-    obstacles and comes to rest) is left out: the frame is not trained on.
+    In Euclidean space (``manifold.simulation_free``), computes ``P_q^{safe}((1 - s) source + s target)`` at
+    ``PATH_SEGMENTS + 1`` flow times, skipping the projector where convex box limits and obstacle/surface clearance
+    already hold. On a Riemannian manifold ``M``, solves the discrete variational geodesic ``gamma_{M^H, g}(s)`` between
+    ``pi_{M^H}(source)`` and ``pi_{M^H}(target)`` first (Chen & Lipman, ICLR 2024, Eq. 10 & 27) and applies
+    ``P_q^{safe}(gamma_{M^H, g}(s))`` on top whenever a geodesic knot fails collision, surface-body, or bounded
+    triple-integrator feasibility.
     """
 
     def __init__(
@@ -94,6 +100,7 @@ class SafeSource:
         reuse_safe_targets: bool = False,
         source_action_scale: float = DEFAULT_SOURCE_ACTION_SCALE,
         source_retry_scale: float | None = None,
+        manifold: EmbeddedManifold | None = None,
     ) -> None:
         action_scale = float(source_action_scale)
         if not 0.0 < action_scale <= 1.0:
@@ -109,6 +116,8 @@ class SafeSource:
         self._reuse_safe_targets = bool(reuse_safe_targets)
         self._source_action_scale = action_scale
         self._source_retry_scale = retry_scale
+        self._manifold: EmbeddedManifold = EuclideanManifold() if manifold is None else manifold
+        self._position_scale = torch.as_tensor(simulator.position_scale, dtype=torch.float32)
 
         n = simulator.n
         lo = np.asarray(simulator.state_lower_bounds, dtype=float)
@@ -215,11 +224,14 @@ class SafeSource:
         res = linprog(c, A_ub=a_ub, b_ub=b_ub, bounds=bounds, method="highs")
         return bool(res.success and res.fun <= _POSITION_MATCH_TOLERANCE)
 
-    def build_safe_path(self, state: np.ndarray, label: np.ndarray, index: int) -> np.ndarray | None:
-        """The projected path (PATH_SEGMENTS + 1, H, n) of the frame ``index`` at ``state`` with the expert's ``label`` (H, n),
-        from its safe source to its safe target, or None when any of its points has no safe plan."""
-        state = np.asarray(state, dtype=float)
-        label_arr = np.asarray(label, dtype=float)
+    @property
+    def num_segments(self) -> int:
+        """Number of flow segments per safe path (``PATH_SEGMENTS`` Euclidean, ``GEODESIC_SEGMENTS`` Riemannian)."""
+        return PATH_SEGMENTS if self._manifold.simulation_free else GEODESIC_SEGMENTS
+
+    def _sample_safe_endpoints(
+        self, state: np.ndarray, label: np.ndarray, index: int
+    ) -> tuple[np.ndarray, np.ndarray] | None:
         unit_samples = np.random.default_rng([self._seed, int(index)]).uniform(-1.0, 1.0, (self._horizon, self._sim.nu))
         source = self._make_safe(state, self.sample_kinematic_source(state, unit_samples, self._source_action_scale))
         if source is None and self._source_retry_scale is not None:
@@ -227,30 +239,109 @@ class SafeSource:
                 state,
                 self.sample_kinematic_source(state, unit_samples, self._source_action_scale * self._source_retry_scale),
             )
-        if self._reuse_safe_targets and self._is_feasible_safe_target(state, label_arr):
-            target: np.ndarray | None = label_arr.copy()
+        if self._reuse_safe_targets and self._is_feasible_safe_target(state, label):
+            target: np.ndarray | None = label.copy()
         else:
-            target = self._make_safe(state, label_arr)
+            target = self._make_safe(state, label)
         if source is None or target is None:
             return None
-        path = [source]
-        for segment in range(1, PATH_SEGMENTS):
-            point = source + segment / PATH_SEGMENTS * (target - source)
-            if not self._is_trajectory_within_safety_tolerance(point):
+        return source, target
+
+    def _enforce_safe_geodesic_knots(
+        self, state: np.ndarray, target: np.ndarray, geodesic_knots: np.ndarray
+    ) -> np.ndarray | None:
+        if not np.isfinite(geodesic_knots).all():
+            return None
+        path = []
+        last_idx = len(geodesic_knots) - 1
+        for knot_idx, point in enumerate(geodesic_knots):
+            if knot_idx == last_idx and np.allclose(point, target, atol=1e-7):
+                path.append(point)
+                continue
+            if not self._is_feasible_safe_target(state, point):
                 point = self._make_safe(state, point)
                 if point is None:
                     return None
             path.append(point)
-        path.append(target)
         return np.stack(path)
 
+    def build_safe_path(self, state: np.ndarray, label: np.ndarray, index: int) -> np.ndarray | None:
+        """Safe path ``(num_segments + 1, H, n)`` from safe source to safe target, or ``None`` if any knot fails."""
+        state = np.asarray(state, dtype=float)
+        label_arr = np.asarray(label, dtype=float)
+        endpoints = self._sample_safe_endpoints(state, label_arr, index)
+        if endpoints is None:
+            return None
+        source, target = endpoints
+
+        if self._manifold.simulation_free:
+            path = [source]
+            for segment in range(1, PATH_SEGMENTS):
+                point = source + segment / PATH_SEGMENTS * (target - source)
+                if not self._is_trajectory_within_safety_tolerance(point):
+                    point = self._make_safe(state, point)
+                    if point is None:
+                        return None
+                path.append(point)
+            path.append(target)
+            return np.stack(path)
+
+        scale_np = np.asarray(self._sim.position_scale, dtype=float)
+        x_0 = self._manifold.project(
+            torch.as_tensor(source / scale_np, dtype=torch.float32).unsqueeze(0),
+            self._position_scale,
+        )
+        x_1 = self._manifold.project(
+            torch.as_tensor(target / scale_np, dtype=torch.float32).unsqueeze(0),
+            self._position_scale,
+        )
+        geodesic_knots = (
+            self._manifold.compute_geodesic_knots(x_0, x_1, self._position_scale)[0]
+            .detach()
+            .cpu()
+            .numpy()
+            .astype(float)
+            * scale_np
+        )
+        return self._enforce_safe_geodesic_knots(state, target, geodesic_knots)
+
     def build_safe_paths(self, states: np.ndarray, labels: np.ndarray, first_index: int) -> np.ndarray:
-        """The paths (N, PATH_SEGMENTS + 1, H, n) of the consecutive frames from ``first_index``; NaN where a frame has none."""
-        paths = np.full((len(states), PATH_SEGMENTS + 1, self._horizon, self._sim.n), np.nan, dtype=np.float32)
+        """Safe paths ``(N, num_segments + 1, H, n)`` from ``first_index``; NaN where a frame has none."""
+        paths = np.full((len(states), self.num_segments + 1, self._horizon, self._sim.n), np.nan, dtype=np.float32)
+        if self._manifold.simulation_free:
+            for row, (state, label) in enumerate(zip(states, labels)):
+                found = self.build_safe_path(state, label, first_index + row)
+                if found is not None:
+                    paths[row] = found
+            return paths
+
+        pending: list[tuple[int, np.ndarray, np.ndarray, np.ndarray]] = []
         for row, (state, label) in enumerate(zip(states, labels)):
-            found = self.build_safe_path(state, label, first_index + row)
-            if found is not None:
-                paths[row] = found
+            state_arr = np.asarray(state, dtype=float)
+            endpoints = self._sample_safe_endpoints(state_arr, np.asarray(label, dtype=float), first_index + row)
+            if endpoints is not None:
+                source, target = endpoints
+                pending.append((row, state_arr, source, target))
+
+        scale_np = np.asarray(self._sim.position_scale, dtype=float)
+        for start in range(0, len(pending), SAFE_SOURCE_GEODESIC_BATCH):
+            chunk = pending[start : start + SAFE_SOURCE_GEODESIC_BATCH]
+            sources_b = torch.as_tensor(np.stack([item[2] for item in chunk]) / scale_np, dtype=torch.float32)
+            targets_b = torch.as_tensor(np.stack([item[3] for item in chunk]) / scale_np, dtype=torch.float32)
+            x_0 = self._manifold.project(sources_b, self._position_scale)
+            x_1 = self._manifold.project(targets_b, self._position_scale)
+            knots_b = (
+                self._manifold.compute_geodesic_knots(x_0, x_1, self._position_scale)
+                .detach()
+                .cpu()
+                .numpy()
+                .astype(float)
+                * scale_np
+            )
+            for (row, state_arr, _, target), geodesic_knots in zip(chunk, knots_b):
+                found = self._enforce_safe_geodesic_knots(state_arr, target, geodesic_knots)
+                if found is not None:
+                    paths[row] = found
         return paths
 
     def _make_safe(self, state: np.ndarray, reference: np.ndarray) -> np.ndarray | None:

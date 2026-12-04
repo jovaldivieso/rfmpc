@@ -31,10 +31,11 @@ class SafePairs:
         position_dim: int,
         *,
         metadata: Mapping[str, Any],
+        num_segments: int = PATH_SEGMENTS,
     ) -> None:
         self._path = Path(root) / PAIRS_FILE
         self._metadata = dict(metadata)
-        shape = (0, PATH_SEGMENTS + 1, horizon, position_dim)
+        shape = (0, int(num_segments) + 1, horizon, position_dim)
         self.paths = np.zeros(shape, dtype=np.float32)
         if self._path.is_file():
             with np.load(self._path) as stored:

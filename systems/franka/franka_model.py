@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 import pinocchio as pin
 import xacro
+import yaml
 from pinocchio.robot_wrapper import RobotWrapper
 from xacro import substitution_args
 
@@ -21,6 +22,7 @@ VELOCITY_LIMIT_SCALE = 0.92
 # Official franka_description, pinned as a git submodule
 FRANKA_DESCRIPTION = Path(__file__).resolve().parents[2] / "third_party" / "franka_description"
 XACRO_PATH = FRANKA_DESCRIPTION / "robots" / "fr3" / "fr3.urdf.xacro"
+DYNAMICS_PATH = FRANKA_DESCRIPTION / "robots" / "fr3" / "dynamics.yaml"
 
 # The finger joints are locked at this opening, the hand and fingers are fixed geometry
 FINGER_OPEN = 0.04
@@ -61,11 +63,28 @@ def _apply_limits(model: pin.Model) -> pin.Model:
     return model
 
 
+def _apply_armature(model: pin.Model) -> pin.Model:
+    """Populate official FR3 rotor inertia, gear ratios, and reflected armature N^2 * I_m [kg m^2]."""
+    dynamics = yaml.safe_load(DYNAMICS_PATH.read_text())
+    rotor_inertia = np.array(
+        [float(dynamics[f"joint{i}"]["dynamic"]["motor_inertia"]) for i in range(1, model.nq + 1)],
+        dtype=np.float64,
+    )
+    gear_ratios = np.array(
+        [float(dynamics[f"joint{i}"]["dynamic"]["gear_ratio"]) for i in range(1, model.nq + 1)],
+        dtype=np.float64,
+    )
+    model.rotorInertia = rotor_inertia
+    model.rotorGearRatio = gear_ratios
+    model.armature = rotor_inertia * (gear_ratios ** 2)
+    return model
+
+
 def build_model() -> pin.Model:
-    """The 7-DoF FR3 with the finger joints locked open and the limits of SafeFlowMPC (kinematics only)."""
+    """The 7-DoF FR3 with the finger joints locked open and the limits and armature of SafeFlowMPC (kinematics only)."""
     full = pin.buildModelFromXML(_urdf())
     ids, reference = _finger_locks(full)
-    return _apply_limits(pin.buildReducedModel(full, ids, reference))
+    return _apply_armature(_apply_limits(pin.buildReducedModel(full, ids, reference)))
 
 
 def build_robot() -> RobotWrapper:
@@ -78,4 +97,4 @@ def build_robot() -> RobotWrapper:
     collision = pin.buildGeomFromUrdfString(full, urdf, pin.GeometryType.COLLISION, package_dirs=pkg)
     ids, reference = _finger_locks(full)
     model, (collision, visual) = pin.buildReducedModel(full, [collision, visual], ids, reference)
-    return RobotWrapper(_apply_limits(model), collision, visual)
+    return RobotWrapper(_apply_armature(_apply_limits(model)), collision, visual)

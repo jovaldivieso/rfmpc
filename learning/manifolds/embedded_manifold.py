@@ -8,8 +8,13 @@ from typing import Any
 
 import numpy as np
 import torch
+from torch.nn import functional as F
+
+from learning.manifolds.trajectory_metric import DEFAULT_SOBOLEV_ALPHA
 
 RFM_BASE_NOISE_STD = 0.05  # normalized tangent-space noise std around current configuration (~0.11 rad/joint)
+RETRACTION_TOL = 1e-5  # Gauss-Newton inference retraction tolerance (~0.01 mm standoff) on M
+INFERENCE_PROJECTION_TOL = 1e-6  # exact Eq. 27 R-BFGS KKT tolerance at ODE inference (< 2e-6 rad, matching float32 net)
 
 
 class EmbeddedManifold(ABC):
@@ -42,8 +47,15 @@ class EmbeddedManifold(ABC):
         return self.project_tangent(q_norm, v_norm, position_scale)
 
     @abstractmethod
-    def project(self, q_norm: torch.Tensor, position_scale: torch.Tensor) -> torch.Tensor:
+    def project(
+        self, q_norm: torch.Tensor, position_scale: torch.Tensor, *, tol: float | None = None
+    ) -> torch.Tensor:
         """Closest point ``pi(q) = argmin_{y in M} ||q - y||`` of ambient normalized configurations (Eq. 27)."""
+
+    def retract(self, q_norm: torch.Tensor, position_scale: torch.Tensor) -> torch.Tensor:
+        """First-order Riemannian retraction ``R_q(v)`` onto ``M`` (``R_q(0) = q``, ``D R_q(0) = I_{T_q M}``,
+        Absil et al., 2008, Def. 4.1.1; Chen & Lipman, 2024, Sec. 3.1), defaulting to ``project``."""
+        return self.project(q_norm, position_scale)
 
     @abstractmethod
     def sample_base(
@@ -58,12 +70,6 @@ class EmbeddedManifold(ABC):
         """Discrete geodesic knots ``(B, K + 1, ...)`` on ``M`` connecting ``x_0`` to ``x_1``."""
 
     @abstractmethod
-    def compute_geodesic_knots_along_path(
-        self, waypoints_norm: torch.Tensor, position_scale: torch.Tensor
-    ) -> torch.Tensor:
-        """Discrete geodesic knots ``(B, K + 1, ...)`` on ``M`` connecting projected ``waypoints_norm (B, S + 1, ...)``."""
-
-    @abstractmethod
     def evaluate_geodesic(
         self, knots: torch.Tensor, t: torch.Tensor, position_scale: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, Callable[[torch.Tensor], torch.Tensor]]:
@@ -75,8 +81,47 @@ class EmbeddedManifold(ABC):
         """Solver-parameter metadata keyed by precomputed geodesic caches (empty for simulation-free manifolds)."""
         return {}
 
-    def project_positions(self, positions: np.ndarray, position_scale: torch.Tensor) -> np.ndarray:
+    def metric_config(self) -> dict[str, Any]:
+        """Minimal configuration reconstructing the manifold's metric at inference and inside workers."""
+        return {"trajectory_metric": "euclidean", "sobolev_alpha": DEFAULT_SOBOLEV_ALPHA}
+
+    def compute_velocity_loss(
+        self,
+        x_t: torch.Tensor,
+        pred_velocity: torch.Tensor,
+        target_velocity: torch.Tensor,
+        position_scale: torch.Tensor,
+    ) -> torch.Tensor:
+        """Mean squared tangent velocity residual loss ``(1 / D) E[||u_theta - u_t||_G^2]``."""
+        del x_t, position_scale
+        return F.mse_loss(pred_velocity, target_velocity)
+
+    def evaluate_geodesic_and_loss_fn(
+        self, knots: torch.Tensor, t: torch.Tensor, position_scale: torch.Tensor
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        Callable[[torch.Tensor], torch.Tensor],
+        Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    ]:
+        """Evaluate geodesic and return ``(x_t, target_velocity, tangent_projector, loss_fn)`` reusing metric work."""
+        x_t, target_velocity, projector = self.evaluate_geodesic(knots, t, position_scale)
+
+        def loss_fn(pred_velocity: torch.Tensor, tgt_velocity: torch.Tensor) -> torch.Tensor:
+            return self.compute_velocity_loss(x_t, pred_velocity, tgt_velocity, position_scale)
+
+        return x_t, target_velocity, projector, loss_fn
+
+    def project_positions(
+        self, positions: np.ndarray, position_scale: torch.Tensor, *, tol: float | None = None
+    ) -> np.ndarray:
         """``project`` for one chunk of physical positions ``(H, n)``."""
         scale_np = position_scale.detach().cpu().numpy()
         q_norm = torch.as_tensor(positions / scale_np, device=position_scale.device, dtype=position_scale.dtype).unsqueeze(0)
-        return (self.project(q_norm, position_scale)[0].detach().cpu().numpy() * scale_np).astype(float)
+        return (self.project(q_norm, position_scale, tol=tol)[0].detach().cpu().numpy() * scale_np).astype(float)
+
+    def retract_positions(self, positions: np.ndarray, position_scale: torch.Tensor) -> np.ndarray:
+        """``retract`` for one chunk of physical positions ``(H, n)``."""
+        scale_np = position_scale.detach().cpu().numpy()
+        q_norm = torch.as_tensor(positions / scale_np, device=position_scale.device, dtype=position_scale.dtype).unsqueeze(0)
+        return (self.retract(q_norm, position_scale)[0].detach().cpu().numpy() * scale_np).astype(float)

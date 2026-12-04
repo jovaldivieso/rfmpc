@@ -892,6 +892,8 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
                     {
                         "num_inference_steps": self.NUM_INFERENCE_STEPS,
                         "position_scale": torch.as_tensor(trainer.simulator.position_scale, dtype=torch.float32).tolist(),
+                        "trajectory_metric": FlowConfig().trajectory_metric,
+                        "sobolev_alpha": FlowConfig().sobolev_alpha,
                     },
                 )
 
@@ -991,10 +993,16 @@ class _FakePooledPairs(_FakeSafeSource):
         workers: int,
         *,
         reuse_safe_targets: bool = False,
+        use_manifold: bool = False,
+        trajectory_metric: str = "euclidean",
+        sobolev_alpha: float = 1.0,
     ) -> None:
         super().__init__(horizon, 2)
         self.workers = workers
         self.reuse_safe_targets = reuse_safe_targets
+        self.use_manifold = use_manifold
+        self.trajectory_metric = trajectory_metric
+        self.sobolev_alpha = sobolev_alpha
         _FakePooledPairs.instances.append(self)
 
     def __enter__(self) -> _FakePooledPairs:

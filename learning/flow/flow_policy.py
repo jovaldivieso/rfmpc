@@ -11,7 +11,7 @@ from torch import nn
 
 from learning.flow.flow_training_preparer import FlowTrainingPreparer
 from learning.action_policy import ActionPolicy, PreparedTrainingData, observation_features
-from learning.manifolds.embedded_manifold import EmbeddedManifold
+from learning.manifolds.embedded_manifold import INFERENCE_PROJECTION_TOL, EmbeddedManifold
 from learning.flow.flow_velocity_net import FlowVelocityNet
 from learning.flow.pose_guidance import PoseGuidance
 from planning.projector.trajectory_projector import TrajectoryProjector
@@ -85,6 +85,7 @@ class FlowPolicy(ActionPolicy):
             "flow_config": {
                 "num_inference_steps": int(self.velocity_net.num_inference_steps),
                 "position_scale": self.velocity_net.position_scale.detach().cpu().tolist(),
+                **self.manifold.metric_config(),
             },
         }
 
@@ -162,7 +163,12 @@ class FlowPolicy(ActionPolicy):
 
     @torch.no_grad()
     def integrate(
-        self, observation_dict: Mapping[str, torch.Tensor], correct: Correction, initial: np.ndarray | None = None
+        self,
+        observation_dict: Mapping[str, torch.Tensor],
+        correct: Correction,
+        initial: np.ndarray | None = None,
+        *,
+        on_origin: Callable[[np.ndarray], None] | None = None,
     ) -> CorrectionResult:
         """Euler integration of the flow for the single observation in ``observation_dict``, from the physical chunk
         ``initial (H, n)`` or a manifold base sample around the current joint positions. Each step retracts the current
@@ -184,11 +190,13 @@ class FlowPolicy(ActionPolicy):
         last_actions: np.ndarray | None = None
         for step in range(net.num_inference_steps):
             t = torch.full((1,), step * dt, device=obs_cond.device, dtype=obs_cond.dtype)
-            x_on = self.manifold.project(x, scale_t)
+            x_on = self.manifold.project(x, scale_t, tol=INFERENCE_PROJECTION_TOL)
+            if on_origin is not None:
+                on_origin((x_on[0].detach().cpu().numpy() * scale_np).astype(float))
             velocity = net.predict_velocity(x_on.flatten(1), obs_cond, t).view_as(x_on)
             # Evaluate the vector field and tangent-cone projection at pi(x) (Chen & Lipman, Eq. 27), then retract onto M.
             v_tan = self.manifold.project_tangent_cone(x_on, velocity, scale_t)
-            x_step = self.manifold.project(x_on + dt * v_tan, scale_t)
+            x_step = self.manifold.retract(x_on + dt * v_tan, scale_t)
             corrected = correct(x_step[0].detach().cpu().numpy() * scale_np)
             if isinstance(corrected, CorrectionResult):
                 last_actions = corrected.actions
@@ -204,7 +212,7 @@ class FlowPolicy(ActionPolicy):
             )
 
         def guided(proposal: np.ndarray) -> np.ndarray:
-            return self.manifold.project_positions(
+            return self.manifold.retract_positions(
                 self.guide(observation_dict, proposal), self.velocity_net.position_scale
             )
 

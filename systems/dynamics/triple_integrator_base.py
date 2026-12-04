@@ -212,6 +212,18 @@ class TripleIntegratorBase(SystemSimulator):
         the orientation error where there is one), the Jacobian ``J`` (m, n) of the error with ``e(q + dq) = e(q) - J dq``
         to first order, and the distance of the configuration to the goal position."""
 
+    def compute_goal_task_errors_along(
+        self, q_trajectory: np.ndarray, goal: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Batched ``compute_goal_task_error`` along ``q_trajectory (H, n)``: ``(errors (H, m), jacobians (H, m, n), distances (H,))``."""
+        q_arr = np.asarray(q_trajectory, dtype=float)
+        if len(q_arr) == 0:
+            raise ValueError("'q_trajectory' must contain at least one configuration.")
+        errors, jacobians, distances = (
+            np.array(values) for values in zip(*(self.compute_goal_task_error(q, goal) for q in q_arr))
+        )
+        return errors, jacobians, distances
+
     @abstractmethod
     def tcp_position(self, q: np.ndarray) -> np.ndarray:
         """The 3-D position the viewers draw for the configuration ``q``."""
