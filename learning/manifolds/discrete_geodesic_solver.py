@@ -37,6 +37,7 @@ GEODESIC_ARMIJO = 1e-4  # Armijo sufficient-decrease coefficient evaluated on ac
 GEODESIC_FEASIBILITY_FACTOR = 10.0  # allowed multiplier over PATH_PROJECTION_TOL during trial restoration
 EVAL_RESTORE_ITERS = 8  # Gauss-Newton restoration iterations when evaluating a geodesic segment at continuous t
 EVAL_RESTORE_TOL_F32 = 1e-4  # float32 restoration tolerance during evaluate_geodesic on training devices
+COUPLED_GEODESIC_BATCH = 16  # micro-batch size for temporally coupled geodesic solves (cache & memory efficiency)
 
 
 class DiscreteGeodesicSolver:
@@ -72,6 +73,11 @@ class DiscreteGeodesicSolver:
             diff = full[:, 1:] - full[:, :-1]
             return 0.5 * float(segments) * (diff * diff).sum(dim=tuple(range(1, diff.ndim)))
         return self._metric.compute_curve_energy(full, scale_64)
+
+    def _compute_work_metric(self, q_work: torch.Tensor, scale: torch.Tensor, coupled: bool) -> torch.Tensor:
+        if not coupled and self._metric.is_temporally_coupled:
+            return self._metric.compute_metric_matrix(q_work.unsqueeze(-2), scale)
+        return self._metric.compute_metric_matrix(q_work, scale)
 
     def solve_geodesic(
         self, x_0: torch.Tensor, x_1: torch.Tensor, position_scale: torch.Tensor, segments: int
@@ -111,11 +117,26 @@ class DiscreteGeodesicSolver:
         x_0_flat = to_cpu_float64(x_0).reshape(-1, *tail_shape)
         x_1_flat = to_cpu_float64(x_1).reshape(-1, *tail_shape)
         batch_flat = len(x_0_flat)
+        if coupled and batch_flat > COUPLED_GEODESIC_BATCH:
+            parts = [
+                self.solve_geodesic(
+                    x_0_flat[start : start + COUPLED_GEODESIC_BATCH],
+                    x_1_flat[start : start + COUPLED_GEODESIC_BATCH],
+                    position_scale,
+                    segments,
+                )
+                for start in range(0, batch_flat, COUPLED_GEODESIC_BATCH)
+            ]
+            return (
+                torch.cat(parts, dim=0)
+                .reshape(*orig_shape[:-1], segments + 1, n)
+                .to(dtype=x_0.dtype, device=x_0.device)
+            )
 
         g_const: torch.Tensor | None = None
         chol_const: torch.Tensor | None = None
         if not is_euc and is_const:
-            g_const = self._metric.compute_metric_matrix(x_0_flat[:1], scale_64)
+            g_const = self._compute_work_metric(x_0_flat[:1], scale_64, coupled)
             chol_const = factorize_spd_cholesky(g_const)
 
         knots = torch.empty((batch_flat, segments + 1, *tail_shape), dtype=torch.float64)
@@ -191,7 +212,7 @@ class DiscreteGeodesicSolver:
                     (grad_q,) = torch.autograd.grad(e_vec.sum(), q_req)
                 grad_cov = grad_q.detach().reshape(na, interior_k, d_dim)
                 mids = 0.5 * (full[:, :-1] + full[:, 1:])
-                g_mid = self._metric.compute_metric_matrix(mids, scale_64)
+                g_mid = self._compute_work_metric(mids, scale_64, coupled)
                 g_nodes = 0.5 * (g_mid[:, :-1] + g_mid[:, 1:])
                 g_chol = factorize_spd_cholesky(g_nodes)
                 g_inv_grad = solve_with_cholesky(g_chol, grad_cov)
@@ -499,12 +520,12 @@ class DiscreteGeodesicSolver:
 
         coupled = self._metric.is_temporally_coupled and x_t.ndim >= 3 and x_t.shape[-2] > 1
         if self._metric.is_constant:
-            g_one = self._metric.compute_metric_matrix(x_t[:1], scale)
+            g_one = self._compute_work_metric(x_t[:1], scale, coupled)
             chol_one = factorize_spd_cholesky(g_one)
             g_mat = g_one.expand(len(x_t), *g_one.shape[1:])
             g_chol = chol_one.expand(len(x_t), *chol_one.shape[1:])
         else:
-            g_mat = self._metric.compute_metric_matrix(x_t, scale)
+            g_mat = self._compute_work_metric(x_t, scale, coupled)
             g_chol = factorize_spd_cholesky(g_mat)
         j_eff = assemble_block_jacobian(j_tilde) if coupled else j_tilde
         projector_work = self._tangent_projector.build_projector(j_eff, g_mat=g_mat, g_chol=g_chol)

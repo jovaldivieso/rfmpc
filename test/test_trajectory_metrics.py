@@ -553,6 +553,89 @@ class TrajectoryMetricPropertyTests(unittest.TestCase):
                 rel_grad = float((step_dir.abs().amax(dim=(1, 2)) / chord).max())
             self.assertLess(rel_grad, GEODESIC_TOL, msg=name)
 
+    def test_uncoupled_single_step_projection_and_sample_base_across_metrics(self) -> None:
+        from learning.flow.conditional_samples import simulate_conditional_samples
+
+        torch.manual_seed(23)
+        n = self.sim.n
+        for batch in (1, 4):
+            raw_base = self.q_on_single.unsqueeze(0).expand(batch, n).clone()
+            raw_pert = torch.clamp(raw_base + 0.08 * torch.randn(batch, n, dtype=torch.float64), self.lo_norm, self.hi_norm)
+            raw_single = raw_pert.unsqueeze(1)
+            anchor_chunk = raw_pert.unsqueeze(1).expand(batch, 4, n).clone()
+            vec = torch.randn(batch, 1, n, dtype=torch.float64)
+
+            for name, manifold in self.manifolds.items():
+                proj_single = manifold.project(raw_single, self.scale)
+                self.assertEqual(proj_single.shape, (batch, 1, n), msg=name)
+                self.assertTrue(bool(torch.isfinite(proj_single).all()), msg=name)
+                h_single, j_single = manifold.compute_constraint_and_jacobian(proj_single * self.scale)
+                self.assertLess(float(h_single.abs().max()), 1e-8, msg=name)
+
+                tan_v = manifold.build_tangent_projector(proj_single, self.scale)(vec)
+                self.assertEqual(tan_v.shape, (batch, 1, n), msg=name)
+                self.assertTrue(bool(torch.isfinite(tan_v).all()), msg=name)
+                j_tan = torch.einsum("bhmn,bhn->bhm", j_single * self.scale, tan_v)
+                self.assertLess(float(j_tan.abs().max()), 1e-9, msg=name)
+
+                base = manifold.sample_base(anchor_chunk, self.scale)
+                self.assertEqual(base.shape, (batch, 4, n), msg=name)
+                self.assertTrue(bool(torch.isfinite(base).all()), msg=name)
+                h_base, _ = manifold.compute_constraint_and_jacobian(base * self.scale)
+                self.assertLess(float(h_base.abs().max()), 1e-8, msg=name)
+
+        shift = torch.tensor([0.06, -0.05, 0.04, -0.04, 0.05, -0.05, 0.04], dtype=torch.float64)
+        x_0_single = self.q_on_single.view(1, 1, n).expand(2, 1, n).clone()
+        for name, manifold in self.manifolds.items():
+            x_1_single = manifold.project(
+                torch.clamp(x_0_single + shift.view(1, 1, n), self.lo_norm, self.hi_norm), self.scale
+            )
+            knots_s = manifold.compute_geodesic_knots(x_0_single, x_1_single, self.scale)
+            self.assertEqual(knots_s.shape, (2, GEODESIC_SEGMENTS + 1, 1, n), msg=name)
+            self.assertTrue(bool(torch.isfinite(knots_s).all()), msg=name)
+            t = torch.tensor([0.25, 0.75], dtype=torch.float64)
+            x_t, v_t, proj_t = manifold.evaluate_geodesic(knots_s, t, self.scale)
+            self.assertEqual(x_t.shape, (2, 1, n), msg=name)
+            self.assertEqual(v_t.shape, (2, 1, n), msg=name)
+            self.assertEqual(proj_t(v_t).shape, (2, 1, n), msg=name)
+            self.assertTrue(bool(torch.isfinite(x_t).all() and torch.isfinite(v_t).all()), msg=name)
+
+        phys_states = np.zeros((2, self.sim.nx), dtype=np.float32)
+        phys_q = (self.q_on_single + 0.05 * shift).detach().cpu().numpy() * self.scale.numpy()
+        phys_states[:, :n] = phys_q.astype(np.float32)
+        phys_labels = (self.chunk_on * self.scale).detach().cpu().numpy().astype(np.float32)
+        sim_knots = simulate_conditional_samples(
+            self.manifolds["sobolev_mass"], self.scale.to(torch.float32), phys_states, phys_labels, 0, seed=5, trajectories_per_frame=2
+        )
+        self.assertEqual(sim_knots.shape, (2, 2, GEODESIC_SEGMENTS + 1, 4, n))
+        self.assertTrue(bool(np.isfinite(sim_knots).all()))
+
+    def test_coupled_microbatching_matches_single_item_sobolev_mass_outputs(self) -> None:
+        from learning.manifolds.discrete_geodesic_solver import COUPLED_GEODESIC_BATCH
+
+        torch.manual_seed(41)
+        manifold = self.manifolds["sobolev_mass"]
+        batch = COUPLED_GEODESIC_BATCH + 2
+        horizon = 4
+        n = self.sim.n
+        base_chunk = self.chunk_on[0].unsqueeze(0).expand(batch, horizon, n)
+        pert = torch.clamp(base_chunk + 0.04 * torch.randn(batch, horizon, n, dtype=torch.float64), self.lo_norm, self.hi_norm)
+
+        proj_batched = manifold.project(pert, self.scale)
+        proj_single = torch.cat([manifold.project(pert[i : i + 1], self.scale) for i in range(batch)], dim=0)
+        self.assertLess(float((proj_batched - proj_single).abs().max()), 1e-11)
+
+        shift = torch.tensor([0.05, -0.04, 0.04, -0.03, 0.05, -0.04, 0.03], dtype=torch.float64)
+        x_1 = manifold.project(
+            torch.clamp(proj_batched + shift.view(1, 1, n), self.lo_norm, self.hi_norm), self.scale
+        )
+        knots_batched = manifold.compute_geodesic_knots(proj_batched, x_1, self.scale)
+        knots_single = torch.cat(
+            [manifold.compute_geodesic_knots(proj_batched[i : i + 1], x_1[i : i + 1], self.scale) for i in range(batch)],
+            dim=0,
+        )
+        self.assertLess(float((knots_batched - knots_single).abs().max()), 1e-11)
+
 
 if __name__ == "__main__":
     unittest.main()

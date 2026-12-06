@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -116,7 +117,7 @@ class ConditionalSamples:
     since. Rows are NaN where geodesic computation fails (excluded from training).
     """
 
-    CHUNK = 2048  # frames processed per batch
+    CHUNK = 1024  # frames processed per logged checkpoint batch (matches 4 workers x SIMULATION_CHUNK)
 
     def __init__(
         self,
@@ -158,11 +159,15 @@ class ConditionalSamples:
         if total == known:
             return 0
         states, labels = load(known)
+        started = time.perf_counter()
         parts = []
         for start in range(0, len(states), self.CHUNK):
             stop = start + self.CHUNK
             parts.append(samples_of(states[start:stop], labels[start:stop], known + start))
-            print(f"  conditional samples: {min(stop, len(states))}/{len(states)} frames")
+            print(
+                f"  conditional samples: {min(stop, len(states))}/{len(states)} frames ({time.perf_counter() - started:.0f} s)",
+                flush=True,
+            )
         knots = np.concatenate(parts).astype(np.float32)
         self.knots = np.concatenate([self.knots, knots])
         tmp_path = self._path.with_name(f".{self._path.stem}.tmp.npz")

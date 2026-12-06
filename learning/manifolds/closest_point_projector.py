@@ -38,6 +38,7 @@ BFGS_NORM_FLOOR = 1e-36  # guards zero-norm curvature products in BFGS scaling
 BFGS_INIT_SCALE_MIN = 1e-3  # lower clamp on Oren-Luenberger initial inverse-Hessian scale
 BFGS_INIT_SCALE_MAX = 1e3  # upper clamp on Oren-Luenberger initial inverse-Hessian scale
 BFGS_HISTORY = 16  # two-loop Riemannian L-BFGS curvature memory (exact equivalence to dense BFGS for <= 16 iters)
+COUPLED_PROJECTION_BATCH = 16  # micro-batch size for temporally coupled projections (avoids L2/RAM thrashing)
 
 ConstraintEvalFn = Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
 BoundsFn = Callable[[torch.dtype, torch.device], tuple[torch.Tensor, torch.Tensor]]
@@ -70,6 +71,11 @@ class ClosestPointProjector:
 
     def _uses_coupled_chunks(self, tensor: torch.Tensor) -> bool:
         return self._metric.is_temporally_coupled and tensor.ndim >= 3 and tensor.shape[-2] > 1
+
+    def _compute_work_metric(self, q_work: torch.Tensor, scale: torch.Tensor, coupled: bool) -> torch.Tensor:
+        if not coupled and self._metric.is_temporally_coupled:
+            return self._metric.compute_metric_matrix(q_work.unsqueeze(-2), scale)
+        return self._metric.compute_metric_matrix(q_work, scale)
 
     def _restore_metric(
         self,
@@ -105,7 +111,7 @@ class ClosestPointProjector:
         g_const: torch.Tensor | None = None
         chol_const: torch.Tensor | None = None
         if fixed_g_mat is None and self._metric.is_constant:
-            g_const = self._metric.compute_metric_matrix(y_work[:1], scale)
+            g_const = self._compute_work_metric(y_work[:1], scale, coupled)
             chol_const = factorize_spd_cholesky(g_const)
         elif fixed_g_mat is not None and fixed_g_chol is None:
             fixed_g_chol = factorize_spd_cholesky(fixed_g_mat)
@@ -136,7 +142,7 @@ class ClosestPointProjector:
                 g_a = g_const.expand(n_act, d_dim, d_dim)
                 g_chol_a = chol_const.expand(n_act, d_dim, d_dim)
             else:
-                g_a = self._metric.compute_metric_matrix(y_a_raw, scale)
+                g_a = self._compute_work_metric(y_a_raw, scale, coupled)
                 g_chol_a = factorize_spd_cholesky(g_a)
             j_a_blk = j_tilde[active] if coupled else None
             blocked = held_d[active].clone() if held_d is not None else torch.zeros_like(y_a, dtype=torch.bool)
@@ -363,6 +369,19 @@ class ClosestPointProjector:
 
         work_shape = (-1, horizon, n) if coupled else (-1, n)
         x_work = x.reshape(work_shape)
+        if coupled and len(x_work) > COUPLED_PROJECTION_BATCH:
+            ys: list[torch.Tensor] = []
+            js: list[torch.Tensor] = []
+            for start in range(0, len(x_work), COUPLED_PROJECTION_BATCH):
+                y_part, j_part = self._project_closest_point_metric(
+                    x_work[start : start + COUPLED_PROJECTION_BATCH], scale, tol
+                )
+                ys.append(y_part)
+                js.append(j_part)
+            return (
+                torch.cat(ys, dim=0).view(orig_shape),
+                torch.cat(js, dim=0).view(*orig_shape[:-1], self.constraint_dim, n),
+            )
         total_rows = len(x_work)
         x_all_flat = x_work.reshape(total_rows, d_dim)
 
@@ -380,10 +399,10 @@ class ClosestPointProjector:
         x_flat = x_solve.reshape(m_rows, d_dim)
 
         if self._metric.is_constant:
-            g_x = self._metric.compute_metric_matrix(x_solve[:1], scale).expand(m_rows, d_dim, d_dim)
+            g_x = self._compute_work_metric(x_solve[:1], scale, coupled).expand(m_rows, d_dim, d_dim)
             g_x_chol = factorize_spd_cholesky(g_x[:1]).expand(m_rows, d_dim, d_dim)
         else:
-            g_x = self._metric.compute_metric_matrix(x_solve, scale)
+            g_x = self._compute_work_metric(x_solve, scale, coupled)
             g_x_chol = factorize_spd_cholesky(g_x)
 
         x_clamped = torch.clamp(x_solve, lo, hi)

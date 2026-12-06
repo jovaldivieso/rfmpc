@@ -23,6 +23,7 @@ from learning.manifolds.trajectory_metric import TrajectoryMetric
 from systems.manifolds.surface_model import SurfaceModel
 
 NUMPY_SURFACE_EVAL_MAX_POINTS = 64  # small no-grad CPU batches run faster in NumPy with zero numeric difference
+COUPLED_TANGENT_BATCH = 16  # micro-batch size for coupled metric tangent projections in sample_base
 
 
 class SurfaceConstraintManifold(EmbeddedManifold):
@@ -138,7 +139,8 @@ class SurfaceConstraintManifold(EmbeddedManifold):
                 return j_tilde, None
             coupled = self.metric.is_temporally_coupled and q_norm.ndim >= 2 and q_norm.shape[-2] > 1
             j_eff = assemble_block_jacobian(j_tilde) if coupled else j_tilde
-            g_mat = self.metric.compute_metric_matrix(q_norm, scale)
+            metric_input = q_norm.unsqueeze(-2) if (not coupled and self.metric.is_temporally_coupled) else q_norm
+            g_mat = self.metric.compute_metric_matrix(metric_input, scale)
             return j_eff, g_mat
 
     def build_tangent_projector(
@@ -184,6 +186,23 @@ class SurfaceConstraintManifold(EmbeddedManifold):
             )
             return y.to(q_norm.dtype).to(q_norm.device)
 
+    def _project_tangent_batched(
+        self, base: torch.Tensor, vec: torch.Tensor, position_scale: torch.Tensor
+    ) -> torch.Tensor:
+        if self.metric.is_temporally_coupled and base.ndim >= 3 and base.shape[0] > COUPLED_TANGENT_BATCH:
+            return torch.cat(
+                [
+                    self.project_tangent(
+                        base[start : start + COUPLED_TANGENT_BATCH],
+                        vec[start : start + COUPLED_TANGENT_BATCH],
+                        position_scale,
+                    )
+                    for start in range(0, base.shape[0], COUPLED_TANGENT_BATCH)
+                ],
+                dim=0,
+            )
+        return self.project_tangent(base, vec, position_scale)
+
     def sample_base(
         self, anchor_norm: torch.Tensor, position_scale: torch.Tensor, noise_std: float = RFM_BASE_NOISE_STD
     ) -> torch.Tensor:
@@ -196,13 +215,13 @@ class SurfaceConstraintManifold(EmbeddedManifold):
                     eps = torch.randn_like(anchor_norm) * noise_std
                     proj_base = on_manifold.expand_as(anchor_norm) if self.metric.is_temporally_coupled else on_manifold
                     return self.project(
-                        on_manifold + self.build_tangent_projector(proj_base, position_scale)(eps),
+                        on_manifold + self._project_tangent_batched(proj_base, eps, position_scale),
                         position_scale,
                     )
             on_manifold = self.project(anchor_norm, position_scale)
             eps = torch.randn_like(on_manifold) * noise_std
             return self.project(
-                on_manifold + self.build_tangent_projector(on_manifold, position_scale)(eps),
+                on_manifold + self._project_tangent_batched(on_manifold, eps, position_scale),
                 position_scale,
             )
 

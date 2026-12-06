@@ -147,7 +147,8 @@ class TrajectoryMetric(ABC):
         segments = knots.shape[1] - 1
         diff = knots[:, 1:] - knots[:, :-1]
         mids = 0.5 * (knots[:, 1:] + knots[:, :-1])
-        g_mids = self.compute_metric_matrix(mids, position_scale)
+        mids_for_metric = mids.unsqueeze(-2) if (self.is_temporally_coupled and knots.ndim < 4) else mids
+        g_mids = self.compute_metric_matrix(mids_for_metric, position_scale)
         if self.is_temporally_coupled and knots.ndim >= 4:
             diff_flat = diff.reshape(knots.shape[0], segments, -1)
             return 0.5 * float(segments) * torch.einsum("bki,bkij,bkj->b", diff_flat, g_mids, diff_flat)
