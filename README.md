@@ -7,13 +7,19 @@ The system is the 7-joint FR3 arm (the gripper is fixed geometry), modelled as a
 ## Setup (macOS)
 
 ```bash
-git clone --recurse-submodules <repo-url>   # or: git submodule update --init
+git clone <repo-url>
+git submodule update --init third_party/franka_description
+git submodule update --init --depth 1 --no-checkout third_party/mujoco_menagerie
+git -C third_party/mujoco_menagerie sparse-checkout init --cone
+git -C third_party/mujoco_menagerie sparse-checkout set franka_fr3 franka_emika_panda
+git -C third_party/mujoco_menagerie checkout
+
 python3.13 -m venv venv                     # OMPL's wheels do not support Python 3.14 yet
 venv/bin/pip install -r requirements.txt
-venv/bin/python -c "import pinocchio, ompl; print(pinocchio.__version__)"
+venv/bin/python -c "import pinocchio, ompl, mujoco; print(pinocchio.__version__, mujoco.__version__)"
 ```
 
-Pinocchio (the `pin` wheel, with `eigenpy` and `coal`) and OMPL both come from PyPI, so nothing is needed from Homebrew. All commands below run from the repo root.
+Pinocchio (the `pin` wheel, with `eigenpy` and `coal`), OMPL, and MuJoCo all come from PyPI, so nothing is needed from Homebrew. Using `--no-checkout` with `sparse-checkout` on `third_party/mujoco_menagerie` downloads and checks out only the Franka FR3 and hand assets instead of the full multi-robot menagerie. All commands below run from the repo root.
 
 [acados](https://docs.acados.org/), the solver of the safety projection, is the submodule `third_party/acados`, pinned to the commit the results were produced with. It is built in place (its own `.gitignore` covers the build outputs) and its Python interface is installed into the venv:
 
@@ -131,7 +137,8 @@ rfmpc/
 ├── test/                               # Unit tests only
 └── third_party/
     ├── acados                          # Submodule (built in place, see Setup)
-    └── franka_description              # Submodule
+    ├── franka_description              # Submodule
+    └── mujoco_menagerie                # Submodule (sparse checkout: franka_fr3, franka_emika_panda; see Setup)
 ```
 
 Policy types (`model.policy_type` in a `learning/config/` policy config): `flow` (conditional flow-matching policy of the chunk of joint positions, executed by the tracking of the plant's limits alone) and `safeflow` (`flow` wrapped in the CasADi trajectory-safety projection at inference, SafeFlowMPC, Oelerich et al., 2026). They share the same weights, so a `flow`-trained checkpoint can be evaluated as either with `evaluate_policy`; a DAgger run evaluates the policy type it trains.
