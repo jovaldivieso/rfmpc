@@ -28,6 +28,11 @@ class EmbeddedManifold(ABC):
     def simulation_free(self) -> bool:
         """Whether geodesics evaluate in closed form (Euclidean space), else discrete geodesics are solved on ``M``."""
 
+    @property
+    def includes_obstacles(self) -> bool:
+        """Whether this manifold also embeds static obstacle and arm-body clearance constraints."""
+        return False
+
     @abstractmethod
     def build_tangent_projector(
         self, q_norm: torch.Tensor, position_scale: torch.Tensor

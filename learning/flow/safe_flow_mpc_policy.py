@@ -84,7 +84,11 @@ class SafeFlowMPCPolicy(ActionPolicy):
         )
 
     def checkpoint_metadata(self) -> dict[str, Any]:
-        return self.inner_policy.checkpoint_metadata()
+        meta = dict(self.inner_policy.checkpoint_metadata())
+        flow_meta = dict(meta.get("flow_config", {}))
+        flow_meta["use_conflict_resolver"] = self.conflict_resolver is not None
+        meta["flow_config"] = flow_meta
+        return meta
 
     def checkpoint_architecture_metadata(self) -> dict[str, Any]:
         return self.inner_policy.checkpoint_architecture_metadata()

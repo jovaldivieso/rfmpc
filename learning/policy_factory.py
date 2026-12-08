@@ -20,6 +20,7 @@ from learning.flow.pose_guidance import PoseGuidance
 from learning.flow.safe_flow_mpc_policy import SafeFlowMPCPolicy
 from learning.policy_variant import POLICY_VARIANTS, PolicyVariant
 from planning.projector.projection_config import ProjectionConfig
+from planning.projector.surface_trajectory_projector import SurfaceTrajectoryProjector
 from planning.projector.trajectory_projector import TrajectoryProjector
 from systems.dynamics.triple_integrator_base import TripleIntegratorBase
 
@@ -34,7 +35,7 @@ def build_policy_variant(
 ) -> ActionPolicy:
     """Build any ``(manifold x safety_filter)`` flow policy combination from one shared construction path."""
     proj_cfg = ProjectionConfig.from_mapping(planner_config)
-    if variant.use_manifold and simulator.surface is None:
+    if (variant.use_manifold or variant.use_surface_projector) and simulator.surface is None:
         raise ValueError(
             f"Policy type '{spec.policy_type}' requires a system with an attached 'surface' model."
         )
@@ -46,6 +47,7 @@ def build_policy_variant(
             simulator,
             trajectory_metric=str(params.get("trajectory_metric", default_flow.trajectory_metric)),
             sobolev_alpha=float(params.get("sobolev_alpha", default_flow.sobolev_alpha)),
+            include_obstacles=variant.use_obstacle_manifold,
         )
         if variant.use_manifold
         else EuclideanManifold()
@@ -68,15 +70,23 @@ def build_policy_variant(
         position_scale=torch.as_tensor(spec.position_scale, dtype=torch.float32),
         use_safe_paths=variant.use_safety_filter,
         reuse_safe_targets=reuse_safe_targets,
+        use_surface_projector=variant.use_surface_projector,
     )
-    guidance = PoseGuidance(
-        simulator,
-        spec.prediction_horizon,
-        manifold=manifold,
-        position_scale=velocity_net.position_scale,
+    use_guidance = bool(params.get("use_guidance", default_flow.use_guidance))
+    use_conflict_resolver = bool(params.get("use_conflict_resolver", default_flow.use_conflict_resolver))
+    guidance = (
+        PoseGuidance(
+            simulator,
+            spec.prediction_horizon,
+            manifold=manifold,
+            position_scale=velocity_net.position_scale,
+        )
+        if use_guidance
+        else None
     )
     if variant.use_safety_filter:
-        projector = TrajectoryProjector(
+        projector_cls = SurfaceTrajectoryProjector if variant.use_surface_projector else TrajectoryProjector
+        projector = projector_cls(
             simulator,
             proj_cfg,
             horizon=spec.prediction_horizon,
@@ -90,7 +100,11 @@ def build_policy_variant(
             history_length=spec.history_length,
             execution_horizon=spec.execution_horizon,
         )
-        conflict_resolver = NullspaceConflictResolver(simulator, manifold, velocity_net.position_scale)
+        conflict_resolver = (
+            NullspaceConflictResolver(simulator, manifold, velocity_net.position_scale)
+            if use_conflict_resolver
+            else None
+        )
         return SafeFlowMPCPolicy(
             inner,
             projector,

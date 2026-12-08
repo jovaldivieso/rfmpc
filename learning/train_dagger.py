@@ -345,6 +345,8 @@ def main() -> None:
             "num_inference_steps": flow_config.num_inference_steps,
             "trajectory_metric": flow_config.trajectory_metric,
             "sobolev_alpha": flow_config.sobolev_alpha,
+            "use_guidance": flow_config.use_guidance,
+            "use_conflict_resolver": flow_config.use_conflict_resolver,
         },
         checkpoint_dir=experiment_dir,
         seed=int(option("seed", 99)),

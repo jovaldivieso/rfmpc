@@ -887,15 +887,16 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
                     ["observation.environment_state", "observation.state", "observation.history"],
                 )
                 self.assertEqual(checkpoint["policy_type"], policy_type)
-                self.assertEqual(
-                    checkpoint["flow_config"],
-                    {
-                        "num_inference_steps": self.NUM_INFERENCE_STEPS,
-                        "position_scale": torch.as_tensor(trainer.simulator.position_scale, dtype=torch.float32).tolist(),
-                        "trajectory_metric": FlowConfig().trajectory_metric,
-                        "sobolev_alpha": FlowConfig().sobolev_alpha,
-                    },
-                )
+                expected_flow_config = {
+                    "num_inference_steps": self.NUM_INFERENCE_STEPS,
+                    "position_scale": torch.as_tensor(trainer.simulator.position_scale, dtype=torch.float32).tolist(),
+                    "use_guidance": FlowConfig().use_guidance,
+                    "trajectory_metric": FlowConfig().trajectory_metric,
+                    "sobolev_alpha": FlowConfig().sobolev_alpha,
+                }
+                if policy_type == "safeflow":
+                    expected_flow_config["use_conflict_resolver"] = FlowConfig().use_conflict_resolver
+                self.assertEqual(checkpoint["flow_config"], expected_flow_config)
 
                 # 'flow' and 'safeflow' checkpoints are interchangeable: a bare FlowPolicy rebuilt
                 # from the checkpoint's own metadata loads either one natively via policy.network.
@@ -996,6 +997,8 @@ class _FakePooledPairs(_FakeSafeSource):
         use_manifold: bool = False,
         trajectory_metric: str = "euclidean",
         sobolev_alpha: float = 1.0,
+        use_surface_projector: bool = False,
+        use_obstacle_manifold: bool = False,
     ) -> None:
         super().__init__(horizon, 2)
         self.workers = workers
@@ -1003,6 +1006,8 @@ class _FakePooledPairs(_FakeSafeSource):
         self.use_manifold = use_manifold
         self.trajectory_metric = trajectory_metric
         self.sobolev_alpha = sobolev_alpha
+        self.use_surface_projector = use_surface_projector
+        self.use_obstacle_manifold = use_obstacle_manifold
         _FakePooledPairs.instances.append(self)
 
     def __enter__(self) -> _FakePooledPairs:

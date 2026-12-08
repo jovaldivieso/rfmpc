@@ -17,6 +17,7 @@ from learning.action_policy import PreparedTrainingData
 from learning.manifolds.discrete_geodesic_solver import GEODESIC_SEGMENTS
 from learning.manifolds.embedded_manifold import EmbeddedManifold
 from planning.projector.projection_config import ProjectionConfig
+from planning.projector.surface_trajectory_projector import SurfaceTrajectoryProjector
 from planning.projector.trajectory_projector import TrajectoryProjector
 from systems.dynamics.triple_integrator_base import TripleIntegratorBase
 
@@ -34,6 +35,7 @@ class FlowTrainingPreparer:
         position_scale: torch.Tensor,
         use_safe_paths: bool,
         reuse_safe_targets: bool,
+        use_surface_projector: bool = False,
     ) -> None:
         self._simulator = simulator
         self._planner_config = dict(planner_config)
@@ -42,6 +44,7 @@ class FlowTrainingPreparer:
         self._position_scale = position_scale.detach().cpu().to(torch.float32)
         self._use_safe_paths = bool(use_safe_paths)
         self._reuse_safe_targets = bool(reuse_safe_targets)
+        self._use_surface_projector = bool(use_surface_projector)
         self._safe_source: SafeSource | None = None
 
     def prepare_training_data(
@@ -97,7 +100,13 @@ class FlowTrainingPreparer:
             dataset_root,
             self._prediction_horizon,
             position_dim,
-            metadata=build_safe_source_metadata(seed, action_scale, retry_scale, manifold=self._manifold),
+            metadata=build_safe_source_metadata(
+                seed,
+                action_scale,
+                retry_scale,
+                manifold=self._manifold,
+                use_surface_projector=self._use_surface_projector,
+            ),
             num_segments=num_segments,
         )
         started, before = time.perf_counter(), len(pairs)
@@ -112,11 +121,14 @@ class FlowTrainingPreparer:
                 use_manifold=not self._manifold.simulation_free,
                 trajectory_metric=str(metric_cfg["trajectory_metric"]),
                 sobolev_alpha=float(metric_cfg["sobolev_alpha"]),
+                use_surface_projector=self._use_surface_projector,
+                use_obstacle_manifold=self._manifold.includes_obstacles,
             ) as pairs_of:
                 pairs.update(dataset_size, load_slice, pairs_of)
         else:
             if self._safe_source is None:
-                projector = TrajectoryProjector(
+                projector_cls = SurfaceTrajectoryProjector if self._use_surface_projector else TrajectoryProjector
+                projector = projector_cls(
                     self._simulator,
                     ProjectionConfig.from_mapping(self._planner_config),
                     horizon=self._prediction_horizon,
@@ -165,6 +177,7 @@ class FlowTrainingPreparer:
                 num_workers,
                 trajectory_metric=str(metric_cfg["trajectory_metric"]),
                 sobolev_alpha=float(metric_cfg["sobolev_alpha"]),
+                use_obstacle_manifold=self._manifold.includes_obstacles,
             ) as samples_of:
                 samples.update(dataset_size, load_slice, samples_of)
         else:

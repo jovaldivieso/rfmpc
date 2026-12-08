@@ -14,3 +14,5 @@ class FlowConfig:
     history_length: int = 10
     trajectory_metric: str = "euclidean"
     sobolev_alpha: float = DEFAULT_SOBOLEV_ALPHA
+    use_guidance: bool = True
+    use_conflict_resolver: bool = True

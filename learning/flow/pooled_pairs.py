@@ -12,6 +12,7 @@ from learning.manifolds.euclidean_manifold import EuclideanManifold
 from learning.manifolds.manifold_factory import build_manifold_for_system
 from learning.manifolds.trajectory_metric import DEFAULT_SOBOLEV_ALPHA
 from planning.projector.projection_config import ProjectionConfig
+from planning.projector.surface_trajectory_projector import SurfaceTrajectoryProjector
 from planning.projector.trajectory_projector import TrajectoryProjector
 from systems.system_factory import SystemFactory
 
@@ -26,14 +27,22 @@ def _init_pair_worker(
     use_manifold: bool = False,
     trajectory_metric: str = "euclidean",
     sobolev_alpha: float = DEFAULT_SOBOLEV_ALPHA,
+    use_surface_projector: bool = False,
+    use_obstacle_manifold: bool = False,
 ) -> None:
     global _worker_source
     torch.set_num_threads(1)
     simulator = SystemFactory.create(config["system"], config)
-    projector = TrajectoryProjector(simulator, ProjectionConfig.from_mapping(config), horizon=horizon)
+    projector_cls = SurfaceTrajectoryProjector if use_surface_projector else TrajectoryProjector
+    projector = projector_cls(simulator, ProjectionConfig.from_mapping(config), horizon=horizon)
     action_scale, retry_scale = resolve_safe_source_scales(simulator)
     manifold = (
-        build_manifold_for_system(simulator, trajectory_metric=trajectory_metric, sobolev_alpha=sobolev_alpha)
+        build_manifold_for_system(
+            simulator,
+            trajectory_metric=trajectory_metric,
+            sobolev_alpha=sobolev_alpha,
+            include_obstacles=use_obstacle_manifold,
+        )
         if use_manifold
         else EuclideanManifold()
     )
@@ -73,6 +82,8 @@ class PooledPairs:
         use_manifold: bool = False,
         trajectory_metric: str = "euclidean",
         sobolev_alpha: float = DEFAULT_SOBOLEV_ALPHA,
+        use_surface_projector: bool = False,
+        use_obstacle_manifold: bool = False,
     ) -> None:
         self._initargs = (
             dict(config),
@@ -82,6 +93,8 @@ class PooledPairs:
             bool(use_manifold),
             str(trajectory_metric),
             float(sobolev_alpha),
+            bool(use_surface_projector),
+            bool(use_obstacle_manifold),
         )
         self._workers = int(workers)
         self._pool: Any = None

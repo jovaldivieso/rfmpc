@@ -38,6 +38,7 @@ from learning.data_utils import build_dataset_features
 from learning.action_policy import ActionPolicy
 from learning.policy_factory import PolicyFactory
 from learning.policy_spec import PolicySpec
+from learning.policy_variant import POLICY_TYPE_NAMES
 from learning.flow.unet_config import UnetConfig
 from planning.planner import Planner
 from planning.planner_factory import PlannerFactory
@@ -57,12 +58,12 @@ def resolve_checkpoint_observation_dimensions(
 
     # All flow-based policy variants share identical TemporalUnet weights and non-persistent buffers, so a checkpoint
     # trained under any of them can be evaluated as another.
-    _ALL_FLOW_TYPES = {"flow", "maniflow", "safeflow", "safemaniflow"}
-    _POLICY_TYPE_EQUIVALENCE = {name: _ALL_FLOW_TYPES for name in _ALL_FLOW_TYPES}
+    all_flow_types = set(POLICY_TYPE_NAMES)
+    policy_type_equivalence = {name: all_flow_types for name in all_flow_types}
     checkpoint_policy_type = checkpoint.get("policy_type")
     if checkpoint_policy_type is not None:
         checkpoint_type_normalized = str(checkpoint_policy_type).lower()
-        compatible_types = _POLICY_TYPE_EQUIVALENCE.get(checkpoint_type_normalized, {checkpoint_type_normalized})
+        compatible_types = policy_type_equivalence.get(checkpoint_type_normalized, {checkpoint_type_normalized})
         if requested_policy_type not in compatible_types:
             raise ValueError(
                 f"Checkpoint was trained as '{checkpoint_policy_type}', but evaluation requested "
@@ -365,13 +366,18 @@ def load_policy(
     )
     flow_config = checkpoint["flow_config"]
     policy_config_path = _resolve_policy_config_path(model_dir, policy_config)
+    default_flow = FlowConfig()
     if policy_config_path is not None:
         execution_horizon = load_execution_horizon(policy_config_path, prediction_horizon)
-        num_inference_steps = load_flow_config(policy_config_path).num_inference_steps
+        resolved_flow_cfg = load_flow_config(policy_config_path)
+        num_inference_steps = resolved_flow_cfg.num_inference_steps
+        use_guidance = resolved_flow_cfg.use_guidance
+        use_conflict_resolver = resolved_flow_cfg.use_conflict_resolver
     else:
         execution_horizon = int(checkpoint.get("execution_horizon", 1))  # absent: a run that executed one step per call
         num_inference_steps = int(flow_config["num_inference_steps"])
-    default_flow = FlowConfig()
+        use_guidance = bool(flow_config.get("use_guidance", default_flow.use_guidance))
+        use_conflict_resolver = bool(flow_config.get("use_conflict_resolver", default_flow.use_conflict_resolver))
     spec = PolicySpec(
         policy_type=policy_type,
         position_dim=action_dim,
@@ -386,6 +392,8 @@ def load_policy(
             "num_inference_steps": num_inference_steps,
             "trajectory_metric": str(flow_config.get("trajectory_metric", default_flow.trajectory_metric)),
             "sobolev_alpha": float(flow_config.get("sobolev_alpha", default_flow.sobolev_alpha)),
+            "use_guidance": use_guidance,
+            "use_conflict_resolver": use_conflict_resolver,
         },
     )
     policy = PolicyFactory.create(spec, simulator, planner_config)

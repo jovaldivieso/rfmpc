@@ -167,8 +167,12 @@ class LoadModelSectionTests(unittest.TestCase):
             ("maniflow", "maniflow"),
             ("safeflow", "safeflow"),
             ("safemaniflow", "safemaniflow"),
+            ("surfacesafeflow", "surfacesafeflow"),
+            ("obstaclesafemaniflow", "obstaclesafemaniflow"),
             (' " SafeFlow " ', "safeflow"),
             (' " SafeManiFlow " ', "safemaniflow"),
+            (' " SurfaceSafeFlow " ', "surfacesafeflow"),
+            (' " ObstacleSafeManiFlow " ', "obstaclesafemaniflow"),
         ):
             with self.subTest(raw=raw):
                 self.assertEqual(load_policy_type(self._write(f"policy_type: {raw}")), expected)
@@ -184,6 +188,17 @@ class LoadModelSectionTests(unittest.TestCase):
         self.assertEqual(load_flow_config(path), FlowConfig(num_inference_steps=5))
         self.assertEqual(load_flow_config(None), FlowConfig())
 
+    def test_the_guidance_and_conflict_resolver_flags_default_true_and_validate_booleans(self) -> None:
+        defaults = load_flow_config(None)
+        self.assertTrue(defaults.use_guidance)
+        self.assertTrue(defaults.use_conflict_resolver)
+        off = load_flow_config(self._write("flow:", "  use_guidance: false", "  use_conflict_resolver: false"))
+        self.assertFalse(off.use_guidance)
+        self.assertFalse(off.use_conflict_resolver)
+        for key in ("use_guidance", "use_conflict_resolver"):
+            for bad in ("1", "0", '"yes"', "[]"):
+                with self.subTest(key=key, bad=bad), self.assertRaises(ValueError):
+                    load_flow_config(self._write("flow:", f"  {key}: {bad}"))
     def test_the_history_length_is_read_and_defaults_to_ten(self) -> None:
         self.assertEqual(FlowConfig().history_length, 10)
         self.assertEqual(load_flow_config(None).history_length, 10)
@@ -226,6 +241,8 @@ class ShippedPolicyConfigTests(unittest.TestCase):
             ("franka_maniflow_config.yaml", "maniflow"),
             ("franka_safeflow_config.yaml", "safeflow"),
             ("franka_safemaniflow_config.yaml", "safemaniflow"),
+            ("franka_surfacesafeflow_config.yaml", "surfacesafeflow"),
+            ("franka_obstaclesafemaniflow_config.yaml", "obstaclesafemaniflow"),
             ("triple_integrator_flow_config.yaml", "flow"),
             ("triple_integrator_safeflow_config.yaml", "safeflow"),
         ):

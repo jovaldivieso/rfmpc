@@ -59,6 +59,18 @@ class SurfaceTrajectoryProjector(TrajectoryProjector):
         )
         return SurfaceAcadosKinematicGraph(self.sim, self.N, cost, with_obstacles=self.safe)
 
+    def is_trajectory_feasible(self, q_trajectory: np.ndarray) -> bool:
+        """True if ``q_trajectory`` (H, n) clears obstacles, surface body, and TCP surface tolerances."""
+        if not super().is_trajectory_feasible(q_trajectory):
+            return False
+        if self.safe and self.sim.surface_violated(
+            q_trajectory,
+            extra_pos_tol=SLACK_TOLERANCE,
+            extra_tilt_tol=SLACK_TOLERANCE / TILT_CONSTRAINT_SCALE,
+        ):
+            return False
+        return True
+
     def _revalidate_fallback(self, x0: np.ndarray, u_guess: np.ndarray) -> np.ndarray | None:
         states = super()._revalidate_fallback(x0, u_guess)
         if states is None or not self.safe:

@@ -29,12 +29,16 @@ def _init_sample_worker(
     trajectories_per_frame: int,
     trajectory_metric: str = "euclidean",
     sobolev_alpha: float = DEFAULT_SOBOLEV_ALPHA,
+    use_obstacle_manifold: bool = False,
 ) -> None:
     global _worker_manifold, _worker_scale, _worker_seed, _worker_trajectories
     torch.set_num_threads(1)
     simulator = SystemFactory.create(config["system"], config)
     _worker_manifold = build_manifold_for_system(
-        simulator, trajectory_metric=trajectory_metric, sobolev_alpha=sobolev_alpha
+        simulator,
+        trajectory_metric=trajectory_metric,
+        sobolev_alpha=sobolev_alpha,
+        include_obstacles=use_obstacle_manifold,
     )
     _worker_scale = torch.as_tensor(simulator.position_scale, dtype=torch.float32)
     _worker_seed = int(seed)
@@ -75,6 +79,7 @@ class PooledConditionalSamples:
         trajectories_per_frame: int = TRAJECTORIES_PER_FRAME,
         trajectory_metric: str = "euclidean",
         sobolev_alpha: float = DEFAULT_SOBOLEV_ALPHA,
+        use_obstacle_manifold: bool = False,
     ) -> None:
         self._initargs = (
             dict(config),
@@ -82,6 +87,7 @@ class PooledConditionalSamples:
             int(trajectories_per_frame),
             str(trajectory_metric),
             float(sobolev_alpha),
+            bool(use_obstacle_manifold),
         )
         self._workers = int(workers)
         self._pool: Any = None

@@ -112,6 +112,14 @@ class TrajectoryProjector:
         )
         return AcadosKinematicGraph(self.sim, self.N, cost, with_obstacles=self.safe)
 
+    def is_trajectory_feasible(self, q_trajectory: np.ndarray) -> bool:
+        """True if ``q_trajectory`` (H, n) satisfies all geometric constraints enforced by this projector."""
+        if not self.sim.collision.trajectory_is_collision_free(q_trajectory):
+            return False
+        if self.sim.surface is not None and self.sim.surface_body_penetrates(q_trajectory):
+            return False
+        return True
+
     def reset(self) -> None:
         """Signals the start of a new episode: nothing of the last one is reused."""
         self._prev_X_sol: np.ndarray | None = None

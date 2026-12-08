@@ -47,7 +47,7 @@ class FlowPolicy(ActionPolicy):
         self,
         velocity_net: FlowVelocityNet,
         manifold: EmbeddedManifold,
-        guidance: PoseGuidance,
+        guidance: PoseGuidance | None,
         tracker: TrajectoryProjector | None,
         history_length: int,
         execution_horizon: int,
@@ -85,6 +85,7 @@ class FlowPolicy(ActionPolicy):
             "flow_config": {
                 "num_inference_steps": int(self.velocity_net.num_inference_steps),
                 "position_scale": self.velocity_net.position_scale.detach().cpu().tolist(),
+                "use_guidance": self.guidance is not None,
                 **self.manifold.metric_config(),
             },
         }
@@ -137,10 +138,11 @@ class FlowPolicy(ActionPolicy):
     def reset(self, start_distance: float | None = None) -> None:
         """Start of a new episode: clears any stateful submodules, guidance, and tracker state."""
         self.velocity_net.reset()
-        if start_distance is None:
-            self.guidance.reset()
-        else:
-            self.guidance.reset(start_distance=start_distance)
+        if self.guidance is not None:
+            if start_distance is None:
+                self.guidance.reset()
+            else:
+                self.guidance.reset(start_distance=start_distance)
         if self.tracker is not None:
             self.tracker.reset()
 
@@ -155,6 +157,8 @@ class FlowPolicy(ActionPolicy):
 
     def guide(self, observation_dict: Mapping[str, torch.Tensor], proposal: np.ndarray) -> np.ndarray:
         """Move the proposed chunk of positions ``(H, n)`` toward the goal pose."""
+        if self.guidance is None:
+            return proposal
         return self.guidance.guide(
             observation_dict["observation.environment_state"][0].detach().cpu().numpy().astype(float),
             self.decode_state(observation_dict),
@@ -212,8 +216,11 @@ class FlowPolicy(ActionPolicy):
             )
 
         def guided(proposal: np.ndarray) -> np.ndarray:
-            return self.manifold.retract_positions(
-                self.guide(observation_dict, proposal), self.velocity_net.position_scale
+            moved = self.guide(observation_dict, proposal)
+            return (
+                proposal
+                if moved is proposal
+                else self.manifold.retract_positions(moved, self.velocity_net.position_scale)
             )
 
         positions = self.integrate(observation_dict, guided).positions

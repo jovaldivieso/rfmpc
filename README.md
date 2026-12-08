@@ -1,6 +1,6 @@
 # rfmpc
 
-**Riemannian Flow Matching Model Predictive Control (RFMPC)** — imitation learning of OMPL and surface-constrained time-optimal trajectory generation experts on the Franka FR3 arm with Euclidean and Riemannian flow-matching policies over chunks of joint positions (`flow`, `maniflow`, `safeflow`, `safemaniflow`), trained with DAgger.
+**Riemannian Flow Matching Model Predictive Control (RFMPC)** — imitation learning of OMPL and surface-constrained time-optimal trajectory generation experts on the Franka FR3 arm with Euclidean and Riemannian flow-matching policies over chunks of joint positions (`flow`, `maniflow`, `safeflow`, `safemaniflow`, `surfacesafeflow`, `obstaclesafemaniflow`), trained with DAgger.
 
 The system is the 7-joint FR3 arm (the gripper is fixed geometry), modelled as a kinematic triple integrator per joint (jerk as the plant's input) with the TCP pose as the goal. The policy outputs joint positions, like SafeFlowMPC: a safety projection (or, without one, a tracking within the limits) turns them into the jerks. It is conditioned directly on the goal pose as seen from the end effector, where the arm's body is and the history of its last positions, with no observation encoder and no velocity or acceleration.
 
@@ -84,6 +84,10 @@ rfmpc/
 │   │   ├── sink_surface.py             # SinkSurface: concave open-top superellipsoid basin geometry and shell clearance
 │   │   ├── sphere_surface.py           # SphereSurface: sphere/spherical cap geometry, parallel-transport basis, SLERP
 │   │   └── surface_factory.py          # SurfaceFactory: registry and validator for surface manifold models
+│   ├── mujoco/                         # 1 kHz torque-controlled MuJoCo physics evaluation backend
+│   │   ├── franka_mujoco_builder.py    # FrankaMujocoBuilder: FR3 armature, torque/rate limits, hand meshes, hollow sink shell
+│   │   ├── reference_interpolator.py   # ZOH-jerk and cubic-spline 10 Hz -> 1 kHz joint reference interpolators
+│   │   └── mujoco_pd_simulator.py      # MujocoPdSimulator: gravity/Coriolis-compensated PD + M(q)qdd_ref feedforward & contact logging
 │   └── rollout/                        # Episode runtime helpers for DAgger, evaluation, and visualization
 │       ├── position_history.py         # PositionHistory: rolling history of last joint positions
 │       ├── rollout_termination_tracker.py  # RolloutTerminationTracker: ends rollout after done_hold_steps
@@ -104,11 +108,13 @@ rfmpc/
 │   ├── projector/                      # Acados MPC safety & surface projection filter
 │   │   ├── projection_config.py        # ProjectionConfig typed projector settings
 │   │   ├── surface_constraints.py      # First-order surface manifold and arm-body clearance linearization
+│   │   ├── surface_acados_kinematic_graph.py  # SurfaceAcadosKinematicGraph: acados OCP graph adding TCP surface rows
+│   │   ├── surface_trajectory_projector.py    # SurfaceTrajectoryProjector: MPC safety + surface filter (expert & Extreme A/B)
 │   │   ├── graph_solution.py           # GraphSolution result tuple
 │   │   ├── tracking_cost.py            # TrackingCost weights tuple
 │   │   ├── acados_kinematic_graph.py   # AcadosKinematicGraph solver (acados + HPIPM), lazy acados loader and file-locked solver cache
 │   │   ├── projection.py               # Projection result tuple
-│   │   └── trajectory_projector.py     # TrajectoryProjector MPC safety/surface filter with Theorem-2 fallbacks
+│   │   └── trajectory_projector.py     # TrajectoryProjector MPC safety filter with Theorem-2 fallbacks
 │   └── timing/                         # 3rd-order C² path geometry, TOPP solver, and receding-horizon lookahead
 │       ├── path_geometry.py            # PathGeometry protocol for C² joint-space paths
 │       ├── blended_path.py             # BlendedPath piecewise line + cubic B-spline corner blend geometry (with its LineSegment, CubicBlendSegment)
@@ -117,14 +123,16 @@ rfmpc/
 │       ├── timed_path.py               # TimedPath 3rd-order jerk-limited TOPP solver (CasADi/IPOPT)
 │       └── timed_path_progress.py      # TimedPathProgress: moving-start tangential projection and 1-D lookahead LP
 ├── learning/
-│   ├── unet_config.py                  # UnetConfig dataclass
-│   ├── flow_config.py                  # FlowConfig dataclass
-│   ├── policy_variant.py               # PolicyVariant axes (manifold x safety filter) and registered names
+│   ├── action_policy.py                # ActionPolicy abstract base class
+│   ├── policy_spec.py                  # PolicySpec dataclass
+│   ├── policy_variant.py               # PolicyVariant axes (manifold, safety filter, surface projector, obstacle manifold)
+│   ├── policy_factory.py               # PolicyFactory registry building all six policy variants
 │   ├── config_loaders.py               # YAML and policy configuration loaders
-│   ├── config/                         # Policy + DAgger schedule configs (flow, maniflow, safeflow, safemaniflow)
-│   ├── models/                         # One public class per file, with the helpers and value types only it uses: ActionPolicy, FlowPolicy (Euler integration, CorrectionResult), SafeFlowMPCPolicy, PolicySpec, PolicyFactory, FlowVelocityNet (flow-matching sampling, ConditionalPathSample), TemporalUnet (its blocks), EmbeddedManifold, EuclideanManifold, SurfaceConstraintManifold, TorchSerialChainKinematics, PoseGuidance, SafeSource, ExponentialMovingAverage
+│   ├── config/                         # Policy + DAgger schedule configs (flow, maniflow, safeflow, safemaniflow, surfacesafeflow, obstaclesafemaniflow)
+│   ├── flow/                           # FlowConfig, UnetConfig, FlowPolicy, SafeFlowMPCPolicy, FlowVelocityNet, TemporalUnet, PoseGuidance, NullspaceConflictResolver, FlowTrainingPreparer, SafeSource, SafePairs, PooledPairs, ConditionalSamples, PooledConditionalSamples
+│   ├── manifolds/                      # EmbeddedManifold, EuclideanManifold, SurfaceConstraintManifold, ObstacleSurfaceManifold, ClosestPointProjector, ManifoldTangentProjector, DiscreteGeodesicSolver, TrajectoryMetric family (euclidean, sobolev, mass_matrix, sobolev_mass), TorchSerialChainKinematics, TorchSerialChainInertia, ManifoldFactory
 │   ├── data_utils.py                   # LeRobot dataset adapter and policy batch collation
-│   ├── dagger/                         # One public class per file, with the settings, records and helpers only it uses: DaggerConfig, DaggerTrainer, DatasetRepository, CheckpointStore, DatasetCoverage (CoverageMetrics), SafePairs, PooledPairs, RolloutPool (RolloutWorker, RolloutWorkerSpec, RunnerSettings), RolloutCollector (CollectionSettings, CollectionEpisode, CollectionAttemptResult), RolloutEvaluator (EvaluationSettings, EvalEpisodeResult), EpisodeSurfaceStats (SurfaceEvalMetrics), DaggerEvalMetrics, EpisodeStarts, plus function modules (collection with CollectionTally, evaluation, round_summary with RoundTiming, policy_action, utils)
+│   ├── dagger/                         # DAgger trainer, rollout collector/evaluator, dataset repository, checkpoints, EMA
 │   └── train_dagger.py                 # CLI: parses args, builds DaggerConfig, runs DaggerTrainer
 ├── scripts/
 │   ├── config/                         # Expert configs (free space, obstacles, table, window/sphere/sink wipe)
@@ -133,7 +141,8 @@ rfmpc/
 │   ├── meshcat_expert.py               # Expert check before DAgger: random rollouts, statistics, Meshcat playback
 │   ├── meshcat_utils.py                # Shared Meshcat drawing helpers
 │   ├── meshcat_dataset.py              # Dataset episodes (and their labelled plans) played back in Meshcat
-│   └── meshcat_policy.py               # A checkpoint's closed-loop rollout in Meshcat, next to the expert's plan
+│   ├── meshcat_policy.py               # A checkpoint's closed-loop rollout in Meshcat, next to the expert's plan
+│   └── mujoco_policy.py                # Closed-loop 1 kHz MuJoCo PD + spline physics evaluation & interactive viewer
 ├── test/                               # Unit tests only
 └── third_party/
     ├── acados                          # Submodule (built in place, see Setup)
@@ -141,7 +150,9 @@ rfmpc/
     └── mujoco_menagerie                # Submodule (sparse checkout: franka_fr3, franka_emika_panda; see Setup)
 ```
 
-Policy types (`model.policy_type` in a `learning/config/` policy config): `flow` (conditional flow-matching policy of the chunk of joint positions, executed by the tracking of the plant's limits alone) and `safeflow` (`flow` wrapped in the CasADi trajectory-safety projection at inference, SafeFlowMPC, Oelerich et al., 2026). They share the same weights, so a `flow`-trained checkpoint can be evaluated as either with `evaluate_policy`; a DAgger run evaluates the policy type it trains.
+Policy types (`model.policy_type` in a `learning/config/` policy config): `flow` (Euclidean conditional flow matching), `maniflow` (Riemannian conditional flow matching on the implicit surface manifold `SurfaceConstraintManifold`), `safeflow` (`flow` wrapped in `TrajectoryProjector`), `safemaniflow` (`maniflow` wrapped in `TrajectoryProjector` + on-manifold `NullspaceConflictResolver`), plus two architectural ablation baselines: `surfacesafeflow` (Extreme A: Euclidean flow wrapped in `SurfaceTrajectoryProjector` enforcing limits, obstacles, arm-body clearance, and TCP surface equalities) and `obstaclesafemaniflow` (Extreme B: hard-aligned `ObstacleSurfaceManifold` enforcing limits, obstacles, body clearance, and TCP surface inside both the Riemannian flow and `SurfaceTrajectoryProjector`). All six variants share identical `TemporalUnet` parameter trees, so any checkpoint can be cross-evaluated as another variant with `evaluate_policy --policy-type`.
+
+Under `model.flow`, configs additionally accept: `trajectory_metric` (`euclidean`, `sobolev`, `mass_matrix`, `sobolev_mass`), `sobolev_alpha`, and zero-retraining inference ablation toggles `use_guidance: true|false` (toggles `PoseGuidance` $\mathcal{G}$) and `use_conflict_resolver: true|false` (toggles `NullspaceConflictResolver` $\mathcal{N}$). Passing an override `--policy-config` YAML with `use_guidance: false` and/or `use_conflict_resolver: false` evaluates already-trained checkpoints without guidance and/or conflict resolution.
 
 What the two do, following SafeFlowMPC:
 
@@ -150,7 +161,7 @@ What the two do, following SafeFlowMPC:
 - **Flow training** (both): rectified flow matching `x_t = t x_1 + (1 - t) x_0` against Gaussian noise, with the flow time drawn as `t = 1 - Beta(1.5, 1)` (more samples near the noisy end), the Euler integration of the velocity network at inference, and an **exponential moving average (EMA)** of the weights (`ema <- 0.995 ema + 0.005 weights` after every optimizer step), which is what the DAgger rollouts, the evaluation and the saved `ema_model_state_dict` use (`evaluate_policy.py` prefers it over `model_state_dict`).
 - **Execution** (both): the policy is asked once every `execution_horizon` control periods (`model.execution_horizon`, at most the `prediction_horizon`) and the first `execution_horizon` jerks of the chunk it selects are executed one after the other, as Diffusion Policy executes half of its predicted chunk (Chi et al., 2025). The jerks come from one plan, so they stay within its safe horizon; the warm start of the projection and the initial chunk of the next tick shift by `execution_horizon` control periods (`tick_steps` of the projector). DAgger collection draws the expert-or-policy mix once per block (`expert_mixing_beta`) and the expert labels every step.
 - **Safe prior** (`safeflow` / `safemaniflow` policy types, SafeFlowMPC Sec. II-B): the source distribution of the flow is the distribution over safe chunks, as the safe flow policy starts its integration on the safe set. Every row starts the flow from a safe source chunk of its state and learns towards a safe target; `flow` / `maniflow` runs train from Gaussian noise towards the same projected, 3rd-order jerk-feasible expert chunks (`projection.positions`), closing the target-distribution gap between guided and unguided policies. The authors' two steps are a run with the flow config followed by one with the safeflow config from its checkpoint (`--init-checkpoint`). A source is a chunk of jerks drawn uniformly within the jerk limits and rolled out from the state, made safe by the safety projection (`SafeSource`); when `prediction_horizon == horizon`, the stored expert label is already a projected, limit-satisfying, collision-/surface-safe trajectory (`projection.positions`), so `SafeSource(reuse_safe_targets=True)` verifies exact triple-integrator feasibility (including `float32` dataset quantization tolerance) and safety constraints and reuses it directly as the target without double-projection (falling back to `_make_safe` otherwise). The flow learns along the projected path between source and target (Eq. 7), kept at 11 points: a point of the straight line between source and target is kept when it clears the obstacles (and surface constraints) and is otherwise projected by the same filter; the flow follows the polyline through the 11 points, its velocity the slope of the segment at the flow time. A frame whose source, target, or interior point has no safe plan is left out of training. The paths of a frame are computed once and kept in `safe_pairs.npz` in the dataset's folder (split over the `num_workers` processes when a round adds more than 200 frames; a frame's source depends on its index alone, so the paths do not depend on the number of workers).
-- **Goal guidance** (both, always on; `PoseGuidance` in `learning/flow/pose_guidance.py`, Eq. 9, 13 and 14 of SafeFlowMPC): after every Euler step the proposed chunk of positions is moved toward the goal pose. The positions of the chunk get a damped Gauss-Newton step of the TCP pose error (the se(3) logarithm `log(T_tcp^-1 T_goal)` of the pose of the goal in the TCP frame, like the policy observes it, with the exact Jacobian of that error: the body Jacobian times the left Jacobian inverse `J_l^-1` of SE(3), the goal read from the policy observation) with the weight `min(1, exp(-10 (d_k / d_0 - 0.09))) k / H`, so it only acts once the TCP is within roughly a tenth of its start distance `d_0` from the goal and more on the later positions of the horizon. A `flow` policy applies no other correction to the iterates (only its final chunk is looked at; the tracking that executes it keeps the plant's limits), a `safeflow` policy projects every iterate.
+- **Goal guidance** (`model.flow.use_guidance: true` by default; `PoseGuidance` in `learning/flow/pose_guidance.py`, Eq. 9, 13 and 14 of SafeFlowMPC): when enabled, after every Euler step the proposed chunk of positions is moved toward the goal pose (set `use_guidance: false` to ablate without retraining). The positions of the chunk get a damped Gauss-Newton step of the TCP pose error (the se(3) logarithm `log(T_tcp^-1 T_goal)` of the pose of the goal in the TCP frame, like the policy observes it, with the exact Jacobian of that error: the body Jacobian times the left Jacobian inverse `J_l^-1` of SE(3), the goal read from the policy observation), projected onto $T^{\mathrm{cone}}\mathcal{M}$ on Riemannian manifolds, with the weight `min(1, exp(-10 (max(d_k, d_curr) / d_0 - 0.09))) k / H`. A `flow` / `maniflow` policy applies no safety projection to the iterates (only its final chunk is tracked within plant limits), whereas safe variants project every iterate (with optional `NullspaceConflictResolver` when `use_conflict_resolver: true`).
 - **Safe inference** (`safeflow`): after every Euler step the proposed chunk of positions is projected by `TrajectoryProjector`: each step is one QP (acados SQP-RTI with HPIPM, as in SafeFlowMPC) linearized along its own reference, solved to convergence (SafeFlowMPC caps HPIPM at 7 iterations; it also linearizes at each step and rejects a step whose slack exceeds a tolerance; here a solution that still penetrates an obstacle after one relinearization counts as a failed projection). It tracks the reference positions (squared position difference with weight 1, small weights on the velocities, accelerations and jerks, as the authors' safety filter does), keeps the plan within the joint, velocity, acceleration and jerk limits and clear of the obstacles (linearized sphere half-spaces with a penalized slack, see "Obstacles") and ends at rest (soft terminal velocity and acceleration cost, `terminal_velocity_weight`); its safe positions are the next iterate of the flow and its jerks what the arm executes. If a projection fails it falls back to the last plan that still validates (Theorem 2; at the start of an episode, holding still, which validates when the arm is at rest and clear of the obstacles), otherwise it raises `PlannerSolveError` (collection then executes the expert's action of that step, evaluation counts a solve failure). The fallbacks are counted per control tick (a policy call, also while the arm is held at rest), so a policy whose projection keeps failing ends the episode after `max_consecutive_fallbacks` ticks instead of holding the arm still until the timeout. The integration starts from the previous tick's safe positions `execution_horizon` control periods later (on the first tick from the projection of the arm coasting at zero jerk, which brakes a moving arm and keeps it within its limits and clear of the obstacles: the flow starts on the safe set, as in SafeFlowMPC).
 
 ### Toy system: `triple_integrator`
@@ -221,6 +232,18 @@ venv/bin/python learning/train_dagger.py --experiment-name smoke \
 The expert's own counters in `expert_statistics` / `total_expert_statistics` record `ompl_paths` (or `surface_paths`), `ompl_replans` (or `surface_replans`), `blocked_replans`, `ompl_path_failures` (or `surface_path_failures`), `trimmed_labels`, and `goal_labels`. Each `aggregation_failures` block also tracks `skipped_fallback_frames` alongside `attempted_episodes`, `discarded_episodes`, `truncated_episodes`, `planner_failures`, and `policy_solve_fallbacks`.
 
 Each round executes a mix of expert and learner actions (`expert_beta_per_iteration`) and labels every non-fallback visited state with the expert's safe, projected plan (`projection.positions`). An episode whose expert planner fails to solve (`planner_failures`) ends there and keeps the states it labeled before (`truncated_episodes`); one that fails at its very first state (or whose every step used a fallback plan) has none and is dropped and retried from a fresh start and goal (`discarded_episodes`), at most `3 x trajectories_per_iteration` attempts per round. The round summary counts the failures by the solver's error under `expert_failure_causes`. Nothing else ends or drops an episode: a learner that collides keeps going, and the expert labels the states it reaches. A policy solve that fails (`safeflow` / `safemaniflow`) executes the expert's action of that step instead (`policy_solve_fallbacks`).
+
+### MuJoCo Physics Evaluation (`1 kHz` PD + Spline)
+
+```bash
+venv/bin/mjpython -m scripts.mujoco_policy \
+  --model-dir outputs/train_dagger/franka_safemaniflow_sink_wipe_v6/dagger_checkpoint.pt \
+  --expert-config outputs/train_dagger/franka_safemaniflow_sink_wipe_v6/expert_config.yaml \
+  --policy-config outputs/train_dagger/franka_safemaniflow_sink_wipe_v6/policy_config.yaml \
+  --interpolator cubic_spline --seeds "[0, 1, 2, 3, 4]" --num-steps 200 --viewer
+```
+
+Uses the `franka_fr3` MuJoCo model with FR3 reflected rotor armature, torque (`87 / 12 N·m`) and torque-rate (`1000 N·m/s`) limits, attached Panda hand meshes, and hollow convex-shell sink walls (`systems/mujoco/`), logging joint tracking error, torque/rate utilization, and physical obstacle/surface contact forces (`mj_contactForce`). Pass `--no-viewer` for headless benchmarks or `--kinematic-replay` to replay without dynamics/friction.
 
 ### Evaluate
 

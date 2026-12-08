@@ -39,6 +39,8 @@ def build_safe_source_metadata(
     source_action_scale: float,
     source_retry_scale: float | None,
     manifold: EmbeddedManifold | None = None,
+    *,
+    use_surface_projector: bool = False,
 ) -> dict[str, Any]:
     """Metadata key identifying ``SafePairs`` caches produced by ``SafeSource``."""
     metadata: dict[str, Any] = {
@@ -47,6 +49,8 @@ def build_safe_source_metadata(
         "source_action_scale": float(source_action_scale),
         "source_retry_scale": None if source_retry_scale is None else float(source_retry_scale),
     }
+    if use_surface_projector:
+        metadata["projector"] = "surface"
     if manifold is not None and not manifold.simulation_free:
         metadata["path_construction"] = "geodesic_then_safe"
         metadata.update(manifold.cache_metadata())
@@ -169,11 +173,7 @@ class SafeSource:
         return positions
 
     def _is_trajectory_within_safety_tolerance(self, q_trajectory: np.ndarray) -> bool:
-        if not self._sim.collision.trajectory_is_collision_free(q_trajectory):
-            return False
-        if self._sim.surface is not None and self._sim.surface_body_penetrates(q_trajectory):
-            return False
-        return True
+        return self._projector.is_trajectory_feasible(q_trajectory)
 
     def _is_feasible_safe_target(self, state: np.ndarray, label: np.ndarray) -> bool:
         """True if ``label`` (H, n) is collision-free and admits bounded triple-integrator jerks matching it.

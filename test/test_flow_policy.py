@@ -606,7 +606,10 @@ class PolicyFactoryTests(unittest.TestCase):
         torch.testing.assert_close(policy.velocity_net.position_scale, torch.tensor([1.0, 2.0]))
 
     def test_the_names_are_the_registered_policies(self) -> None:
-        self.assertEqual(PolicyFactory.names(), ("flow", "maniflow", "safeflow", "safemaniflow"))
+        self.assertEqual(
+            PolicyFactory.names(),
+            ("flow", "maniflow", "safeflow", "safemaniflow", "surfacesafeflow", "obstaclesafemaniflow"),
+        )
 
     def test_a_policy_needs_the_planner_config(self) -> None:
         for policy_type in PolicyFactory.names():

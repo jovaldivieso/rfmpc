@@ -1,10 +1,12 @@
 # Flow Policy architecture config for learning/train_dagger.py -- triple-integrator point mass (toy system)
 model:
-  policy_type: safeflow         # options: flow, maniflow, safeflow, safemaniflow
+  policy_type: safeflow         # options: flow, maniflow, safeflow, safemaniflow, surfacesafeflow, obstaclesafemaniflow
 
   flow:
     num_inference_steps: 3      # Euler integration steps for ODE sampling
     history_length: 10          # last positions of the arm (the current one last) the policy is conditioned on, as in SafeFlowMPC
+    use_guidance: true          # set false to deactivate PoseGuidance (G) at inference
+    use_conflict_resolver: true # set false to deactivate NullspaceConflictResolver (N) at inference
 
   prediction_horizon: 16
   unet:

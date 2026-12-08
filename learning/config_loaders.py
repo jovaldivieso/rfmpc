@@ -144,11 +144,21 @@ def load_flow_config(policy_config_path: Path | None) -> FlowConfig:
     if isinstance(alpha_raw, bool) or not isinstance(alpha_raw, (int, float)) or not math.isfinite(alpha_raw) or alpha_raw <= 0:
         raise ValueError(f"'model.flow.sobolev_alpha' must be a positive finite number, got {alpha_raw!r}.")
 
+    use_guidance = flow_section.get("use_guidance", FlowConfig.use_guidance)
+    if not isinstance(use_guidance, bool):
+        raise ValueError(f"'model.flow.use_guidance' must be a boolean, got {use_guidance!r}.")
+
+    use_conflict_resolver = flow_section.get("use_conflict_resolver", FlowConfig.use_conflict_resolver)
+    if not isinstance(use_conflict_resolver, bool):
+        raise ValueError(f"'model.flow.use_conflict_resolver' must be a boolean, got {use_conflict_resolver!r}.")
+
     return FlowConfig(
         num_inference_steps=int(flow_section.get("num_inference_steps", 10)),
         history_length=history_length,
         trajectory_metric=trajectory_metric,
         sobolev_alpha=float(alpha_raw),
+        use_guidance=use_guidance,
+        use_conflict_resolver=use_conflict_resolver,
     )
 
 

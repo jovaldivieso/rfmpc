@@ -10,6 +10,7 @@ from learning.manifolds.euclidean_manifold import EuclideanManifold
 from learning.manifolds.euclidean_metric import EuclideanMetric
 from learning.manifolds.manifold_tangent_projector import ManifoldTangentProjector
 from learning.manifolds.mass_matrix_metric import MassMatrixMetric
+from learning.manifolds.obstacle_surface_manifold import ObstacleSurfaceManifold
 from learning.manifolds.sobolev_mass_metric import SobolevMassMetric
 from learning.manifolds.sobolev_metric import SobolevMetric
 from learning.manifolds.surface_constraint_manifold import SurfaceConstraintManifold
@@ -66,15 +67,43 @@ class ManifoldFactory:
         )
 
     @staticmethod
+    def create_obstacle_surface_manifold(
+        simulator: TripleIntegratorBase,
+        *,
+        trajectory_metric: str = "euclidean",
+        sobolev_alpha: float = DEFAULT_SOBOLEV_ALPHA,
+    ) -> ObstacleSurfaceManifold:
+        """Build an ``ObstacleSurfaceManifold`` wrapping ``SurfaceConstraintManifold`` with obstacle/body clearances."""
+        if simulator.surface is None:
+            raise ValueError("ObstacleSurfaceManifold requires a system with an attached 'surface' model.")
+        base = ManifoldFactory.create_surface_manifold(
+            simulator.model,
+            simulator.tcp_id,
+            simulator.surface,
+            simulator.state_lower_bounds[: simulator.n],
+            simulator.state_upper_bounds[: simulator.n],
+            trajectory_metric=trajectory_metric,
+            sobolev_alpha=sobolev_alpha,
+        )
+        return ObstacleSurfaceManifold(base, simulator)
+
+    @staticmethod
     def create_for_system(
         simulator: TripleIntegratorBase,
         *,
         trajectory_metric: str = "euclidean",
         sobolev_alpha: float = DEFAULT_SOBOLEV_ALPHA,
+        include_obstacles: bool = False,
     ) -> EmbeddedManifold:
-        """Build the embedded manifold for ``simulator`` (surface manifold if attached, else ``EuclideanManifold``)."""
+        """Build the embedded manifold for ``simulator`` (surface or obstacle-surface if attached, else Euclidean)."""
         if simulator.surface is None:
             return EuclideanManifold()
+        if include_obstacles:
+            return ManifoldFactory.create_obstacle_surface_manifold(
+                simulator,
+                trajectory_metric=trajectory_metric,
+                sobolev_alpha=sobolev_alpha,
+            )
         return ManifoldFactory.create_surface_manifold(
             simulator.model,
             simulator.tcp_id,
@@ -91,8 +120,12 @@ def build_manifold_for_system(
     *,
     trajectory_metric: str = "euclidean",
     sobolev_alpha: float = DEFAULT_SOBOLEV_ALPHA,
+    include_obstacles: bool = False,
 ) -> EmbeddedManifold:
     """Build the embedded constraint manifold for ``simulator`` (surface manifold if attached, else Euclidean)."""
     return ManifoldFactory.create_for_system(
-        simulator, trajectory_metric=trajectory_metric, sobolev_alpha=sobolev_alpha
+        simulator,
+        trajectory_metric=trajectory_metric,
+        sobolev_alpha=sobolev_alpha,
+        include_obstacles=include_obstacles,
     )

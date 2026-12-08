@@ -13,6 +13,7 @@ sys.path.insert(0, PROJECT_ROOT)
 from learning.dagger.utils import sample_initial_state
 from learning.flow.flow_policy import FlowPolicy
 from learning.flow.nullspace_conflict_resolver import (
+    JOINT_LIMIT_ACTIVATION_MARGIN,
     NULLSPACE_ESCAPE_STEP,
     STALEMATE_WINDOW,
     NullspaceConflictResolver,
@@ -146,6 +147,91 @@ class NullspaceConflictResolverTests(unittest.TestCase):
         moved_state = np.array([x_edge, 0.035, 0.0, 0.0, 0.0, 0.0])
         resolver.begin_tick(moved_state, goal)
         self.assertFalse(resolver.is_escaping)
+
+    def test_joint_limit_barrier_removes_outward_component_and_preserves_inward(self) -> None:
+        cfg = load_and_validate_system_config(os.path.join(PROJECT_ROOT, "scripts", "config", "franka_config.yaml"))
+        franka = FrankaSystem(cfg)
+        resolver = NullspaceConflictResolver(franka, EuclideanManifold(), franka.position_scale)
+        lo = franka.state_lower_bounds[: franka.n]
+        hi = franka.state_upper_bounds[: franka.n]
+        q_edge = Q_READY.copy()
+        q_edge[0] = hi[0]  # w_hi == 1.0 on joint 0
+        q_edge[1] = lo[1] + 0.2 * JOINT_LIMIT_ACTIVATION_MARGIN  # w_lo == 0.8 on joint 1
+        x_on = np.tile(q_edge, (HORIZON, 1))
+
+        # Joint 0 pushes outward (+0.04) -> completely removed; joint 1 pushes outward (-0.04) -> damped by (1 - 0.8).
+        delta_out = np.zeros(franka.n)
+        delta_out[0] = 0.04
+        delta_out[1] = -0.04
+        resolved_out = resolver.resolve_proposal(x_on, x_on + delta_out[None, :], franka.goal)
+        # Normal points [+0.8, -1.0] in (j1, j0) -> check full joint-limit unit normal projection directly.
+        self.assertLess((resolved_out[0, 0] - q_edge[0]) * 1.0 + (resolved_out[0, 1] - q_edge[1]) * (-0.8), 1e-10)
+        # Single-joint limit saturation gives exact zeroing on active outward push:
+        q_single = Q_READY.copy()
+        q_single[0] = hi[0]
+        x_single = np.tile(q_single, (HORIZON, 1))
+        resolved_single = resolver.resolve_proposal(x_single, x_single + delta_out[None, :], franka.goal)
+        np.testing.assert_allclose(resolved_single[:, 0], hi[0], atol=1e-7)
+        np.testing.assert_allclose(resolved_single[:, 1], q_single[1] - 0.04, atol=1e-7)
+
+        # Retreating inward from both limits is untouched.
+        resolved_in = resolver.resolve_proposal(x_on, x_on - delta_out[None, :], franka.goal)
+        np.testing.assert_allclose(resolved_in, x_on - delta_out[None, :], atol=1e-12)
+
+    def test_multi_source_priority_orthogonalization_respects_all_active_sources(self) -> None:
+        cfg = load_and_validate_system_config(os.path.join(PROJECT_ROOT, "scripts", "config", "franka_sink_wipe_config.yaml"))
+        sim_base = FrankaSystem(cfg)
+        # Put an obstacle 0.4 cm from the TCP (+x) and pin joint 0 to upper limit so both obstacle & limit fire.
+        q_edge = sample_initial_state(sim_base, 0)[: sim_base.n]
+        q_edge[0] = sim_base.state_upper_bounds[0]
+        centers, jacs, radii = sim_base.collision_spheres(q_edge)
+        tcp_idx = len(centers) - 1
+        obs_cfg = validate_system_config(
+            {
+                **cfg,
+                "obstacles": [
+                    {
+                        "position": (
+                            centers[tcp_idx] + np.array([radii[tcp_idx] + 0.05 + COLLISION_BUFFER + 0.004, 0.0, 0.0])
+                        ).tolist(),
+                        "radius": 0.05,
+                    }
+                ],
+            }
+        )
+        sim = FrankaSystem(obs_cfg)
+        resolver = NullspaceConflictResolver(sim, EuclideanManifold(), sim.position_scale)
+        x_on = np.tile(q_edge, (HORIZON, 1))
+        # Build step aligned into both obstacle (+x at TCP) and joint 0 upper limit (+1).
+        j_tcp_x = jacs[tcp_idx, 0]
+        delta_bad = -0.02 * (j_tcp_x / np.linalg.norm(j_tcp_x))
+        delta_bad[0] = abs(delta_bad[0]) + 0.04
+        resolved = resolver.resolve_proposal(x_on, x_on + delta_bad[None, :], sim.goal)
+        # Opposing component along both joint limit gradient and obstacle gradient cannot remain positive toward violation.
+        step = resolved[0] - q_edge
+        self.assertGreaterEqual(step[0], -0.05)
+        self.assertLessEqual(step[0], delta_bad[0])
+        self.assertLess(float(np.linalg.norm(step)), float(np.linalg.norm(delta_bad)))
+
+    def test_constraint_pinned_stall_triggers_escape_even_with_mild_cosine(self) -> None:
+        obs_pos = np.array([0.1, 0.0])
+        pm = PointMassSystem({"goal": [0.5, 0.0], "obstacles": [{"position": obs_pos.tolist(), "radius": 0.08}]})
+        resolver = NullspaceConflictResolver(pm, EuclideanManifold(), pm.position_scale)
+        x_edge = 0.1 - 0.08 - COLLISION_BUFFER  # m_obs == 0 -> w_max == 1.0
+        x_on = np.tile([x_edge, 0.0], (HORIZON, 1))
+        x_prop = np.tile([x_edge, 0.02], (HORIZON, 1))
+        goal = np.array([0.5, 0.0])
+        stalled_state = np.array([x_edge, 0.0, 0.0, 0.0, 0.0, 0.0])
+
+        for _ in range(STALEMATE_WINDOW):
+            resolver.begin_tick(stalled_state, goal)
+            resolver.resolve_proposal(x_on, x_prop, goal)
+            # Mild cosine (-0.25 > STALEMATE_ENTER_COS = -0.5) must still trigger escape via constraint urgency w_max == 1.
+            resolver.record_projection(x_on, x_prop, x_prop - np.array([0.005, 0.005])[None, :])
+            resolver.end_tick()
+
+        resolver.begin_tick(stalled_state, goal)
+        self.assertTrue(resolver.is_escaping)
 
     def test_policy_factory_wires_resolver_on_safe_policies_only(self) -> None:
         cfg = load_and_validate_system_config(os.path.join(PROJECT_ROOT, "scripts", "config", "franka_window_wipe_config.yaml"))
