@@ -8,6 +8,7 @@ import pinocchio as pin
 from learning.manifolds.embedded_manifold import EmbeddedManifold
 from learning.manifolds.euclidean_manifold import EuclideanManifold
 from learning.manifolds.euclidean_metric import EuclideanMetric
+from learning.manifolds.geodesic_interpolator import DEFAULT_GEODESIC_INTERPOLATION
 from learning.manifolds.manifold_tangent_projector import ManifoldTangentProjector
 from learning.manifolds.mass_matrix_metric import MassMatrixMetric
 from learning.manifolds.obstacle_surface_manifold import ObstacleSurfaceManifold
@@ -54,6 +55,7 @@ class ManifoldFactory:
         *,
         trajectory_metric: str = "euclidean",
         sobolev_alpha: float = DEFAULT_SOBOLEV_ALPHA,
+        geodesic_interpolation: str = DEFAULT_GEODESIC_INTERPOLATION,
     ) -> SurfaceConstraintManifold:
         """Build a ``SurfaceConstraintManifold`` with injected kinematics, tangent projector, and metric."""
         metric = ManifoldFactory.create_metric(model, trajectory_metric=trajectory_metric, sobolev_alpha=sobolev_alpha)
@@ -64,6 +66,7 @@ class ManifoldFactory:
             upper=upper,
             tangent_projector=ManifoldTangentProjector(SURFACE_CONSTRAINT_DIM),
             metric=metric,
+            geodesic_interpolation=geodesic_interpolation,
         )
 
     @staticmethod
@@ -72,6 +75,7 @@ class ManifoldFactory:
         *,
         trajectory_metric: str = "euclidean",
         sobolev_alpha: float = DEFAULT_SOBOLEV_ALPHA,
+        geodesic_interpolation: str = DEFAULT_GEODESIC_INTERPOLATION,
     ) -> ObstacleSurfaceManifold:
         """Build an ``ObstacleSurfaceManifold`` wrapping ``SurfaceConstraintManifold`` with obstacle/body clearances."""
         if simulator.surface is None:
@@ -84,6 +88,7 @@ class ManifoldFactory:
             simulator.state_upper_bounds[: simulator.n],
             trajectory_metric=trajectory_metric,
             sobolev_alpha=sobolev_alpha,
+            geodesic_interpolation=geodesic_interpolation,
         )
         return ObstacleSurfaceManifold(base, simulator)
 
@@ -94,6 +99,7 @@ class ManifoldFactory:
         trajectory_metric: str = "euclidean",
         sobolev_alpha: float = DEFAULT_SOBOLEV_ALPHA,
         include_obstacles: bool = False,
+        geodesic_interpolation: str = DEFAULT_GEODESIC_INTERPOLATION,
     ) -> EmbeddedManifold:
         """Build the embedded manifold for ``simulator`` (surface or obstacle-surface if attached, else Euclidean)."""
         if simulator.surface is None:
@@ -103,6 +109,7 @@ class ManifoldFactory:
                 simulator,
                 trajectory_metric=trajectory_metric,
                 sobolev_alpha=sobolev_alpha,
+                geodesic_interpolation=geodesic_interpolation,
             )
         return ManifoldFactory.create_surface_manifold(
             simulator.model,
@@ -112,6 +119,7 @@ class ManifoldFactory:
             simulator.state_upper_bounds[: simulator.n],
             trajectory_metric=trajectory_metric,
             sobolev_alpha=sobolev_alpha,
+            geodesic_interpolation=geodesic_interpolation,
         )
 
 
@@ -121,6 +129,7 @@ def build_manifold_for_system(
     trajectory_metric: str = "euclidean",
     sobolev_alpha: float = DEFAULT_SOBOLEV_ALPHA,
     include_obstacles: bool = False,
+    geodesic_interpolation: str = DEFAULT_GEODESIC_INTERPOLATION,
 ) -> EmbeddedManifold:
     """Build the embedded constraint manifold for ``simulator`` (surface manifold if attached, else Euclidean)."""
     return ManifoldFactory.create_for_system(
@@ -128,4 +137,5 @@ def build_manifold_for_system(
         trajectory_metric=trajectory_metric,
         sobolev_alpha=sobolev_alpha,
         include_obstacles=include_obstacles,
+        geodesic_interpolation=geodesic_interpolation,
     )

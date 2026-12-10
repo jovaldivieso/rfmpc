@@ -168,11 +168,15 @@ class LoadModelSectionTests(unittest.TestCase):
             ("safeflow", "safeflow"),
             ("safemaniflow", "safemaniflow"),
             ("surfacesafeflow", "surfacesafeflow"),
+            ("surfacesafemaniflow", "surfacesafemaniflow"),
             ("obstaclesafemaniflow", "obstaclesafemaniflow"),
+            ("obstaclemaniflow", "obstaclemaniflow"),
             (' " SafeFlow " ', "safeflow"),
             (' " SafeManiFlow " ', "safemaniflow"),
             (' " SurfaceSafeFlow " ', "surfacesafeflow"),
+            (' " SurfaceSafeManiFlow " ', "surfacesafemaniflow"),
             (' " ObstacleSafeManiFlow " ', "obstaclesafemaniflow"),
+            (' " ObstacleManiFlow " ', "obstaclemaniflow"),
         ):
             with self.subTest(raw=raw):
                 self.assertEqual(load_policy_type(self._write(f"policy_type: {raw}")), expected)
@@ -199,6 +203,19 @@ class LoadModelSectionTests(unittest.TestCase):
             for bad in ("1", "0", '"yes"', "[]"):
                 with self.subTest(key=key, bad=bad), self.assertRaises(ValueError):
                     load_flow_config(self._write("flow:", f"  {key}: {bad}"))
+
+    def test_geodesic_interpolation_validates_supported_names(self) -> None:
+        self.assertEqual(load_flow_config(None).geodesic_interpolation, "pchip_cone")
+        for raw, expected in (("linear", "linear"), (' " PCHIP_CONE " ', "pchip_cone")):
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    load_flow_config(self._write("flow:", f"  geodesic_interpolation: {raw}")).geodesic_interpolation,
+                    expected,
+                )
+        for bad in ("cubic", "spline", "true", "42"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                load_flow_config(self._write("flow:", f"  geodesic_interpolation: {bad}"))
+
     def test_the_history_length_is_read_and_defaults_to_ten(self) -> None:
         self.assertEqual(FlowConfig().history_length, 10)
         self.assertEqual(load_flow_config(None).history_length, 10)
@@ -242,7 +259,9 @@ class ShippedPolicyConfigTests(unittest.TestCase):
             ("franka_safeflow_config.yaml", "safeflow"),
             ("franka_safemaniflow_config.yaml", "safemaniflow"),
             ("franka_surfacesafeflow_config.yaml", "surfacesafeflow"),
+            ("franka_surfacesafemaniflow_config.yaml", "surfacesafemaniflow"),
             ("franka_obstaclesafemaniflow_config.yaml", "obstaclesafemaniflow"),
+            ("franka_obstaclemaniflow_config.yaml", "obstaclemaniflow"),
             ("triple_integrator_flow_config.yaml", "flow"),
             ("triple_integrator_safeflow_config.yaml", "safeflow"),
         ):

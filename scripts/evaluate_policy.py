@@ -392,6 +392,9 @@ def load_policy(
             "num_inference_steps": num_inference_steps,
             "trajectory_metric": str(flow_config.get("trajectory_metric", default_flow.trajectory_metric)),
             "sobolev_alpha": float(flow_config.get("sobolev_alpha", default_flow.sobolev_alpha)),
+            "geodesic_interpolation": str(
+                flow_config.get("geodesic_interpolation", default_flow.geodesic_interpolation)
+            ),
             "use_guidance": use_guidance,
             "use_conflict_resolver": use_conflict_resolver,
         },

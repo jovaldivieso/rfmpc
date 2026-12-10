@@ -6,6 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from learning.flow.flow_config import FlowConfig
+from learning.manifolds.geodesic_interpolator import GEODESIC_INTERPOLATION_NAMES
 from learning.manifolds.trajectory_metric import METRIC_NAMES
 from learning.policy_variant import POLICY_TYPE_NAMES
 from learning.flow.unet_config import UnetConfig
@@ -144,6 +145,13 @@ def load_flow_config(policy_config_path: Path | None) -> FlowConfig:
     if isinstance(alpha_raw, bool) or not isinstance(alpha_raw, (int, float)) or not math.isfinite(alpha_raw) or alpha_raw <= 0:
         raise ValueError(f"'model.flow.sobolev_alpha' must be a positive finite number, got {alpha_raw!r}.")
 
+    interp_raw = flow_section.get("geodesic_interpolation", FlowConfig.geodesic_interpolation)
+    if not isinstance(interp_raw, str) or interp_raw.strip().lower() not in GEODESIC_INTERPOLATION_NAMES:
+        raise ValueError(
+            f"'model.flow.geodesic_interpolation' must be one of {GEODESIC_INTERPOLATION_NAMES}, got {interp_raw!r}."
+        )
+    geodesic_interpolation = interp_raw.strip().lower()
+
     use_guidance = flow_section.get("use_guidance", FlowConfig.use_guidance)
     if not isinstance(use_guidance, bool):
         raise ValueError(f"'model.flow.use_guidance' must be a boolean, got {use_guidance!r}.")
@@ -157,6 +165,7 @@ def load_flow_config(policy_config_path: Path | None) -> FlowConfig:
         history_length=history_length,
         trajectory_metric=trajectory_metric,
         sobolev_alpha=float(alpha_raw),
+        geodesic_interpolation=geodesic_interpolation,
         use_guidance=use_guidance,
         use_conflict_resolver=use_conflict_resolver,
     )

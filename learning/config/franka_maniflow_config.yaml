@@ -1,12 +1,13 @@
 # Riemannian Flow Matching (maniflow) Policy architecture config for learning/train_dagger.py -- Franka FR3 arm
 model:
-  policy_type: maniflow         # options: flow, maniflow, safeflow, safemaniflow, surfacesafeflow, obstaclesafemaniflow
+  policy_type: maniflow         # options: flow, maniflow, safeflow, safemaniflow, surfacesafeflow, surfacesafemaniflow, obstaclesafemaniflow, obstaclemaniflow
 
   flow:
     num_inference_steps: 10     # Riemannian tangent-Euler steps, each projected onto the manifold
     history_length: 10          # last positions of the arm (the current one last) the policy is conditioned on
     trajectory_metric: sobolev_mass  # options: euclidean, sobolev, mass_matrix, sobolev_mass
     sobolev_alpha: 1.0               # temporal smoothness weight for sobolev and sobolev_mass
+    geodesic_interpolation: pchip_cone  # options: linear, pchip_cone
     use_guidance: true               # set false to deactivate PoseGuidance (G) at inference
 
   # The policy predicts a chunk of prediction_horizon joint positions per state (DAgger labels it with the expert's plan)

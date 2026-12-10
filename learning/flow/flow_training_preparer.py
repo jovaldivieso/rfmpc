@@ -12,13 +12,18 @@ from learning.flow.conditional_samples import ConditionalSamples, simulate_condi
 from learning.flow.pooled_conditional_samples import PooledConditionalSamples
 from learning.flow.pooled_pairs import PooledPairs
 from learning.flow.safe_pairs import SafePairs
-from learning.flow.safe_source import PATH_SEGMENTS, SafeSource, build_safe_source_metadata, resolve_safe_source_scales
+from learning.flow.safe_source import (
+    PATH_SEGMENTS,
+    SafeSource,
+    build_safe_source_metadata,
+    resolve_safe_source_scales,
+    select_projector_class,
+)
 from learning.action_policy import PreparedTrainingData
 from learning.manifolds.discrete_geodesic_solver import GEODESIC_SEGMENTS
 from learning.manifolds.embedded_manifold import EmbeddedManifold
+from learning.manifolds.geodesic_interpolator import DEFAULT_GEODESIC_INTERPOLATION
 from planning.projector.projection_config import ProjectionConfig
-from planning.projector.surface_trajectory_projector import SurfaceTrajectoryProjector
-from planning.projector.trajectory_projector import TrajectoryProjector
 from systems.dynamics.triple_integrator_base import TripleIntegratorBase
 
 
@@ -36,6 +41,7 @@ class FlowTrainingPreparer:
         use_safe_paths: bool,
         reuse_safe_targets: bool,
         use_surface_projector: bool = False,
+        use_dynamics_only_projector: bool = False,
     ) -> None:
         self._simulator = simulator
         self._planner_config = dict(planner_config)
@@ -45,6 +51,7 @@ class FlowTrainingPreparer:
         self._use_safe_paths = bool(use_safe_paths)
         self._reuse_safe_targets = bool(reuse_safe_targets)
         self._use_surface_projector = bool(use_surface_projector)
+        self._use_dynamics_only_projector = bool(use_dynamics_only_projector)
         self._safe_source: SafeSource | None = None
 
     def prepare_training_data(
@@ -106,6 +113,7 @@ class FlowTrainingPreparer:
                 retry_scale,
                 manifold=self._manifold,
                 use_surface_projector=self._use_surface_projector,
+                use_dynamics_only_projector=self._use_dynamics_only_projector,
             ),
             num_segments=num_segments,
         )
@@ -123,11 +131,16 @@ class FlowTrainingPreparer:
                 sobolev_alpha=float(metric_cfg["sobolev_alpha"]),
                 use_surface_projector=self._use_surface_projector,
                 use_obstacle_manifold=self._manifold.includes_obstacles,
+                use_dynamics_only_projector=self._use_dynamics_only_projector,
+                geodesic_interpolation=str(metric_cfg.get("geodesic_interpolation", DEFAULT_GEODESIC_INTERPOLATION)),
             ) as pairs_of:
                 pairs.update(dataset_size, load_slice, pairs_of)
         else:
             if self._safe_source is None:
-                projector_cls = SurfaceTrajectoryProjector if self._use_surface_projector else TrajectoryProjector
+                projector_cls = select_projector_class(
+                    use_surface_projector=self._use_surface_projector,
+                    use_dynamics_only_projector=self._use_dynamics_only_projector,
+                )
                 projector = projector_cls(
                     self._simulator,
                     ProjectionConfig.from_mapping(self._planner_config),
@@ -178,6 +191,7 @@ class FlowTrainingPreparer:
                 trajectory_metric=str(metric_cfg["trajectory_metric"]),
                 sobolev_alpha=float(metric_cfg["sobolev_alpha"]),
                 use_obstacle_manifold=self._manifold.includes_obstacles,
+                geodesic_interpolation=str(metric_cfg.get("geodesic_interpolation", DEFAULT_GEODESIC_INTERPOLATION)),
             ) as samples_of:
                 samples.update(dataset_size, load_slice, samples_of)
         else:

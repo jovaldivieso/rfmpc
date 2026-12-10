@@ -44,16 +44,18 @@ class TorchSerialChainInertia:
         cached = self._cache.get(key)
         if cached is not None:
             return cached
-        jt = torch.as_tensor(self._joint_transforms_f64, dtype=dtype, device=device)
-        entry = (
-            jt[:, :3, :3].contiguous(),
-            jt[:, :3, 3].contiguous(),
-            torch.as_tensor(self._masses_f64, dtype=dtype, device=device),
-            torch.as_tensor(self._levers_f64, dtype=dtype, device=device),
-            torch.as_tensor(self._inertias_f64, dtype=dtype, device=device),
-            torch.as_tensor(self._armature_f64, dtype=dtype, device=device),
-            torch.tril(torch.ones((self.n, self.n), dtype=dtype, device=device)),
-        )
+        # Populate lazy buffers outside inference_mode so autograd geodesic solves can save them for backward.
+        with torch.inference_mode(False):
+            jt = torch.as_tensor(self._joint_transforms_f64, dtype=dtype, device=device)
+            entry = (
+                jt[:, :3, :3].contiguous(),
+                jt[:, :3, 3].contiguous(),
+                torch.as_tensor(self._masses_f64, dtype=dtype, device=device),
+                torch.as_tensor(self._levers_f64, dtype=dtype, device=device),
+                torch.as_tensor(self._inertias_f64, dtype=dtype, device=device),
+                torch.as_tensor(self._armature_f64, dtype=dtype, device=device),
+                torch.tril(torch.ones((self.n, self.n), dtype=dtype, device=device)),
+            )
         self._cache[key] = entry
         return entry
 

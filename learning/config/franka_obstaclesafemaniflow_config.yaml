@@ -1,12 +1,13 @@
 # Extreme B (obstaclesafemaniflow): hard-aligned obstacle+surface RFM + SurfaceTrajectoryProjector
 model:
-  policy_type: obstaclesafemaniflow  # options: flow, maniflow, safeflow, safemaniflow, surfacesafeflow, obstaclesafemaniflow
+  policy_type: obstaclesafemaniflow  # options: flow, maniflow, safeflow, safemaniflow, surfacesafeflow, surfacesafemaniflow, obstaclesafemaniflow, obstaclemaniflow
 
   flow:
     num_inference_steps: 7           # tangent-projected Euler steps on M_obs, each projected by SurfaceTrajectoryProjector
     history_length: 10               # last positions of the arm (the current one last) the policy is conditioned on
     trajectory_metric: sobolev_mass  # options: euclidean, sobolev, mass_matrix, sobolev_mass
     sobolev_alpha: 1.0               # temporal smoothness weight for sobolev and sobolev_mass
+    geodesic_interpolation: pchip_cone  # options: linear, pchip_cone
     use_guidance: true               # set false to deactivate PoseGuidance (G) at inference
     use_conflict_resolver: false     # set false by default for Extreme B (M_obs and SurfaceTrajectoryProjector both align all 3)
 

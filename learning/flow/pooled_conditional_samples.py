@@ -13,6 +13,7 @@ from learning.flow.conditional_samples import (
     simulate_conditional_samples,
 )
 from learning.manifolds.embedded_manifold import EmbeddedManifold
+from learning.manifolds.geodesic_interpolator import DEFAULT_GEODESIC_INTERPOLATION
 from learning.manifolds.manifold_factory import build_manifold_for_system
 from learning.manifolds.trajectory_metric import DEFAULT_SOBOLEV_ALPHA
 from systems.system_factory import SystemFactory
@@ -30,6 +31,7 @@ def _init_sample_worker(
     trajectory_metric: str = "euclidean",
     sobolev_alpha: float = DEFAULT_SOBOLEV_ALPHA,
     use_obstacle_manifold: bool = False,
+    geodesic_interpolation: str = DEFAULT_GEODESIC_INTERPOLATION,
 ) -> None:
     global _worker_manifold, _worker_scale, _worker_seed, _worker_trajectories
     torch.set_num_threads(1)
@@ -39,6 +41,7 @@ def _init_sample_worker(
         trajectory_metric=trajectory_metric,
         sobolev_alpha=sobolev_alpha,
         include_obstacles=use_obstacle_manifold,
+        geodesic_interpolation=geodesic_interpolation,
     )
     _worker_scale = torch.as_tensor(simulator.position_scale, dtype=torch.float32)
     _worker_seed = int(seed)
@@ -80,6 +83,7 @@ class PooledConditionalSamples:
         trajectory_metric: str = "euclidean",
         sobolev_alpha: float = DEFAULT_SOBOLEV_ALPHA,
         use_obstacle_manifold: bool = False,
+        geodesic_interpolation: str = DEFAULT_GEODESIC_INTERPOLATION,
     ) -> None:
         self._initargs = (
             dict(config),
@@ -88,6 +92,7 @@ class PooledConditionalSamples:
             str(trajectory_metric),
             float(sobolev_alpha),
             bool(use_obstacle_manifold),
+            str(geodesic_interpolation),
         )
         self._workers = int(workers)
         self._pool: Any = None

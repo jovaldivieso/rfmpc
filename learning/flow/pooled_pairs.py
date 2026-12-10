@@ -7,13 +7,12 @@ from typing import Any
 import numpy as np
 import torch
 
-from learning.flow.safe_source import SafeSource, resolve_safe_source_scales
+from learning.flow.safe_source import SafeSource, resolve_safe_source_scales, select_projector_class
 from learning.manifolds.euclidean_manifold import EuclideanManifold
+from learning.manifolds.geodesic_interpolator import DEFAULT_GEODESIC_INTERPOLATION
 from learning.manifolds.manifold_factory import build_manifold_for_system
 from learning.manifolds.trajectory_metric import DEFAULT_SOBOLEV_ALPHA
 from planning.projector.projection_config import ProjectionConfig
-from planning.projector.surface_trajectory_projector import SurfaceTrajectoryProjector
-from planning.projector.trajectory_projector import TrajectoryProjector
 from systems.system_factory import SystemFactory
 
 _worker_source: SafeSource | None = None  # the one of this process of a pool
@@ -29,11 +28,16 @@ def _init_pair_worker(
     sobolev_alpha: float = DEFAULT_SOBOLEV_ALPHA,
     use_surface_projector: bool = False,
     use_obstacle_manifold: bool = False,
+    use_dynamics_only_projector: bool = False,
+    geodesic_interpolation: str = DEFAULT_GEODESIC_INTERPOLATION,
 ) -> None:
     global _worker_source
     torch.set_num_threads(1)
     simulator = SystemFactory.create(config["system"], config)
-    projector_cls = SurfaceTrajectoryProjector if use_surface_projector else TrajectoryProjector
+    projector_cls = select_projector_class(
+        use_surface_projector=use_surface_projector,
+        use_dynamics_only_projector=use_dynamics_only_projector,
+    )
     projector = projector_cls(simulator, ProjectionConfig.from_mapping(config), horizon=horizon)
     action_scale, retry_scale = resolve_safe_source_scales(simulator)
     manifold = (
@@ -42,6 +46,7 @@ def _init_pair_worker(
             trajectory_metric=trajectory_metric,
             sobolev_alpha=sobolev_alpha,
             include_obstacles=use_obstacle_manifold,
+            geodesic_interpolation=geodesic_interpolation,
         )
         if use_manifold
         else EuclideanManifold()
@@ -84,6 +89,8 @@ class PooledPairs:
         sobolev_alpha: float = DEFAULT_SOBOLEV_ALPHA,
         use_surface_projector: bool = False,
         use_obstacle_manifold: bool = False,
+        use_dynamics_only_projector: bool = False,
+        geodesic_interpolation: str = DEFAULT_GEODESIC_INTERPOLATION,
     ) -> None:
         self._initargs = (
             dict(config),
@@ -95,6 +102,8 @@ class PooledPairs:
             float(sobolev_alpha),
             bool(use_surface_projector),
             bool(use_obstacle_manifold),
+            bool(use_dynamics_only_projector),
+            str(geodesic_interpolation),
         )
         self._workers = int(workers)
         self._pool: Any = None

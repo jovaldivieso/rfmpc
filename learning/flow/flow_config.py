@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from learning.manifolds.geodesic_interpolator import DEFAULT_GEODESIC_INTERPOLATION
 from learning.manifolds.trajectory_metric import DEFAULT_SOBOLEV_ALPHA
 
 
@@ -14,5 +15,6 @@ class FlowConfig:
     history_length: int = 10
     trajectory_metric: str = "euclidean"
     sobolev_alpha: float = DEFAULT_SOBOLEV_ALPHA
+    geodesic_interpolation: str = DEFAULT_GEODESIC_INTERPOLATION
     use_guidance: bool = True
     use_conflict_resolver: bool = True

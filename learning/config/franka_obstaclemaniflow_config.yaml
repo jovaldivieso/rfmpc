@@ -1,0 +1,41 @@
+# Obstacle-embedded ManiFlow (obstaclemaniflow): all geometric constraints in M_obs + dynamics-only MPC projector
+model:
+  policy_type: obstaclemaniflow  # options: flow, maniflow, safeflow, safemaniflow, surfacesafeflow, surfacesafemaniflow, obstaclesafemaniflow, obstaclemaniflow
+
+  flow:
+    num_inference_steps: 7           # tangent-projected Euler steps on M_obs, each tracked by DynamicsTrajectoryProjector
+    history_length: 10               # last positions of the arm (the current one last) the policy is conditioned on
+    trajectory_metric: sobolev_mass  # options: euclidean, sobolev, mass_matrix, sobolev_mass
+    sobolev_alpha: 1.0               # temporal smoothness weight for sobolev and sobolev_mass
+    geodesic_interpolation: pchip_cone  # options: linear, pchip_cone
+    use_guidance: true               # set false to deactivate PoseGuidance (G) at inference
+    use_conflict_resolver: false     # set false by default (all geometric constraints live directly on M_obs)
+
+  # The policy predicts a chunk of prediction_horizon joint positions per state (DAgger labels it with the expert's plan)
+  prediction_horizon: 16
+  execution_horizon: 1          # control periods the first jerks of the chunk are executed for before the policy is asked again
+  unet:
+    dim: 32                     # base channel count (a multiple of 8)
+    dim_mults: [1, 2, 4, 8]     # channel multipliers of the levels; every level but the first halves the horizon
+
+# Optional DAgger defaults. Explicit command-line arguments override these values.
+training:
+  dagger_iterations: 2
+  trajectories_per_iteration: [1000, 1000]
+  steps_per_trajectory: 100
+  eval_steps: 200               # the evaluation rollouts run longer than the collection ones: slow arrivals count
+  target_epochs_per_round: [150, 150]
+  learning_rate: 1.0e-4         # AdamW; every round decays it by a cosine over twice the round's steps (to 1e-7), and the next round starts afresh
+  action_noise_std: 0.0         # rad/s^3, Gaussian noise on the executed jerk
+  expert_beta_per_iteration: [1.0, 0.5]
+  eval_episodes: 100
+  tolerance_overrides:
+    pos_tol: 0.03
+    rot_tol: 0.30
+    vel_tol: 0.01
+  # Deliberately more relaxed than tolerance_overrides above, falls back to tolerance_overrides if omitted.
+  eval_tolerance_overrides:
+    pos_tol: 0.05
+    rot_tol: 0.50
+    vel_tol: 0.03
+  num_workers: 4

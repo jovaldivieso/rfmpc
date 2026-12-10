@@ -18,9 +18,9 @@ from learning.manifolds.manifold_factory import ManifoldFactory
 from learning.policy_spec import PolicySpec
 from learning.flow.pose_guidance import PoseGuidance
 from learning.flow.safe_flow_mpc_policy import SafeFlowMPCPolicy
+from learning.flow.safe_source import select_projector_class
 from learning.policy_variant import POLICY_VARIANTS, PolicyVariant
 from planning.projector.projection_config import ProjectionConfig
-from planning.projector.surface_trajectory_projector import SurfaceTrajectoryProjector
 from planning.projector.trajectory_projector import TrajectoryProjector
 from systems.dynamics.triple_integrator_base import TripleIntegratorBase
 
@@ -48,6 +48,7 @@ def build_policy_variant(
             trajectory_metric=str(params.get("trajectory_metric", default_flow.trajectory_metric)),
             sobolev_alpha=float(params.get("sobolev_alpha", default_flow.sobolev_alpha)),
             include_obstacles=variant.use_obstacle_manifold,
+            geodesic_interpolation=str(params.get("geodesic_interpolation", default_flow.geodesic_interpolation)),
         )
         if variant.use_manifold
         else EuclideanManifold()
@@ -71,6 +72,7 @@ def build_policy_variant(
         use_safe_paths=variant.use_safety_filter,
         reuse_safe_targets=reuse_safe_targets,
         use_surface_projector=variant.use_surface_projector,
+        use_dynamics_only_projector=variant.use_dynamics_only_projector,
     )
     use_guidance = bool(params.get("use_guidance", default_flow.use_guidance))
     use_conflict_resolver = bool(params.get("use_conflict_resolver", default_flow.use_conflict_resolver))
@@ -85,7 +87,10 @@ def build_policy_variant(
         else None
     )
     if variant.use_safety_filter:
-        projector_cls = SurfaceTrajectoryProjector if variant.use_surface_projector else TrajectoryProjector
+        projector_cls = select_projector_class(
+            use_surface_projector=variant.use_surface_projector,
+            use_dynamics_only_projector=variant.use_dynamics_only_projector,
+        )
         projector = projector_cls(
             simulator,
             proj_cfg,

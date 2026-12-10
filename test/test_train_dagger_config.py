@@ -999,6 +999,8 @@ class _FakePooledPairs(_FakeSafeSource):
         sobolev_alpha: float = 1.0,
         use_surface_projector: bool = False,
         use_obstacle_manifold: bool = False,
+        use_dynamics_only_projector: bool = False,
+        geodesic_interpolation: str = "pchip_cone",
     ) -> None:
         super().__init__(horizon, 2)
         self.workers = workers
@@ -1008,6 +1010,8 @@ class _FakePooledPairs(_FakeSafeSource):
         self.sobolev_alpha = sobolev_alpha
         self.use_surface_projector = use_surface_projector
         self.use_obstacle_manifold = use_obstacle_manifold
+        self.use_dynamics_only_projector = use_dynamics_only_projector
+        self.geodesic_interpolation = geodesic_interpolation
         _FakePooledPairs.instances.append(self)
 
     def __enter__(self) -> _FakePooledPairs:
@@ -1194,7 +1198,7 @@ class FlowTrainingPreparerSafePairsTests(unittest.TestCase):
         for expected in (True, False):
             preparer, root, _ = self._preparer(reuse_safe_targets=expected)
             preparer._safe_source = None
-            with mock.patch("learning.flow.flow_training_preparer.TrajectoryProjector"), \
+            with mock.patch("learning.flow.flow_training_preparer.select_projector_class"), \
                     mock.patch("learning.flow.flow_training_preparer.SafeSource") as safe_cls:
                 safe_cls.return_value = _FakeSafeSource(self.HORIZON, self.POSITION_DIM)
                 self._prepare(preparer, root, 2, num_workers=4)

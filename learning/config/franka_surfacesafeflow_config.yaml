@@ -1,6 +1,6 @@
 # Extreme A (surfacesafeflow): Euclidean flow + SurfaceTrajectoryProjector enforcing limits, obstacles, body & surface
 model:
-  policy_type: surfacesafeflow  # options: flow, maniflow, safeflow, safemaniflow, surfacesafeflow, obstaclesafemaniflow
+  policy_type: surfacesafeflow  # options: flow, maniflow, safeflow, safemaniflow, surfacesafeflow, surfacesafemaniflow, obstaclesafemaniflow, obstaclemaniflow
 
   flow:
     num_inference_steps: 7      # Euler integration steps, each projected by SurfaceTrajectoryProjector

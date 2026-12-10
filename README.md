@@ -1,6 +1,6 @@
 # rfmpc
 
-**Riemannian Flow Matching Model Predictive Control (RFMPC)** — imitation learning of OMPL and surface-constrained time-optimal trajectory generation experts on the Franka FR3 arm with Euclidean and Riemannian flow-matching policies over chunks of joint positions (`flow`, `maniflow`, `safeflow`, `safemaniflow`, `surfacesafeflow`, `obstaclesafemaniflow`), trained with DAgger.
+**Riemannian Flow Matching Model Predictive Control (RFMPC)** — imitation learning of OMPL and surface-constrained time-optimal trajectory generation experts on the Franka FR3 arm with Euclidean and Riemannian flow-matching policies over chunks of joint positions (`flow`, `maniflow`, `safeflow`, `safemaniflow`, `surfacesafeflow`, `surfacesafemaniflow`, `obstaclesafemaniflow`, `obstaclemaniflow`), trained with DAgger.
 
 The system is the 7-joint FR3 arm (the gripper is fixed geometry), modelled as a kinematic triple integrator per joint (jerk as the plant's input) with the TCP pose as the goal. The policy outputs joint positions, like SafeFlowMPC: a safety projection (or, without one, a tracking within the limits) turns them into the jerks. It is conditioned directly on the goal pose as seen from the end effector, where the arm's body is and the history of its last positions, with no observation encoder and no velocity or acceleration.
 
@@ -109,7 +109,8 @@ rfmpc/
 │   │   ├── projection_config.py        # ProjectionConfig typed projector settings
 │   │   ├── surface_constraints.py      # First-order surface manifold and arm-body clearance linearization
 │   │   ├── surface_acados_kinematic_graph.py  # SurfaceAcadosKinematicGraph: acados OCP graph adding TCP surface rows
-│   │   ├── surface_trajectory_projector.py    # SurfaceTrajectoryProjector: MPC safety + surface filter (expert & Extreme A/B)
+│   │   ├── surface_trajectory_projector.py    # SurfaceTrajectoryProjector: MPC safety + surface filter (expert & surface-projected variants)
+│   │   ├── dynamics_trajectory_projector.py   # DynamicsTrajectoryProjector: triple-integrator dynamics, limits & terminal rest only (obstaclemaniflow)
 │   │   ├── graph_solution.py           # GraphSolution result tuple
 │   │   ├── tracking_cost.py            # TrackingCost weights tuple
 │   │   ├── acados_kinematic_graph.py   # AcadosKinematicGraph solver (acados + HPIPM), lazy acados loader and file-locked solver cache
@@ -125,12 +126,12 @@ rfmpc/
 ├── learning/
 │   ├── action_policy.py                # ActionPolicy abstract base class
 │   ├── policy_spec.py                  # PolicySpec dataclass
-│   ├── policy_variant.py               # PolicyVariant axes (manifold, safety filter, surface projector, obstacle manifold)
-│   ├── policy_factory.py               # PolicyFactory registry building all six policy variants
+│   ├── policy_variant.py               # PolicyVariant axes (manifold, safety filter, surface projector, obstacle manifold, dynamics-only projector)
+│   ├── policy_factory.py               # PolicyFactory registry building all eight policy variants
 │   ├── config_loaders.py               # YAML and policy configuration loaders
-│   ├── config/                         # Policy + DAgger schedule configs (flow, maniflow, safeflow, safemaniflow, surfacesafeflow, obstaclesafemaniflow)
+│   ├── config/                         # Policy + DAgger schedule configs (flow, maniflow, safeflow, safemaniflow, surfacesafeflow, surfacesafemaniflow, obstaclesafemaniflow, obstaclemaniflow)
 │   ├── flow/                           # FlowConfig, UnetConfig, FlowPolicy, SafeFlowMPCPolicy, FlowVelocityNet, TemporalUnet, PoseGuidance, NullspaceConflictResolver, FlowTrainingPreparer, SafeSource, SafePairs, PooledPairs, ConditionalSamples, PooledConditionalSamples
-│   ├── manifolds/                      # EmbeddedManifold, EuclideanManifold, SurfaceConstraintManifold, ObstacleSurfaceManifold, ClosestPointProjector, ManifoldTangentProjector, DiscreteGeodesicSolver, TrajectoryMetric family (euclidean, sobolev, mass_matrix, sobolev_mass), TorchSerialChainKinematics, TorchSerialChainInertia, ManifoldFactory
+│   ├── manifolds/                      # EmbeddedManifold, EuclideanManifold, SurfaceConstraintManifold, ObstacleSurfaceManifold, ObstacleGeodesicSolver, ObstacleClearanceModel, ObstacleSqpProjector, MetricQpSolver, ClosestPointProjector, MetricClosestPointProjector, ManifoldRestorer, RiemannianLbfgsMemory, LinearizedBoxProjector, ManifoldTangentProjector, DiscreteGeodesicSolver, GeodesicLbfgsDirection, GeodesicInterpolator (pchip_cone, linear), TrajectoryMetric family (euclidean, sobolev, mass_matrix, sobolev_mass), TorchSerialChainKinematics, TorchSerialChainInertia, ManifoldFactory
 │   ├── data_utils.py                   # LeRobot dataset adapter and policy batch collation
 │   ├── dagger/                         # DAgger trainer, rollout collector/evaluator, dataset repository, checkpoints, EMA
 │   └── train_dagger.py                 # CLI: parses args, builds DaggerConfig, runs DaggerTrainer
@@ -150,9 +151,9 @@ rfmpc/
     └── mujoco_menagerie                # Submodule (sparse checkout: franka_fr3, franka_emika_panda; see Setup)
 ```
 
-Policy types (`model.policy_type` in a `learning/config/` policy config): `flow` (Euclidean conditional flow matching), `maniflow` (Riemannian conditional flow matching on the implicit surface manifold `SurfaceConstraintManifold`), `safeflow` (`flow` wrapped in `TrajectoryProjector`), `safemaniflow` (`maniflow` wrapped in `TrajectoryProjector` + on-manifold `NullspaceConflictResolver`), plus two architectural ablation baselines: `surfacesafeflow` (Extreme A: Euclidean flow wrapped in `SurfaceTrajectoryProjector` enforcing limits, obstacles, arm-body clearance, and TCP surface equalities) and `obstaclesafemaniflow` (Extreme B: hard-aligned `ObstacleSurfaceManifold` enforcing limits, obstacles, body clearance, and TCP surface inside both the Riemannian flow and `SurfaceTrajectoryProjector`). All six variants share identical `TemporalUnet` parameter trees, so any checkpoint can be cross-evaluated as another variant with `evaluate_policy --policy-type`.
+Policy types (`model.policy_type` in a `learning/config/` policy config): `flow` (Euclidean conditional flow matching), `maniflow` (Riemannian conditional flow matching on the implicit surface manifold `SurfaceConstraintManifold`), `safeflow` (`flow` wrapped in `TrajectoryProjector`), `safemaniflow` (`maniflow` wrapped in `TrajectoryProjector` + optional `NullspaceConflictResolver`), plus four architectural alignment variants: `surfacesafeflow` (Extreme A: Euclidean flow wrapped in `SurfaceTrajectoryProjector` enforcing limits, obstacles, arm-body clearance, and TCP surface equalities), `surfacesafemaniflow` (surface-aligned `SurfaceConstraintManifold` wrapped in `SurfaceTrajectoryProjector`), `obstaclesafemaniflow` (Extreme B: hard-aligned `ObstacleSurfaceManifold` enforcing limits, obstacles, body clearance, and TCP surface inside both the Riemannian flow and `SurfaceTrajectoryProjector`), and `obstaclemaniflow` (`ObstacleSurfaceManifold` enforcing all geometric constraints inside Riemannian flow, paired with `DynamicsTrajectoryProjector` for triple-integrator dynamics, limits, and terminal rest only). All eight variants share identical `TemporalUnet` parameter trees, so any checkpoint can be cross-evaluated as another variant with `evaluate_policy --policy-type`.
 
-Under `model.flow`, configs additionally accept: `trajectory_metric` (`euclidean`, `sobolev`, `mass_matrix`, `sobolev_mass`), `sobolev_alpha`, and zero-retraining inference ablation toggles `use_guidance: true|false` (toggles `PoseGuidance` $\mathcal{G}$) and `use_conflict_resolver: true|false` (toggles `NullspaceConflictResolver` $\mathcal{N}$). Passing an override `--policy-config` YAML with `use_guidance: false` and/or `use_conflict_resolver: false` evaluates already-trained checkpoints without guidance and/or conflict resolution.
+Under `model.flow`, configs additionally accept: `trajectory_metric` (`euclidean`, `sobolev`, `mass_matrix`, `sobolev_mass`), `sobolev_alpha`, `geodesic_interpolation` (`pchip_cone` tangent-cone cubic Hermite spline or `linear`), and zero-retraining inference ablation toggles `use_guidance: true|false` (toggles `PoseGuidance` $\mathcal{G}$) and `use_conflict_resolver: true|false` (toggles `NullspaceConflictResolver` $\mathcal{N}$). Passing an override `--policy-config` YAML with `use_guidance: false` and/or `use_conflict_resolver: false` evaluates already-trained checkpoints without guidance and/or conflict resolution.
 
 What the two do, following SafeFlowMPC:
 

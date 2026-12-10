@@ -77,14 +77,16 @@ class TorchSerialChainKinematics:
         cached = self._transforms_cache.get(key)
         if cached is not None:
             return cached
-        jt = torch.as_tensor(self._joint_transforms_f64, dtype=dtype, device=device)
-        tcp = torch.as_tensor(self._tcp_transform_f64, dtype=dtype, device=device)
-        entry = (
-            jt[:, :3, :3].contiguous(),
-            jt[:, :3, 3].contiguous(),
-            tcp[:3, :3].contiguous(),
-            tcp[:3, 3].contiguous(),
-        )
+        # Populate lazy buffers outside inference_mode so autograd geodesic solves can save them for backward.
+        with torch.inference_mode(False):
+            jt = torch.as_tensor(self._joint_transforms_f64, dtype=dtype, device=device)
+            tcp = torch.as_tensor(self._tcp_transform_f64, dtype=dtype, device=device)
+            entry = (
+                jt[:, :3, :3].contiguous(),
+                jt[:, :3, 3].contiguous(),
+                tcp[:3, :3].contiguous(),
+                tcp[:3, 3].contiguous(),
+            )
         self._transforms_cache[key] = entry
         return entry
 

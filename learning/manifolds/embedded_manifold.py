@@ -15,6 +15,8 @@ from learning.manifolds.trajectory_metric import DEFAULT_SOBOLEV_ALPHA
 RFM_BASE_NOISE_STD = 0.05  # normalized tangent-space noise std around current configuration (~0.11 rad/joint)
 RETRACTION_TOL = 1e-5  # Gauss-Newton inference retraction tolerance (~0.01 mm standoff) on M
 INFERENCE_PROJECTION_TOL = 1e-6  # exact Eq. 27 R-BFGS KKT tolerance at ODE inference (< 2e-6 rad, matching float32 net)
+MANIFOLD_FEASIBILITY_TOL = 1e-3  # max |h| and physical box bound tolerance [rad / m] for an on-manifold configuration
+MANIFOLD_CLEARANCE_TOL = 1e-3  # [m] max obstacle/body penetration tolerance matching acados safety slack threshold
 
 
 class EmbeddedManifold(ABC):
@@ -61,6 +63,16 @@ class EmbeddedManifold(ABC):
         """First-order Riemannian retraction ``R_q(v)`` onto ``M`` (``R_q(0) = q``, ``D R_q(0) = I_{T_q M}``,
         Absil et al., 2008, Def. 4.1.1; Chen & Lipman, 2024, Sec. 3.1), defaulting to ``project``."""
         return self.project(q_norm, position_scale)
+
+    def are_clearances_feasible(self, q_norm: torch.Tensor, position_scale: torch.Tensor) -> torch.Tensor:
+        """Per-item boolean mask indicating finite configurations satisfying any embedded obstacle/body clearances."""
+        del position_scale
+        finite = torch.isfinite(q_norm).reshape(q_norm.shape[0], -1).all(dim=1)
+        return finite
+
+    def is_feasible(self, q_norm: torch.Tensor, position_scale: torch.Tensor) -> torch.Tensor:
+        """Per-item boolean mask indicating whether each leading batch item lies feasibly on this manifold."""
+        return self.are_clearances_feasible(q_norm, position_scale)
 
     @abstractmethod
     def sample_base(

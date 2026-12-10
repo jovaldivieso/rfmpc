@@ -11,8 +11,18 @@ from torch.nn import functional as F
 
 from learning.manifolds.closest_point_projector import ClosestPointProjector
 from learning.manifolds.discrete_geodesic_solver import DiscreteGeodesicSolver
-from learning.manifolds.embedded_manifold import RETRACTION_TOL, RFM_BASE_NOISE_STD, EmbeddedManifold
+from learning.manifolds.embedded_manifold import (
+    MANIFOLD_FEASIBILITY_TOL,
+    RETRACTION_TOL,
+    RFM_BASE_NOISE_STD,
+    EmbeddedManifold,
+)
 from learning.manifolds.euclidean_metric import EuclideanMetric
+from learning.manifolds.geodesic_interpolator import (
+    DEFAULT_GEODESIC_INTERPOLATION,
+    GeodesicInterpolator,
+    create_geodesic_interpolator,
+)
 from learning.manifolds.manifold_tangent_projector import (
     ManifoldTangentProjector,
     assemble_block_jacobian,
@@ -39,6 +49,8 @@ class SurfaceConstraintManifold(EmbeddedManifold):
         closest_point_projector: ClosestPointProjector | None = None,
         geodesic_solver: DiscreteGeodesicSolver | None = None,
         metric: TrajectoryMetric | None = None,
+        geodesic_interpolation: str = DEFAULT_GEODESIC_INTERPOLATION,
+        interpolator: GeodesicInterpolator | None = None,
     ) -> None:
         self.kinematics = kinematics
         self.surface = surface
@@ -47,6 +59,9 @@ class SurfaceConstraintManifold(EmbeddedManifold):
         self._bounds_cache: dict[tuple[torch.dtype, torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
         self.tangent_projector = tangent_projector
         self.metric: TrajectoryMetric = EuclideanMetric() if metric is None else metric
+        resolved_interpolator = (
+            interpolator if interpolator is not None else create_geodesic_interpolator(geodesic_interpolation)
+        )
         self.closest_point_projector = (
             closest_point_projector
             if closest_point_projector is not None
@@ -67,6 +82,7 @@ class SurfaceConstraintManifold(EmbeddedManifold):
                 self.closest_point_projector,
                 self.bounds_tensors,
                 metric=self.metric,
+                interpolator=resolved_interpolator,
             )
         )
 
@@ -76,10 +92,11 @@ class SurfaceConstraintManifold(EmbeddedManifold):
         cached = self._bounds_cache.get(key)
         if cached is not None:
             return cached
-        entry = (
-            torch.as_tensor(self._lower_f64, dtype=dtype, device=device),
-            torch.as_tensor(self._upper_f64, dtype=dtype, device=device),
-        )
+        with torch.inference_mode(False):
+            entry = (
+                torch.as_tensor(self._lower_f64, dtype=dtype, device=device),
+                torch.as_tensor(self._upper_f64, dtype=dtype, device=device),
+            )
         self._bounds_cache[key] = entry
         return entry
 
@@ -100,7 +117,10 @@ class SurfaceConstraintManifold(EmbeddedManifold):
         }
 
     def metric_config(self) -> dict[str, Any]:
-        return self.metric.config_metadata()
+        return {
+            **self.metric.config_metadata(),
+            "geodesic_interpolation": self.geodesic_solver.interpolator.name,
+        }
 
     def compute_velocity_loss(
         self,
@@ -185,6 +205,23 @@ class SurfaceConstraintManifold(EmbeddedManifold):
                 torch.clamp(x, lo, hi), scale, lo, hi, tol=RETRACTION_TOL
             )
             return y.to(q_norm.dtype).to(q_norm.device)
+
+    def is_feasible(self, q_norm: torch.Tensor, position_scale: torch.Tensor) -> torch.Tensor:
+        """True per leading batch item where finite, within box limits, and ``max |h| <= MANIFOLD_FEASIBILITY_TOL``."""
+        if q_norm.shape[0] == 0:
+            return torch.empty(0, dtype=torch.bool, device=q_norm.device)
+        with torch.no_grad():
+            q_64, scale = to_cpu_float64(q_norm), to_cpu_float64(position_scale)
+            q_phys = q_64 * scale
+            lo_phys, hi_phys = self.bounds_tensors(torch.float64, scale.device)
+            batch_sz = q_phys.shape[0]
+            finite = torch.isfinite(q_phys).reshape(batch_sz, -1).all(dim=1)
+            box_ok = ((q_phys >= lo_phys - MANIFOLD_FEASIBILITY_TOL) & (q_phys <= hi_phys + MANIFOLD_FEASIBILITY_TOL)).reshape(
+                batch_sz, -1
+            ).all(dim=1)
+            h_vals, _ = self.compute_constraint_and_jacobian(torch.nan_to_num(q_phys))
+            h_ok = (h_vals.abs().reshape(batch_sz, -1).amax(dim=1) <= MANIFOLD_FEASIBILITY_TOL) if h_vals.numel() > 0 else finite
+            return (finite & box_ok & h_ok).to(device=q_norm.device)
 
     def _project_tangent_batched(
         self, base: torch.Tensor, vec: torch.Tensor, position_scale: torch.Tensor

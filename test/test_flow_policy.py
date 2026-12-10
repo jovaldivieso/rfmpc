@@ -608,7 +608,16 @@ class PolicyFactoryTests(unittest.TestCase):
     def test_the_names_are_the_registered_policies(self) -> None:
         self.assertEqual(
             PolicyFactory.names(),
-            ("flow", "maniflow", "safeflow", "safemaniflow", "surfacesafeflow", "obstaclesafemaniflow"),
+            (
+                "flow",
+                "maniflow",
+                "safeflow",
+                "safemaniflow",
+                "surfacesafeflow",
+                "surfacesafemaniflow",
+                "obstaclesafemaniflow",
+                "obstaclemaniflow",
+            ),
         )
 
     def test_a_policy_needs_the_planner_config(self) -> None:
