@@ -43,6 +43,7 @@ GEODESIC_FEASIBILITY_FACTOR = 10.0  # allowed multiplier over PATH_PROJECTION_TO
 EVAL_RESTORE_ITERS = 8  # Gauss-Newton restoration iterations when evaluating a geodesic segment at continuous t
 EVAL_RESTORE_TOL_F32 = 1e-4  # float32 restoration tolerance during evaluate_geodesic on training devices
 COUPLED_GEODESIC_BATCH = 16  # micro-batch size for temporally coupled geodesic solves (cache & memory efficiency)
+SLOPE_PRECOMPUTE_CHUNK = 128  # dataset chunk size when precomputing tangent-cone knot slopes once per round
 
 
 class DiscreteGeodesicSolver:
@@ -350,7 +351,7 @@ class DiscreteGeodesicSolver:
     ) -> torch.Tensor:
         return self.solve_geodesic(x_0, x_1, position_scale, GEODESIC_SEGMENTS).movedim(-2, 1)
 
-    def _project_cone_work(
+    def project_cone_with_metric(
         self,
         x_work: torch.Tensor,
         v_work: torch.Tensor,
@@ -359,17 +360,26 @@ class DiscreteGeodesicSolver:
         hi: torch.Tensor,
         *,
         j_tilde: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, Callable[[torch.Tensor], torch.Tensor], torch.Tensor | None]:
+    ) -> tuple[torch.Tensor, Callable[[torch.Tensor], torch.Tensor], torch.Tensor | None, torch.Tensor | None]:
         """Project ``v_work`` onto ``T^{cone}_{x_work} M`` in the active metric on ``x_work.device``."""
         if j_tilde is None:
             _, j_phys = self._constraint_and_jacobian(x_work * scale)
             j_tilde = j_phys * scale
         bound_eps = PROJECTION_BOUND_EPS if x_work.dtype == torch.float64 else FLOAT32_BOUND_EPS
-        on_bound = bool(((x_work <= lo + bound_eps) | (x_work >= hi - bound_eps)).any())
+        on_bound_row = ((x_work <= lo + bound_eps) | (x_work >= hi - bound_eps)).reshape(len(x_work), -1).any(dim=1)
         if self._metric.is_euclidean:
             proj_fn = self._tangent_projector.build_projector(j_tilde)
-            v_tan = self._tangent_projector.project_tangent_cone(x_work, j_tilde, v_work, lo, hi) if on_bound else proj_fn(v_work)
-            return v_tan, proj_fn, None
+            v_tan = proj_fn(v_work)
+            if bool(on_bound_row.any()):
+                bound_idx = on_bound_row.nonzero(as_tuple=False).reshape(-1)
+                if len(bound_idx) == len(x_work):
+                    v_tan = self._tangent_projector.project_tangent_cone(x_work, j_tilde, v_work, lo, hi)
+                else:
+                    v_tan = v_tan.clone()
+                    v_tan[bound_idx] = self._tangent_projector.project_tangent_cone(
+                        x_work[bound_idx], j_tilde[bound_idx], v_work[bound_idx], lo, hi
+                    )
+            return v_tan, proj_fn, None, None
         coupled = self._metric.is_temporally_coupled and x_work.ndim >= 3 and x_work.shape[-2] > 1
         if self._metric.is_constant:
             g_one = compute_work_metric(x_work[:1], self._metric, scale, coupled)
@@ -381,15 +391,55 @@ class DiscreteGeodesicSolver:
             g_chol = factorize_spd_cholesky(g_mat)
         j_eff = assemble_block_jacobian(j_tilde) if coupled else j_tilde
         proj_fn = self._tangent_projector.build_projector(j_eff, g_mat=g_mat, g_chol=g_chol)
-        v_tan = (
-            self._tangent_projector.project_tangent_cone(x_work, j_eff, v_work, lo, hi, g_mat=g_mat, g_chol=g_chol)
-            if on_bound
-            else proj_fn(v_work)
-        )
-        return v_tan, proj_fn, g_mat
+        v_tan = proj_fn(v_work)
+        if bool(on_bound_row.any()):
+            bound_idx = on_bound_row.nonzero(as_tuple=False).reshape(-1)
+            if len(bound_idx) == len(x_work):
+                v_tan = self._tangent_projector.project_tangent_cone(
+                    x_work, j_eff, v_work, lo, hi, g_mat=g_mat, g_chol=g_chol
+                )
+            else:
+                v_tan = v_tan.clone()
+                v_tan[bound_idx] = self._tangent_projector.project_tangent_cone(
+                    x_work[bound_idx],
+                    j_eff[bound_idx],
+                    v_work[bound_idx],
+                    lo,
+                    hi,
+                    g_mat=g_mat[bound_idx],
+                    g_chol=g_chol[bound_idx],
+                )
+        return v_tan, proj_fn, g_mat, g_chol
+
+    def precompute_geodesic_slopes(self, knots: torch.Tensor, position_scale: torch.Tensor) -> torch.Tensor | None:
+        """Precompute ``knots.shape`` tangent-cone knot slopes in bounded chunks (``None`` if interpolator uses none)."""
+        with torch.no_grad():
+            if len(knots) == 0:
+                return self.interpolator.compute_all_knot_slopes(knots)
+            work_device = torch.device("cpu") if knots.device.type == "mps" else knots.device
+            scale = position_scale.to(device=work_device, dtype=knots.dtype)
+            lo_phys, hi_phys = self._bounds(knots.dtype, work_device)
+            lo, hi = lo_phys / scale, hi_phys / scale
+
+            def project_slopes(q_pts: torch.Tensor, v_pts: torch.Tensor) -> torch.Tensor:
+                return self.project_cone_with_metric(q_pts, v_pts, scale, lo, hi)[0]
+
+            chunks: list[torch.Tensor] = []
+            for start in range(0, len(knots), SLOPE_PRECOMPUTE_CHUNK):
+                k_sub = knots[start : start + SLOPE_PRECOMPUTE_CHUNK].to(device=work_device)
+                s_sub = self.interpolator.compute_all_knot_slopes(k_sub, project_slopes)
+                if s_sub is None:
+                    return None
+                chunks.append(s_sub.to(device=knots.device))
+            return torch.cat(chunks, dim=0)
 
     def evaluate_geodesic_with_metric(
-        self, knots: torch.Tensor, t: torch.Tensor, position_scale: torch.Tensor
+        self,
+        knots: torch.Tensor,
+        t: torch.Tensor,
+        position_scale: torch.Tensor,
+        *,
+        knot_slopes: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, Callable[[torch.Tensor], torch.Tensor], torch.Tensor | None]:
         """Evaluate discrete geodesic ``knots (B, K + 1, ...)`` at ``t (B,)`` in ``[0, 1]``, returning
         ``(x_t, conditional_velocity, tangent_projector, g_mat)`` where ``g_mat`` is ``None`` when Euclidean."""
@@ -397,19 +447,22 @@ class DiscreteGeodesicSolver:
         work_device = torch.device("cpu") if out_device.type == "mps" else out_device
         t_w = t.to(device=work_device, dtype=knots.dtype)
         knots_w = knots.to(device=work_device) if knots.device != work_device else knots
+        slopes_w = None if knot_slopes is None else (knot_slopes.to(device=work_device) if knot_slopes.device != work_device else knot_slopes)
         scale = position_scale.to(device=work_device, dtype=knots.dtype)
         lo_phys, hi_phys = self._bounds(knots.dtype, work_device)
         lo, hi = lo_phys / scale, hi_phys / scale
 
         def project_slopes(q_pts: torch.Tensor, v_pts: torch.Tensor) -> torch.Tensor:
-            return self._project_cone_work(q_pts, v_pts, scale, lo, hi)[0]
+            return self.project_cone_with_metric(q_pts, v_pts, scale, lo, hi)[0]
 
-        x_interp, v_raw = self.interpolator.interpolate(knots_w, t_w, project_slopes=project_slopes)
+        x_interp, v_raw = self.interpolator.interpolate(
+            knots_w, t_w, project_slopes=project_slopes, precomputed_slopes=slopes_w
+        )
         tol = PATH_PROJECTION_TOL if knots.dtype == torch.float64 else EVAL_RESTORE_TOL_F32
         x_t, _, j_tilde = self._closest_point.restore(
             torch.clamp(x_interp, lo, hi), scale, lo, hi, tol=tol, max_iters=EVAL_RESTORE_ITERS
         )
-        conditional_velocity, projector_work, g_mat = self._project_cone_work(
+        conditional_velocity, projector_work, g_mat, _ = self.project_cone_with_metric(
             x_t, v_raw, scale, lo, hi, j_tilde=j_tilde
         )
         projector_out = (
@@ -421,9 +474,16 @@ class DiscreteGeodesicSolver:
         return x_t.to(device=out_device), conditional_velocity.to(device=out_device), projector_out, g_out
 
     def evaluate_geodesic(
-        self, knots: torch.Tensor, t: torch.Tensor, position_scale: torch.Tensor
+        self,
+        knots: torch.Tensor,
+        t: torch.Tensor,
+        position_scale: torch.Tensor,
+        *,
+        knot_slopes: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, Callable[[torch.Tensor], torch.Tensor]]:
         """Evaluate discrete geodesic ``knots (B, K + 1, ...)`` at continuous times ``t (B,)`` in ``[0, 1]``, returning
         ``(x_t, conditional_velocity, tangent_projector)`` on ``t.device``."""
-        x_t, conditional_velocity, projector, _ = self.evaluate_geodesic_with_metric(knots, t, position_scale)
+        x_t, conditional_velocity, projector, _ = self.evaluate_geodesic_with_metric(
+            knots, t, position_scale, knot_slopes=knot_slopes
+        )
         return x_t, conditional_velocity, projector

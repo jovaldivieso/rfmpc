@@ -23,16 +23,7 @@ class PolicyVariant:
 POLICY_VARIANTS: dict[str, PolicyVariant] = {
     "flow": PolicyVariant(use_manifold=False, use_safety_filter=False),
     "maniflow": PolicyVariant(use_manifold=True, use_safety_filter=False),
-    "safeflow": PolicyVariant(use_manifold=False, use_safety_filter=True),
-    "safemaniflow": PolicyVariant(use_manifold=True, use_safety_filter=True),
     "surfacesafeflow": PolicyVariant(use_manifold=False, use_safety_filter=True, use_surface_projector=True),
-    "surfacesafemaniflow": PolicyVariant(use_manifold=True, use_safety_filter=True, use_surface_projector=True),
-    "obstaclesafemaniflow": PolicyVariant(
-        use_manifold=True,
-        use_safety_filter=True,
-        use_surface_projector=True,
-        use_obstacle_manifold=True,
-    ),
     "obstaclemaniflow": PolicyVariant(
         use_manifold=True,
         use_safety_filter=True,

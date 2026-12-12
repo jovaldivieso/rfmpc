@@ -283,9 +283,12 @@ class SurfaceModel(ABC):
         tilt_angles = np.arccos(cos_tilt)
         return pos_errors, tilt_angles
 
-    def compute_body_clearance_and_normal(self, sphere_centers: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def compute_body_clearance_and_normal(
+        self, sphere_centers: np.ndarray, *, cutoff_distance: np.ndarray | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
         """Clearance ``(...,)`` and outward push normal ``(..., 3)`` of the arm's spheres in the projection's rows; the
         penetration check (``compute_body_clearances``) reads it unless a surface refines it."""
+        del cutoff_distance
         return self.compute_signed_distance_and_normal(sphere_centers)
 
     def compute_body_clearances(self, sphere_centers: np.ndarray) -> np.ndarray:

@@ -79,13 +79,46 @@ class FlowTrainingPreparer:
         if samples is not None:
             valid &= np.isfinite(samples.knots).reshape(len(samples), -1).all(axis=1)
 
+        pair_slopes: np.ndarray | None = None
+        sample_slopes: np.ndarray | None = None
+        if not self._manifold.simulation_free:
+            valid_idx = np.flatnonzero(valid)
+            if pairs is not None and len(valid_idx) > 0:
+                started = time.perf_counter()
+                scale_np = self._position_scale.numpy()
+                knots_t = torch.from_numpy(pairs.paths[valid_idx] / scale_np).to(torch.float32)
+                slopes_t = self._manifold.precompute_geodesic_slopes(knots_t, self._position_scale)
+                if slopes_t is not None:
+                    pair_slopes = np.zeros_like(pairs.paths, dtype=np.float32)
+                    pair_slopes[valid_idx] = slopes_t.numpy()
+                    print(
+                        f"Precomputed geodesic knot slopes for {len(valid_idx)} pairs "
+                        f"in {time.perf_counter() - started:.1f} s"
+                    )
+            if samples is not None and len(valid_idx) > 0:
+                started = time.perf_counter()
+                raw_samples = samples.knots[valid_idx]
+                flat_samples = torch.from_numpy(raw_samples.reshape(-1, *raw_samples.shape[2:])).to(torch.float32)
+                slopes_s = self._manifold.precompute_geodesic_slopes(flat_samples, self._position_scale)
+                if slopes_s is not None:
+                    sample_slopes = np.zeros_like(samples.knots, dtype=np.float32)
+                    sample_slopes[valid_idx] = slopes_s.numpy().reshape(raw_samples.shape)
+                    print(
+                        f"Precomputed conditional knot slopes for {len(valid_idx)} frames "
+                        f"in {time.perf_counter() - started:.1f} s"
+                    )
+
         def collate_extras(indices: np.ndarray) -> dict[str, torch.Tensor]:
             extras: dict[str, torch.Tensor] = {}
             if pairs is not None:
                 extras["paths"] = torch.from_numpy(pairs.paths[indices])
+                if pair_slopes is not None:
+                    extras["path_slopes"] = torch.from_numpy(pair_slopes[indices])
             if samples is not None:
                 drawn = torch.randint(samples.knots.shape[1], (len(indices),)).numpy()
                 extras["conditional_knots"] = torch.from_numpy(samples.knots[indices, drawn])
+                if sample_slopes is not None:
+                    extras["conditional_slopes"] = torch.from_numpy(sample_slopes[indices, drawn])
             return extras
 
         return PreparedTrainingData(usable_mask=valid, collate_extras=collate_extras)

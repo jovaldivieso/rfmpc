@@ -21,12 +21,16 @@ from learning.dagger.evaluation import evaluate_policy_rollouts
 from learning.dagger.policy_action import apply_execution_noise, build_policy_actions, make_policy_action_fn
 from learning.dagger.rollout_evaluator import rollout_policy_with_action_fn
 from learning.dagger.rollout_pool import RolloutWorkerSpec
+from learning.flow.flow_policy import FlowPolicy
+from learning.flow.safe_flow_mpc_policy import SafeFlowMPCPolicy
 from learning.policy_factory import PolicyFactory
 from learning.policy_spec import PolicySpec
 from planning.plan import Plan
 from planning.planner import Planner
 from planning.planner_factory import PlannerFactory
 from planning.planner_solve_error import PlannerSolveError
+from planning.projector.projection_config import ProjectionConfig
+from planning.projector.trajectory_projector import TrajectoryProjector
 from test.planner_fixtures import pinned_config, pose_goal, rest_state
 from systems.rollout.seed_utils import (
     action_noise_seed_for_rollout,
@@ -1440,10 +1444,10 @@ class RolloutsWithTheArmTests(unittest.TestCase):
                     policy_block_starts.append(s0)
         np.testing.assert_allclose(queried_states, policy_block_starts, atol=1e-12)
 
-    def test_mixed_collection_pins_guidance_start_distance_and_clears_projector_warm_start_on_expert_blocks(self) -> None:
+    def test_mixed_collection_clears_projector_warm_start_on_expert_blocks(self) -> None:
         horizon = 4
         policy_spec = PolicySpec(
-            policy_type="safeflow",
+            policy_type="flow",
             position_dim=self.simulator.n,
             cond_dim=self.simulator.environment_dim + HISTORY_LENGTH * self.simulator.n,
             history_length=HISTORY_LENGTH,
@@ -1452,21 +1456,21 @@ class RolloutsWithTheArmTests(unittest.TestCase):
             position_scale=tuple(self.simulator.position_scale.tolist()),
             policy_params={"unet_dim": 8, "unet_dim_mults": (1, 2), "num_inference_steps": 2},
         )
-        policy = PolicyFactory.create(policy_spec, self.simulator, self.config)
+        inner = PolicyFactory.create(policy_spec, self.simulator, self.config)
+        assert isinstance(inner, FlowPolicy)
+        policy = SafeFlowMPCPolicy(
+            FlowPolicy(inner.velocity_net, inner.manifold, None, inner.history_length, inner.execution_horizon),
+            TrajectoryProjector(
+                self.simulator, ProjectionConfig.from_mapping(self.config), horizon=horizon, tick_steps=EXECUTION_HORIZON
+            ),
+        )
         policy.network.eval()
         self.simulator.set_goal(self.goal)
-        expected_d0 = max(self.simulator.compute_goal_errors(self.initial_state)[0], 1e-6)
-
-        # Direct contract on SafeFlowMPCPolicy: notify_external_step clears projector chunk guess but keeps d_0.
-        policy.reset(start_distance=expected_d0)
-        self.assertAlmostEqual(policy.inner_policy.guidance._start_distance, expected_d0, places=12)
 
         def _fake_step_action(obs: np.ndarray, hist: np.ndarray) -> np.ndarray:
             return build_policy_actions(self.simulator, policy, obs, hist, torch.device("cpu"))
 
-        # Mixed collection with beta=0.5 across 4 episodes of 6 steps (3 blocks of 2 steps per episode):
-        # verify d_0 stays pinned at t=0 distance and any policy call right after an expert block starts with no stale chunk.
-        guess_before_query: list[tuple[bool, float]] = []
+        guess_before_query: list[bool] = []
         after_expert_count = 0
         consecutive_policy_count = 0
         prev_was_expert = False
@@ -1474,18 +1478,16 @@ class RolloutsWithTheArmTests(unittest.TestCase):
         original_notify = policy.notify_external_step
         original_reset = policy.reset
 
-        def tracked_reset(start_distance: float | None = None) -> None:
+        def tracked_reset() -> None:
             nonlocal prev_was_expert
             prev_was_expert = False
-            original_reset(start_distance)
-            self.assertAlmostEqual(policy.inner_policy.guidance._start_distance, expected_d0, places=6)
+            original_reset()
 
         def tracked_notify() -> None:
             nonlocal prev_was_expert
             prev_was_expert = True
             original_notify()
             self.assertIsNone(policy.projector.next_chunk_guess())
-            self.assertAlmostEqual(policy.inner_policy.guidance._start_distance, expected_d0, places=6)
 
         def tracked_action(obs: np.ndarray, hist: np.ndarray) -> np.ndarray:
             nonlocal prev_was_expert, after_expert_count, consecutive_policy_count
@@ -1495,7 +1497,7 @@ class RolloutsWithTheArmTests(unittest.TestCase):
                 self.assertFalse(has_guess)
             elif guess_before_query:
                 consecutive_policy_count += 1
-            guess_before_query.append((has_guess, float(policy.inner_policy.guidance._start_distance)))
+            guess_before_query.append(has_guess)
             prev_was_expert = False
             return _fake_step_action(obs, hist)
 
@@ -1512,8 +1514,7 @@ class RolloutsWithTheArmTests(unittest.TestCase):
         self.assertGreater(after_expert_count, 0)
         self.assertGreater(consecutive_policy_count, 0)
         self.assertEqual(metrics.policy_solve_fallbacks, 0)
-        for _, d0 in guess_before_query:
-            self.assertAlmostEqual(d0, expected_d0, places=6)
+        self.assertTrue(any(guess_before_query))
 
 
 if __name__ == "__main__":

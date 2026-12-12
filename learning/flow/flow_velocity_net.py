@@ -124,6 +124,8 @@ class FlowVelocityNet(nn.Module):
         manifold: EmbeddedManifold | None = None,
         anchor_q: torch.Tensor | None = None,
         conditional_knots: torch.Tensor | None = None,
+        path_slopes: torch.Tensor | None = None,
+        conditional_slopes: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Conditional flow-matching MSE loss along discrete geodesics on ``manifold`` (Chen & Lipman, Eq. 9-10).
 
@@ -136,19 +138,32 @@ class FlowVelocityNet(nn.Module):
         active_manifold: EmbeddedManifold = EuclideanManifold() if manifold is None else manifold
         scale = self.position_scale.to(device=positions.device, dtype=positions.dtype)
         t = sample_flow_time(self._flow_time_distribution, (positions.shape[0], 1), positions.device, positions.dtype)[:, 0]
+        knot_slopes: torch.Tensor | None = None
         if conditional_knots is not None:
             knots = conditional_knots.to(device=positions.device) if positions.device.type != "mps" else conditional_knots
+            if conditional_slopes is not None:
+                knot_slopes = (
+                    conditional_slopes.to(device=positions.device) if positions.device.type != "mps" else conditional_slopes
+                )
         elif paths is not None:
             if positions.device.type == "mps" and not active_manifold.simulation_free:
                 knots = paths.to(dtype=positions.dtype) / scale.detach().cpu()
             else:
                 knots = paths.to(device=positions.device, dtype=positions.dtype) / scale
+            if path_slopes is not None:
+                knot_slopes = (
+                    path_slopes.to(dtype=positions.dtype)
+                    if (positions.device.type == "mps" and not active_manifold.simulation_free)
+                    else path_slopes.to(device=positions.device, dtype=positions.dtype)
+                )
         else:
             q_anchor = positions[:, 0, :] if anchor_q is None else anchor_q
             x_0 = active_manifold.sample_base((q_anchor / scale).unsqueeze(1).expand_as(positions), scale)
             x_1 = active_manifold.project(positions / scale, scale)
             knots = active_manifold.compute_geodesic_knots(x_0, x_1, scale)
-        x_t, target_velocity, projector, loss_fn = active_manifold.evaluate_geodesic_and_loss_fn(knots, t, scale)
+        x_t, target_velocity, projector, loss_fn = active_manifold.evaluate_geodesic_and_loss_fn(
+            knots, t, scale, knot_slopes=knot_slopes
+        )
         pred_velocity = self.predict_velocity(x_t.flatten(1), obs_cond, t)
         pred_velocity = projector(pred_velocity.view_as(x_t))
         return loss_fn(pred_velocity, target_velocity)

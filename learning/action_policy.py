@@ -44,7 +44,7 @@ class ActionPolicy(ABC):
         """The jerks ``(1, H, nu)`` executing the policy's plan, of which the first control period is applied."""
 
     @abstractmethod
-    def reset(self, start_distance: float | None = None) -> None:
+    def reset(self) -> None:
         """Reset episode-local state at the start of an episode."""
 
     def notify_external_step(self) -> None:

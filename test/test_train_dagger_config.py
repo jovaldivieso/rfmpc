@@ -40,6 +40,7 @@ from learning.flow.safe_flow_mpc_policy import SafeFlowMPCPolicy
 from learning.train_dagger import DaggerConfig, DaggerTrainer
 
 EXPERT_CONFIG_PATH = os.path.join(PROJECT_ROOT, "scripts", "config", "franka_config.yaml")
+SURFACE_EXPERT_CONFIG_PATH = os.path.join(PROJECT_ROOT, "scripts", "config", "franka_sphere_wipe_config.yaml")
 
 
 def _minimal_dagger_config(**overrides: object) -> DaggerConfig:
@@ -526,8 +527,9 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
     EXECUTION_HORIZON = 2
     COND_DIM = 81 + 3 * 7  # goal in the TCP frame and sphere centers, last positions
 
-    def _expert_config(self) -> dict:
-        return load_and_validate_system_config(EXPERT_CONFIG_PATH)
+    def _expert_config(self, policy_type: str = "flow") -> dict:
+        path = SURFACE_EXPERT_CONFIG_PATH if policy_type in ("surfacesafeflow", "maniflow", "obstaclemaniflow") else EXPERT_CONFIG_PATH
+        return load_and_validate_system_config(path)
 
     def _setup_trainer(self, policy_type: str, **overrides: object) -> DaggerTrainer:
         # setup() seeds the process-wide RNGs and turns on deterministic algorithms (warn only).
@@ -540,7 +542,7 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
         trainer = DaggerTrainer(
             _minimal_dagger_config(
                 **{
-                    "experiment_config": self._expert_config(),
+                    "experiment_config": self._expert_config(policy_type),
                     "dataset_root": tmpdir / "dataset",
                     "checkpoint_dir": tmpdir / "checkpoints",
                     "prediction_horizon": self.PREDICTION_HORIZON,
@@ -612,7 +614,7 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
         self.assertIs(compute_loss.call_args.args[2], batch[2])
 
     def test_rollouts_use_a_cpu_copy_of_the_policy_that_holds_the_averaged_weights(self) -> None:
-        for policy_type in ("flow", "safeflow"):
+        for policy_type in ("flow", "surfacesafeflow"):
             with self.subTest(policy_type=policy_type):
                 trainer = self._setup_trainer(policy_type)
                 self.assertIsNot(trainer.rollout_policy, trainer.policy)
@@ -663,7 +665,7 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
     def test_a_safeflow_run_can_start_from_the_weights_of_a_flow_checkpoint(self) -> None:
         saved, path = self._saved_checkpoint()
 
-        resumed = self._setup_trainer("safeflow", init_checkpoint=path)
+        resumed = self._setup_trainer("surfacesafeflow", init_checkpoint=path)
 
         for name, value in saved.policy.network.state_dict().items():
             torch.testing.assert_close(resumed.policy.network.state_dict()[name], value)
@@ -778,7 +780,7 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
         return seen, resolve
 
     def test_a_safeflow_round_trains_only_on_the_frames_with_a_path_and_resolves_its_steps_from_them(self) -> None:
-        trainer = self._setup_trainer("safeflow")
+        trainer = self._setup_trainer("surfacesafeflow")
 
         seen, resolve = self._train_safeflow_round(trainer, [True, False, True, True, False, True])
 
@@ -787,7 +789,7 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
         self.assertIn("Training on 4 of 6 aggregated frames", self.output)
 
     def test_a_safeflow_round_collates_its_batches_with_the_safe_pairs(self) -> None:
-        trainer = self._setup_trainer("safeflow")
+        trainer = self._setup_trainer("surfacesafeflow")
         collate_extras = lambda indices: {}
         prepared = PreparedTrainingData(usable_mask=np.array([True, True]), collate_extras=collate_extras)
 
@@ -802,7 +804,7 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
         collate.assert_called_once_with(self.PREDICTION_HORIZON, collate_extras)
 
     def test_a_safeflow_round_without_any_frame_with_a_path_is_rejected(self) -> None:
-        trainer = self._setup_trainer("safeflow")
+        trainer = self._setup_trainer("surfacesafeflow")
 
         with self.assertRaisesRegex(RuntimeError, "No valid frame of the dataset"):
             self._train_safeflow_round(trainer, [False, False])
@@ -851,14 +853,14 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
         self.assertGreaterEqual(save.call_args.kwargs["timing"].total, 0.0)
 
     def test_setup_builds_the_safeflow_projector_on_the_trainers_simulator(self) -> None:
-        trainer = self._setup_trainer("safeflow")
+        trainer = self._setup_trainer("surfacesafeflow")
 
         self.assertIsInstance(trainer.policy, SafeFlowMPCPolicy)
         self.assertEqual(trainer.policy.projector.N, self.PREDICTION_HORIZON)
         self.assertIs(trainer.policy.projector.sim, trainer.simulator)
 
     def test_checkpoints_follow_the_documented_schema_and_rebuild_a_flow_policy(self) -> None:
-        for policy_type in ("flow", "safeflow"):
+        for policy_type in ("flow", "surfacesafeflow"):
             with self.subTest(policy_type=policy_type):
                 trainer = self._setup_trainer(policy_type)
                 checkpoint_dir = trainer.cfg.checkpoint_dir
@@ -890,15 +892,12 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
                 expected_flow_config = {
                     "num_inference_steps": self.NUM_INFERENCE_STEPS,
                     "position_scale": torch.as_tensor(trainer.simulator.position_scale, dtype=torch.float32).tolist(),
-                    "use_guidance": FlowConfig().use_guidance,
                     "trajectory_metric": FlowConfig().trajectory_metric,
                     "sobolev_alpha": FlowConfig().sobolev_alpha,
                 }
-                if policy_type == "safeflow":
-                    expected_flow_config["use_conflict_resolver"] = FlowConfig().use_conflict_resolver
                 self.assertEqual(checkpoint["flow_config"], expected_flow_config)
 
-                # 'flow' and 'safeflow' checkpoints are interchangeable: a bare FlowPolicy rebuilt
+                # 'flow' and 'surfacesafeflow' checkpoints are interchangeable: a bare FlowPolicy rebuilt
                 # from the checkpoint's own metadata loads either one natively via policy.network.
                 rebuilt = PolicyFactory.create(
                     PolicySpec(

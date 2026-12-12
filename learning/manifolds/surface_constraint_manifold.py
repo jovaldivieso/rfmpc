@@ -268,14 +268,27 @@ class SurfaceConstraintManifold(EmbeddedManifold):
         with torch.no_grad():
             return self.geodesic_solver.compute_geodesic_knots(x_0, x_1, position_scale)
 
+    def precompute_geodesic_slopes(self, knots: torch.Tensor, position_scale: torch.Tensor) -> torch.Tensor | None:
+        return self.geodesic_solver.precompute_geodesic_slopes(knots, position_scale)
+
     def evaluate_geodesic(
-        self, knots: torch.Tensor, t: torch.Tensor, position_scale: torch.Tensor
+        self,
+        knots: torch.Tensor,
+        t: torch.Tensor,
+        position_scale: torch.Tensor,
+        *,
+        knot_slopes: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, Callable[[torch.Tensor], torch.Tensor]]:
         with torch.no_grad():
-            return self.geodesic_solver.evaluate_geodesic(knots, t, position_scale)
+            return self.geodesic_solver.evaluate_geodesic(knots, t, position_scale, knot_slopes=knot_slopes)
 
     def evaluate_geodesic_and_loss_fn(
-        self, knots: torch.Tensor, t: torch.Tensor, position_scale: torch.Tensor
+        self,
+        knots: torch.Tensor,
+        t: torch.Tensor,
+        position_scale: torch.Tensor,
+        *,
+        knot_slopes: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -284,7 +297,7 @@ class SurfaceConstraintManifold(EmbeddedManifold):
     ]:
         with torch.no_grad():
             x_t, target_velocity, projector, g_mat = self.geodesic_solver.evaluate_geodesic_with_metric(
-                knots, t, position_scale
+                knots, t, position_scale, knot_slopes=knot_slopes
             )
 
         if self.metric.is_euclidean or g_mat is None:

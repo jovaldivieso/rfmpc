@@ -38,12 +38,20 @@ class GeodesicInterpolator(ABC):
 
     name: str
 
+    def compute_all_knot_slopes(
+        self, knots: torch.Tensor, project_slopes: SlopeProjectFn | None = None
+    ) -> torch.Tensor | None:
+        """Optionally precompute all ``knots.shape`` tangent slopes once per dataset (``None`` if unused)."""
+        del knots, project_slopes
+        return None
+
     @abstractmethod
     def interpolate(
         self,
         knots: torch.Tensor,
         t: torch.Tensor,
         project_slopes: SlopeProjectFn | None = None,
+        precomputed_slopes: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return ``(x_raw, v_raw)`` evaluated at normalized times ``t`` on the same device as ``t``."""
 
@@ -58,8 +66,9 @@ class LinearGeodesicInterpolator(GeodesicInterpolator):
         knots: torch.Tensor,
         t: torch.Tensor,
         project_slopes: SlopeProjectFn | None = None,
+        precomputed_slopes: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        del project_slopes
+        del project_slopes, precomputed_slopes
         segments = knots.shape[1] - 1
         pos = t.to(dtype=knots.dtype).clamp(0.0, 1.0) * float(segments)
         seg = pos.floor().clamp(0, segments - 1).long()
@@ -112,11 +121,30 @@ class TangentHermiteGeodesicInterpolator(GeodesicInterpolator):
         m_end = torch.where(hr_view, int_end, edge_end)
         return q_start, q_end, m_start, m_end
 
+    def compute_all_knot_slopes(
+        self, knots: torch.Tensor, project_slopes: SlopeProjectFn | None = None
+    ) -> torch.Tensor:
+        """Vectorized Fritsch--Carlson PCHIP slopes across all ``K + 1`` knots, optionally projected via ``project_slopes``."""
+        segments = knots.shape[1] - 1
+        m_seg = float(segments) * (knots[:, 1:] - knots[:, :-1])
+        if segments == 1:
+            slopes = torch.cat([m_seg, m_seg], dim=1)
+        else:
+            interior = _uniform_pchip_interior_slopes(m_seg[:, :-1], m_seg[:, 1:])
+            s_start = _uniform_pchip_edge_slopes(m_seg[:, :1], m_seg[:, 1:2])
+            s_end = _uniform_pchip_edge_slopes(m_seg[:, -1:], m_seg[:, -2:-1])
+            slopes = torch.cat([s_start, interior, s_end], dim=1)
+        if project_slopes is not None and len(knots) > 0:
+            tail = knots.shape[2:]
+            slopes = project_slopes(knots.reshape(-1, *tail), slopes.reshape(-1, *tail)).reshape(knots.shape)
+        return slopes
+
     def interpolate(
         self,
         knots: torch.Tensor,
         t: torch.Tensor,
         project_slopes: SlopeProjectFn | None = None,
+        precomputed_slopes: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         segments = knots.shape[1] - 1
         out_device = t.device
@@ -126,19 +154,26 @@ class TangentHermiteGeodesicInterpolator(GeodesicInterpolator):
         s = (pos - seg_k.to(dtype=knots.dtype)).view(len(t), *([1] * (knots.ndim - 2)))
         rows = torch.arange(len(t), device=knots.device)
 
-        q_start, q_end, m_start, m_end = self._knot_slopes(knots, rows, seg_k)
-        q_start = q_start.to(device=out_device)
-        q_end = q_end.to(device=out_device)
-        m_start = m_start.to(device=out_device)
-        m_end = m_end.to(device=out_device)
-        s = s.to(device=out_device)
+        if precomputed_slopes is not None:
+            q_start = knots[rows, seg_k].to(device=out_device)
+            q_end = knots[rows, seg_k + 1].to(device=out_device)
+            m_start = precomputed_slopes[rows, seg_k].to(device=out_device, dtype=knots.dtype)
+            m_end = precomputed_slopes[rows, seg_k + 1].to(device=out_device, dtype=knots.dtype)
+            s = s.to(device=out_device)
+        else:
+            q_start, q_end, m_start, m_end = self._knot_slopes(knots, rows, seg_k)
+            q_start = q_start.to(device=out_device)
+            q_end = q_end.to(device=out_device)
+            m_start = m_start.to(device=out_device)
+            m_end = m_end.to(device=out_device)
+            s = s.to(device=out_device)
 
-        if project_slopes is not None:
-            q_both = torch.cat([q_start, q_end], dim=0)
-            m_both = torch.cat([m_start, m_end], dim=0)
-            proj_both = project_slopes(q_both, m_both)
-            b_sz = len(t)
-            m_start, m_end = proj_both[:b_sz], proj_both[b_sz:]
+            if project_slopes is not None:
+                q_both = torch.cat([q_start, q_end], dim=0)
+                m_both = torch.cat([m_start, m_end], dim=0)
+                proj_both = project_slopes(q_both, m_both)
+                b_sz = len(t)
+                m_start, m_end = proj_both[:b_sz], proj_both[b_sz:]
 
         h = 1.0 / float(segments)
         s2 = s * s

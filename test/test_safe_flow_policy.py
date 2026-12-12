@@ -16,6 +16,7 @@ sys.path.insert(0, PROJECT_ROOT)
 from planning.config import validate_system_config
 from systems.franka.franka_system import Q_READY, FrankaSystem
 from learning.dagger.policy_action import build_policy_actions
+from learning.flow.flow_policy import FlowPolicy
 from learning.policy_factory import PolicyFactory
 from learning.policy_spec import PolicySpec
 from learning.flow.safe_flow_mpc_policy import SafeFlowMPCPolicy
@@ -77,17 +78,7 @@ def _policy_input(simulator: FrankaSystem, state: np.ndarray) -> dict[str, torch
     }
 
 
-class _NoGuidance:
-    """Hands the proposal on as it is: the tests of the projection wiring need what the projector is handed unmoved."""
-
-    def guide(self, environment_state, state, proposal):
-        return proposal
-
-    def reset(self) -> None:
-        pass
-
-
-def _policy_spec(simulator, policy_type: str = "safeflow", **options) -> PolicySpec:
+def _policy_spec(simulator, policy_type: str = "flow", **options) -> PolicySpec:
     """The flow conditions on the environment_state (the goal in the TCP frame) and the history of positions; its chunk
     is positions, scaled by half the range of their joints exactly as DaggerTrainer passes it."""
     policy_params = {"unet_dim": 8, "unet_dim_mults": (1, 2), "num_inference_steps": 2}
@@ -107,16 +98,15 @@ def _policy_spec(simulator, policy_type: str = "safeflow", **options) -> PolicyS
     )
 
 
-def _build_safe_flow_policy(simulator, planner_config=None, *, guided=False, **policy_options) -> SafeFlowMPCPolicy:
-    # planner_config defaults to the validated expert config, as it does in the trainer. The tests of the projection
-    # wiring run unguided: the flow's guidance (test_pose_guidance.py) would move what the projector is handed.
-    policy = PolicyFactory.create(
-        _policy_spec(simulator, **policy_options), simulator, _validated_config() if planner_config is None else planner_config
+def _build_safe_flow_policy(simulator, planner_config=None, **policy_options) -> SafeFlowMPCPolicy:
+    cfg = _validated_config() if planner_config is None else planner_config
+    inner = PolicyFactory.create(_policy_spec(simulator, "flow", **policy_options), simulator, cfg)
+    assert isinstance(inner, FlowPolicy)
+    projector = TrajectoryProjector(simulator, ProjectionConfig.from_mapping(cfg), horizon=HORIZON, tick_steps=EXECUTION)
+    return SafeFlowMPCPolicy(
+        FlowPolicy(inner.velocity_net, inner.manifold, None, inner.history_length, inner.execution_horizon),
+        projector,
     )
-    assert isinstance(policy, SafeFlowMPCPolicy)
-    if not guided:
-        policy.inner_policy.guidance = _NoGuidance()
-    return policy
 
 
 def _hold_chunk(state: np.ndarray, horizon: int = HORIZON) -> np.ndarray:
@@ -327,7 +317,7 @@ class PolicyFactorySafeFlowTests(unittest.TestCase):
     def test_requires_the_planner_config(self) -> None:
         simulator = _build_simulator()
         with self.assertRaises(TypeError):
-            PolicyFactory.create(_policy_spec(simulator), simulator)
+            PolicyFactory.create(_policy_spec(simulator, "surfacesafeflow"), simulator)
 
     def test_projector_is_sized_by_the_prediction_horizon_and_keeps_the_arms_rest_indices(self) -> None:
         policy = _build_safe_flow_policy(_build_simulator())
@@ -397,19 +387,6 @@ class SelectActionProjectionTests(unittest.TestCase):
         self.assertEqual(tuple(action.shape), (1, HORIZON, simulator.nu))
         np.testing.assert_allclose(action[0].numpy(), last_projection.actions, atol=1e-4)
         self.assertTrue(np.all(np.abs(last_projection.actions) <= simulator.max_action + 1e-6))
-
-    def test_the_projector_is_handed_the_guided_proposal(self) -> None:
-        simulator = _build_simulator()
-        policy = _build_safe_flow_policy(simulator, guided=True)
-        _zero_the_network(policy)
-        calls = self._recording_projector(policy)
-        goal_ward = np.full((HORIZON, simulator.n), 0.25)
-
-        with mock.patch.object(policy.inner_policy.guidance, "guide", return_value=goal_ward) as guide:
-            policy.select_action(_rest_observation_dict(simulator))
-
-        self.assertEqual(guide.call_count, policy.inner_policy.velocity_net.num_inference_steps)
-        np.testing.assert_allclose(calls[1][1], goal_ward)  # the first call projects the start, the next the guided proposal
 
     def test_the_projected_positions_are_safe_whatever_the_proposal(self) -> None:
         simulator = _build_simulator()

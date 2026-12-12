@@ -371,13 +371,9 @@ def load_policy(
         execution_horizon = load_execution_horizon(policy_config_path, prediction_horizon)
         resolved_flow_cfg = load_flow_config(policy_config_path)
         num_inference_steps = resolved_flow_cfg.num_inference_steps
-        use_guidance = resolved_flow_cfg.use_guidance
-        use_conflict_resolver = resolved_flow_cfg.use_conflict_resolver
     else:
         execution_horizon = int(checkpoint.get("execution_horizon", 1))  # absent: a run that executed one step per call
         num_inference_steps = int(flow_config["num_inference_steps"])
-        use_guidance = bool(flow_config.get("use_guidance", default_flow.use_guidance))
-        use_conflict_resolver = bool(flow_config.get("use_conflict_resolver", default_flow.use_conflict_resolver))
     spec = PolicySpec(
         policy_type=policy_type,
         position_dim=action_dim,
@@ -395,8 +391,6 @@ def load_policy(
             "geodesic_interpolation": str(
                 flow_config.get("geodesic_interpolation", default_flow.geodesic_interpolation)
             ),
-            "use_guidance": use_guidance,
-            "use_conflict_resolver": use_conflict_resolver,
         },
     )
     policy = PolicyFactory.create(spec, simulator, planner_config)

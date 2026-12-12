@@ -10,7 +10,6 @@ import torch
 from learning.data_utils import format_dataset_frame
 from planning.planner import Planner
 from planning.planner_solve_error import PlannerSolveError
-from systems.dynamics.triple_integrator_base import TripleIntegratorBase
 from systems.rollout.position_history import PositionHistory
 from systems.rollout.rollout_termination_tracker import RolloutTerminationTracker
 from systems.rollout.seed_utils import (
@@ -143,10 +142,7 @@ class RolloutCollector:
             settings.action_noise_seed, rollout_index=attempt_index, round_index=settings.round_index
         )
         if self.policy_reset_fn is not None:
-            if isinstance(self.simulator, TripleIntegratorBase):
-                self.policy_reset_fn(self.simulator.compute_goal_errors(state)[0])
-            else:
-                self.policy_reset_fn()
+            self.policy_reset_fn()
         self.expert_planner.reset()
         history = PositionHistory(self.simulator.n, settings.history_length)
         history.reset(state)

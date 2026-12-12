@@ -86,9 +86,19 @@ class EmbeddedManifold(ABC):
     ) -> torch.Tensor:
         """Discrete geodesic knots ``(B, K + 1, ...)`` on ``M`` connecting ``x_0`` to ``x_1``."""
 
+    def precompute_geodesic_slopes(self, knots: torch.Tensor, position_scale: torch.Tensor) -> torch.Tensor | None:
+        """Optionally precompute tangent-cone knot slopes for cached discrete geodesics (``None`` if unused)."""
+        del knots, position_scale
+        return None
+
     @abstractmethod
     def evaluate_geodesic(
-        self, knots: torch.Tensor, t: torch.Tensor, position_scale: torch.Tensor
+        self,
+        knots: torch.Tensor,
+        t: torch.Tensor,
+        position_scale: torch.Tensor,
+        *,
+        knot_slopes: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, Callable[[torch.Tensor], torch.Tensor]]:
         """Evaluate ``knots (B, K + 1, ...)`` at continuous flow times ``t (B,)`` in ``[0, 1]``, returning
         ``(x_t, conditional_velocity, tangent_projector)`` where ``x_t in M`` and
@@ -114,7 +124,12 @@ class EmbeddedManifold(ABC):
         return F.mse_loss(pred_velocity, target_velocity)
 
     def evaluate_geodesic_and_loss_fn(
-        self, knots: torch.Tensor, t: torch.Tensor, position_scale: torch.Tensor
+        self,
+        knots: torch.Tensor,
+        t: torch.Tensor,
+        position_scale: torch.Tensor,
+        *,
+        knot_slopes: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -122,7 +137,7 @@ class EmbeddedManifold(ABC):
         Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     ]:
         """Evaluate geodesic and return ``(x_t, target_velocity, tangent_projector, loss_fn)`` reusing metric work."""
-        x_t, target_velocity, projector = self.evaluate_geodesic(knots, t, position_scale)
+        x_t, target_velocity, projector = self.evaluate_geodesic(knots, t, position_scale, knot_slopes=knot_slopes)
 
         def loss_fn(pred_velocity: torch.Tensor, tgt_velocity: torch.Tensor) -> torch.Tensor:
             return self.compute_velocity_loss(x_t, pred_velocity, tgt_velocity, position_scale)

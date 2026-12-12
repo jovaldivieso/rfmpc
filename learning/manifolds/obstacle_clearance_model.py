@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import numpy as np
+import torch
 
+from learning.manifolds.torch_serial_chain_kinematics import TorchSerialChainKinematics
 from systems.collision.sphere_collision_model import COLLISION_BUFFER
 from systems.dynamics.triple_integrator_base import TripleIntegratorBase
 
 SPHERE_EVAL_BUCKETS: tuple[int, ...] = (1, 4, 16, 64)  # bucketed batch sizes bounding CasADi sphere-map compilations
 SPHERE_EVAL_MAX_CHUNK = SPHERE_EVAL_BUCKETS[-1]  # maximum chunk size per CasADi batched evaluation
 CLEARANCE_DIST_FLOOR = 1e-9  # [m] avoids division by zero at exact center overlap
+CLEARANCE_SCREEN_MARGIN = 0.025  # [m] AABB early culling margin exceeding SQP/tangent active margins (0.02 m)
 BOX_SLACK_PENALTY = 1e10  # quadratic slack penalty on box bounds inside SQP subproblems
 CLEARANCE_SLACK_PENALTY = 1e10  # quadratic slack penalty on obstacle/body clearances inside SQP subproblems
 CONE_SLACK_PENALTY = 1e10  # quadratic slack penalty ensuring tangent-cone QP feasibility when rows conflict
@@ -27,6 +30,37 @@ class ObstacleClearanceModel:
         else:
             self._obs_pos = np.zeros((0, 3), dtype=float)
             self._obs_rad = np.zeros(0, dtype=float)
+        self._chain_kin: TorchSerialChainKinematics | None = None
+        self._sphere_parent_idx: torch.Tensor | None = None
+        self._sphere_local_centers: torch.Tensor | None = None
+        self._sphere_ancestor_mask: torch.Tensor | None = None
+        self._sphere_radii = np.zeros(0, dtype=float)
+        self._init_vectorized_sphere_kinematics()
+
+    def _init_vectorized_sphere_kinematics(self) -> None:
+        kinematics = getattr(self.sim, "kinematics", None)
+        sphere_specs = None if kinematics is None else getattr(kinematics, "sphere_specs", None)
+        if not sphere_specs or not hasattr(self.sim, "model") or not hasattr(self.sim, "tcp_id"):
+            return
+        chain_kin = TorchSerialChainKinematics(self.sim.model, self.sim.tcp_id)
+        if not chain_kin.is_identity_idx_q:
+            return
+        parent_indices = [int(joint) - 1 for joint, _, _ in sphere_specs]
+        if any(idx < 0 or idx >= chain_kin.n for idx in parent_indices):
+            return
+        with torch.inference_mode(False):
+            p_idx = torch.tensor(parent_indices, dtype=torch.long)
+            local_c = torch.tensor(
+                np.stack([np.asarray(center, dtype=np.float64) for _, center, _ in sphere_specs]),
+                dtype=torch.float64,
+            )
+            j_cols = torch.arange(chain_kin.n, dtype=torch.long).unsqueeze(0)
+            ancestor = (j_cols <= p_idx.unsqueeze(1)).to(dtype=torch.float64).unsqueeze(-1)
+        self._chain_kin = chain_kin
+        self._sphere_parent_idx = p_idx
+        self._sphere_local_centers = local_c
+        self._sphere_ancestor_mask = ancestor
+        self._sphere_radii = np.array([float(radius) for _, _, radius in sphere_specs], dtype=float)
 
     @property
     def clearance_buffer(self) -> float:
@@ -44,6 +78,15 @@ class ObstacleClearanceModel:
         return SPHERE_EVAL_MAX_CHUNK
 
     def _eval_sphere_centers_chunked(self, q_phys_2d: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        if self._chain_kin is not None:
+            assert self._sphere_parent_idx is not None and self._sphere_local_centers is not None
+            with torch.no_grad():
+                q_t = torch.as_tensor(q_phys_2d, dtype=torch.float64)
+                origins, rots, _ = self._chain_kin.joint_frames_and_axes(q_t)
+                o_s = origins[:, self._sphere_parent_idx, :]
+                r_s = rots[:, self._sphere_parent_idx, :, :]
+                centers_t = o_s + torch.einsum("bsij,sj->bsi", r_s, self._sphere_local_centers)
+            return centers_t.numpy(), self._sphere_radii
         total = len(q_phys_2d)
         centers_parts: list[np.ndarray] = []
         radii = np.zeros(0, dtype=float)
@@ -59,6 +102,22 @@ class ObstacleClearanceModel:
         return np.concatenate(centers_parts, axis=0), radii
 
     def _eval_spheres_chunked(self, q_phys_2d: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if self._chain_kin is not None:
+            assert (
+                self._sphere_parent_idx is not None
+                and self._sphere_local_centers is not None
+                and self._sphere_ancestor_mask is not None
+            )
+            with torch.no_grad():
+                q_t = torch.as_tensor(q_phys_2d, dtype=torch.float64)
+                origins, rots, axes = self._chain_kin.joint_frames_and_axes(q_t)
+                o_s = origins[:, self._sphere_parent_idx, :]
+                r_s = rots[:, self._sphere_parent_idx, :, :]
+                centers_t = o_s + torch.einsum("bsij,sj->bsi", r_s, self._sphere_local_centers)
+                rel = centers_t.unsqueeze(-2) - origins.unsqueeze(-3)
+                cross = torch.linalg.cross(axes.unsqueeze(-3).expand_as(rel), rel, dim=-1)
+                jac_t = (cross * self._sphere_ancestor_mask).transpose(-1, -2)
+            return centers_t.numpy(), jac_t.numpy(), self._sphere_radii
         total = len(q_phys_2d)
         centers_parts: list[np.ndarray] = []
         jac_parts: list[np.ndarray] = []
@@ -75,7 +134,9 @@ class ObstacleClearanceModel:
             jac_parts.append(jacobians[:actual])
         return np.concatenate(centers_parts, axis=0), np.concatenate(jac_parts, axis=0), radii
 
-    def _clearances_from_centers(self, centers: np.ndarray, radii: np.ndarray) -> np.ndarray:
+    def _clearances_from_centers(
+        self, centers: np.ndarray, radii: np.ndarray, *, screen_margin: float | None = None
+    ) -> np.ndarray:
         blocks: list[np.ndarray] = []
         if len(self._obs_rad) > 0:
             diff = centers[:, :, None, :] - self._obs_pos[None, None, :, :]
@@ -83,19 +144,23 @@ class ObstacleClearanceModel:
             g_obs = dist - (radii[None, :, None] + self._obs_rad[None, None, :] + self._clearance_buffer)
             blocks.append(g_obs.reshape(len(centers), -1))
         if self.sim.surface is not None:
-            d_body, _ = self.sim.surface.compute_body_clearance_and_normal(centers)
-            g_body = d_body - (np.asarray(radii, dtype=float)[None, :] + self.sim.surface.sphere_margin)
+            radii_arr = np.asarray(radii, dtype=float)[None, :]
+            cutoff = None if screen_margin is None else (radii_arr + self.sim.surface.sphere_margin + float(screen_margin))
+            d_body, _ = self.sim.surface.compute_body_clearance_and_normal(centers, cutoff_distance=cutoff)
+            g_body = d_body - (radii_arr + self.sim.surface.sphere_margin)
             blocks.append(g_body)
         return np.concatenate(blocks, axis=1)
 
-    def compute_clearances(self, q_phys_2d: np.ndarray) -> np.ndarray:
+    def compute_clearances(self, q_phys_2d: np.ndarray, *, screen_margin: float | None = None) -> np.ndarray:
         """Compute signed clearances ``g (N, P)`` [m] without sphere Jacobians for fast screening and line search."""
         if len(q_phys_2d) == 0 or not self.has_clearances:
             return np.zeros((len(q_phys_2d), 0), dtype=float)
         centers, radii = self._eval_sphere_centers_chunked(q_phys_2d)
-        return self._clearances_from_centers(centers, radii)
+        return self._clearances_from_centers(centers, radii, screen_margin=screen_margin)
 
-    def compute_clearance_and_jacobian(self, q_phys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def compute_clearance_and_jacobian(
+        self, q_phys: np.ndarray, *, screen_margin: float | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
         """Compute signed clearances ``g (..., P)`` [m] and physical Jacobians ``A (..., P, n)`` for all obstacles
         and arm-body surface checks along ``q_phys (..., n)``. Feasible region satisfies ``g >= 0``."""
         q_arr = np.asarray(q_phys, dtype=float)
@@ -120,8 +185,10 @@ class ObstacleClearanceModel:
             a_blocks.append(a_obs.reshape(len(q_2d), -1, n))
 
         if self.sim.surface is not None:
-            d_body, n_body = self.sim.surface.compute_body_clearance_and_normal(centers)
-            g_body = d_body - (np.asarray(radii, dtype=float)[None, :] + self.sim.surface.sphere_margin)
+            radii_arr = np.asarray(radii, dtype=float)
+            cutoff = None if screen_margin is None else (radii_arr + self.sim.surface.sphere_margin + float(screen_margin))[None, :]
+            d_body, n_body = self.sim.surface.compute_body_clearance_and_normal(centers, cutoff_distance=cutoff)
+            g_body = d_body - (radii_arr[None, :] + self.sim.surface.sphere_margin)
             a_body = np.einsum("bsd,bsdj->bsj", n_body, jacobians)
             g_blocks.append(g_body)
             a_blocks.append(a_body)

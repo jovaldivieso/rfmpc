@@ -63,9 +63,14 @@ class EuclideanManifold(EmbeddedManifold):
         return torch.stack([x_0, x_1], dim=1)
 
     def evaluate_geodesic(
-        self, knots: torch.Tensor, t: torch.Tensor, position_scale: torch.Tensor
+        self,
+        knots: torch.Tensor,
+        t: torch.Tensor,
+        position_scale: torch.Tensor,
+        *,
+        knot_slopes: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, Callable[[torch.Tensor], torch.Tensor]]:
-        del position_scale
+        del position_scale, knot_slopes
         knots = knots.to(device=t.device)
         segments = knots.shape[1] - 1
         pos = t.to(device=knots.device, dtype=knots.dtype) * float(segments)

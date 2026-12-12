@@ -2,9 +2,9 @@
 
 Example:
     venv/bin/python -m scripts.mujoco_policy \
-        --model-dir outputs/train_dagger/franka_safemaniflow_sink_wipe_v6/dagger_checkpoint.pt \
+        --model-dir outputs/train_dagger/franka_obstaclemaniflow_sink_wipe_v1/dagger_checkpoint.pt \
         --expert-config scripts/config/franka_sink_wipe_config.yaml \
-        --policy-config outputs/train_dagger/franka_safemaniflow_sink_wipe_v6/policy_config.yaml \
+        --policy-config outputs/train_dagger/franka_obstaclemaniflow_sink_wipe_v1/policy_config.yaml \
         --seeds "[0, 2]" --num-steps 100 --interpolator zoh_jerk \
         --tolerance-overrides "{'pos_tol': 0.05, 'rot_tol': 0.50, 'vel_tol': 0.03}"
 """

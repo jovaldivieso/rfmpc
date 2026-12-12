@@ -65,6 +65,7 @@ class TorchSerialChainKinematics:
             raise ValueError("TorchSerialChainKinematics requires a serial chain with TCP on the last joint.")
         self.n = int(model.nq)
         self._axes, self._idx_q, self._joint_transforms_f64 = parse_serial_revolute_chain(model)
+        self.is_identity_idx_q = self._idx_q == tuple(range(self.n))
         self._tcp_transform_f64 = frame.placement.homogeneous.astype(np.float64)
         self._transforms_cache: dict[
             tuple[torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
@@ -90,6 +91,28 @@ class TorchSerialChainKinematics:
         self._transforms_cache[key] = entry
         return entry
 
+    def joint_frames_and_axes(self, q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute cumulative joint origins ``o_j (..., n, 3)``, rotations ``R_j (..., n, 3, 3)``, and axes ``omega_j (..., n, 3)``."""
+        dtype = q.dtype
+        jt_r, jt_t, _, _ = self._placement_tensors(q.device, dtype)
+        batch_shape = q.shape[:-1]
+        rot = torch.eye(3, dtype=dtype, device=q.device).expand(*batch_shape, 3, 3)
+        pos = torch.zeros((*batch_shape, 3), dtype=dtype, device=q.device)
+        cos_q, sin_q = torch.cos(q), torch.sin(q)
+
+        origins: list[torch.Tensor] = []
+        rots: list[torch.Tensor] = []
+        axes: list[torch.Tensor] = []
+        for idx, axis in enumerate(self._axes):
+            j_idx = self._idx_q[idx]
+            pos, rot, axis_w = advance_revolute_joint_frame(
+                pos, rot, jt_t[idx], jt_r[idx], cos_q[..., j_idx], sin_q[..., j_idx], axis
+            )
+            origins.append(pos)
+            rots.append(rot)
+            axes.append(axis_w)
+        return torch.stack(origins, dim=-2), torch.stack(rots, dim=-3), torch.stack(axes, dim=-2)
+
     def tcp_kinematics(self, q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute batched TCP pose and base-frame geometric Jacobians for serial revolute joints.
 
@@ -102,30 +125,14 @@ class TorchSerialChainKinematics:
         Shapes & frames (world/base frame; physical meters and radians):
             ``q (..., n) -> (positions (..., 3), rotations (..., 3, 3), pos_jacobians (..., 3, n), z_jacobians (..., 3, n))``.
         """
-        dtype = q.dtype
-        jt_r, jt_t, tcp_r, tcp_t = self._placement_tensors(q.device, dtype)
-
-        batch_shape = q.shape[:-1]
-        rot = torch.eye(3, dtype=dtype, device=q.device).expand(*batch_shape, 3, 3)
-        pos = torch.zeros((*batch_shape, 3), dtype=dtype, device=q.device)
-        cos_q, sin_q = torch.cos(q), torch.sin(q)
-
-        origins: list[torch.Tensor] = []
-        axes: list[torch.Tensor] = []
-        for idx, axis in enumerate(self._axes):
-            j_idx = self._idx_q[idx]
-            pos, rot, axis_w = advance_revolute_joint_frame(
-                pos, rot, jt_t[idx], jt_r[idx], cos_q[..., j_idx], sin_q[..., j_idx], axis
-            )
-            origins.append(pos)
-            axes.append(axis_w)
-
-        positions = pos + torch.matmul(rot, tcp_t)
-        rotations = torch.matmul(rot, tcp_r)
+        _, _, tcp_r, tcp_t = self._placement_tensors(q.device, q.dtype)
+        orig_t, rots_t, axes_t = self.joint_frames_and_axes(q)
+        end_pos = orig_t[..., -1, :]
+        end_rot = rots_t[..., -1, :, :]
+        positions = end_pos + torch.matmul(end_rot, tcp_t)
+        rotations = torch.matmul(end_rot, tcp_r)
         z_axis = rotations[..., :, 2]
 
-        axes_t = torch.stack(axes, dim=-2)
-        orig_t = torch.stack(origins, dim=-2)
         pos_jac = torch.linalg.cross(axes_t, positions.unsqueeze(-2) - orig_t, dim=-1).transpose(-1, -2)
         z_jac = torch.linalg.cross(axes_t, z_axis.unsqueeze(-2).expand_as(axes_t), dim=-1).transpose(-1, -2)
         return positions, rotations, pos_jac, z_jac

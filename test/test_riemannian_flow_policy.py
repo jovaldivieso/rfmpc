@@ -42,6 +42,7 @@ from learning.manifolds.manifold_factory import ManifoldFactory, build_manifold_
 from learning.policy_factory import PolicyFactory
 from learning.policy_spec import PolicySpec
 from learning.flow.safe_flow_mpc_policy import SafeFlowMPCPolicy
+from learning.manifolds.obstacle_surface_manifold import ObstacleSurfaceManifold
 from learning.manifolds.surface_constraint_manifold import SurfaceConstraintManifold
 from learning.manifolds.torch_serial_chain_kinematics import TorchSerialChainKinematics
 from planning.config import load_and_validate_system_config, validate_system_config
@@ -639,23 +640,23 @@ class RiemannianFlowMatchingTests(unittest.TestCase):
         )
         cls.obs_batch, cls.pos_batch = _policy_batch(cls.simulator, cls.planner, (0, 1, 2, 3))
 
-    def test_factory_builds_maniflow_and_safemaniflow_with_interchangeable_state_dicts(self) -> None:
+    def test_factory_builds_all_variants_with_interchangeable_state_dicts(self) -> None:
         flow = PolicyFactory.create(_policy_spec(self.simulator, "flow"), self.simulator, self.config)
-        safeflow = PolicyFactory.create(_policy_spec(self.simulator, "safeflow"), self.simulator, self.config)
+        surfacesafeflow = PolicyFactory.create(_policy_spec(self.simulator, "surfacesafeflow"), self.simulator, self.config)
         maniflow = PolicyFactory.create(_policy_spec(self.simulator, "maniflow"), self.simulator, self.config)
-        safemaniflow = PolicyFactory.create(_policy_spec(self.simulator, "safemaniflow"), self.simulator, self.config)
+        obstaclemaniflow = PolicyFactory.create(_policy_spec(self.simulator, "obstaclemaniflow"), self.simulator, self.config)
 
         self.assertIsInstance(maniflow, FlowPolicy)
-        self.assertIsInstance(safemaniflow, SafeFlowMPCPolicy)
+        self.assertIsInstance(obstaclemaniflow, SafeFlowMPCPolicy)
         self.assertIsInstance(flow.manifold, EuclideanManifold)
         self.assertIsInstance(maniflow.manifold, SurfaceConstraintManifold)
-        self.assertIsInstance(safemaniflow.inner_policy.manifold, SurfaceConstraintManifold)
+        self.assertIsInstance(obstaclemaniflow.inner_policy.manifold, ObstacleSurfaceManifold)
         self.assertEqual(set(maniflow.network.state_dict()), set(flow.network.state_dict()))
-        self.assertEqual(set(safemaniflow.network.state_dict()), set(safeflow.network.state_dict()))
+        self.assertEqual(set(obstaclemaniflow.network.state_dict()), set(surfacesafeflow.network.state_dict()))
 
-        maniflow.network.load_state_dict(safeflow.network.state_dict())
+        maniflow.network.load_state_dict(surfacesafeflow.network.state_dict())
         flow.network.load_state_dict(maniflow.network.state_dict())
-        safemaniflow.network.load_state_dict(flow.network.state_dict())
+        obstaclemaniflow.network.load_state_dict(flow.network.state_dict())
 
         no_surface_sim = FrankaSystem({k: v for k, v in self.config.items() if k not in ("surface", "expert")})
         self.assertIsInstance(build_manifold_for_system(no_surface_sim), EuclideanManifold)
@@ -683,11 +684,11 @@ class RiemannianFlowMatchingTests(unittest.TestCase):
         assert initial_loss is not None and final_loss is not None
         self.assertLess(final_loss, 0.5 * initial_loss)
 
-    def test_maniflow_and_safemaniflow_select_action_stay_on_manifold(self) -> None:
+    def test_maniflow_and_obstaclemaniflow_select_action_stay_on_manifold(self) -> None:
         maniflow = PolicyFactory.create(_policy_spec(self.simulator, "maniflow"), self.simulator, self.config)
         maniflow.network.eval()
-        safemaniflow = PolicyFactory.create(_policy_spec(self.simulator, "safemaniflow"), self.simulator, self.config)
-        safemaniflow.network.eval()
+        obstaclemaniflow = PolicyFactory.create(_policy_spec(self.simulator, "obstaclemaniflow"), self.simulator, self.config)
+        obstaclemaniflow.network.eval()
         single_obs = {k: v[:1] for k, v in self.obs_batch.items()}
         state0 = self.obs_batch["observation.state"][0].numpy().astype(float)
 
@@ -713,37 +714,36 @@ class RiemannianFlowMatchingTests(unittest.TestCase):
             h_prop, _ = maniflow.manifold.compute_constraint_and_jacobian(torch.tensor(prop, dtype=torch.float32))
             self.assertLess(float(h_prop.abs().max()), 1e-4)
 
-        safe_actions = safemaniflow.select_action(single_obs)
+        safe_actions = obstaclemaniflow.select_action(single_obs)
         self.assertEqual(tuple(safe_actions.shape), (1, HORIZON, self.simulator.nu))
         self.assertTrue(torch.isfinite(safe_actions).all())
         positions = self.simulator.rollout_positions(state0, safe_actions[0].numpy().astype(float))[1:]
         self.assertTrue(self.simulator.collision.trajectory_is_collision_free(positions))
         self.assertFalse(self.simulator.surface_body_penetrates(positions))
 
-    def test_safemaniflow_loss_uses_safe_source_paths(self) -> None:
+    def test_obstaclemaniflow_loss_uses_safe_source_paths(self) -> None:
         state0 = self.obs_batch["observation.state"][0].numpy().astype(float)
         label0 = self.pos_batch[0].numpy().astype(float)
-        projector = TrajectoryProjector(self.simulator, ProjectionConfig.from_mapping(self.config), horizon=HORIZON)
-        manifold = build_manifold_for_system(self.simulator)
+        obstaclemaniflow = PolicyFactory.create(_policy_spec(self.simulator, "obstaclemaniflow"), self.simulator, self.config)
+        assert isinstance(obstaclemaniflow, SafeFlowMPCPolicy)
         source = SafeSource(
             self.simulator,
-            projector,
+            obstaclemaniflow.projector,
             HORIZON,
             seed=0,
             source_action_scale=SURFACE_SOURCE_ACTION_SCALE,
             source_retry_scale=SURFACE_FALLBACK_ACTION_SCALE,
-            manifold=manifold,
+            manifold=obstaclemaniflow.inner_policy.manifold,
         )
         path = source.build_safe_path(state0, label0, index=1)
         self.assertIsNotNone(path)
         assert path is not None
         self.assertEqual(path.shape, (GEODESIC_SEGMENTS + 1, HORIZON, self.simulator.n))
 
-        safemaniflow = PolicyFactory.create(_policy_spec(self.simulator, "safemaniflow"), self.simulator, self.config)
-        safemaniflow.network.train()
+        obstaclemaniflow.network.train()
         single_obs = {k: v[:1] for k, v in self.obs_batch.items()}
         paths_t = torch.as_tensor(path[None], dtype=torch.float32)
-        loss = safemaniflow.compute_loss(single_obs, self.pos_batch[:1], {"paths": paths_t})
+        loss = obstaclemaniflow.compute_loss(single_obs, self.pos_batch[:1], {"paths": paths_t})
         self.assertTrue(torch.isfinite(loss))
         loss.backward()
 
@@ -828,10 +828,10 @@ class RiemannianFlowMatchingTests(unittest.TestCase):
         for knot in obs_path:
             self.assertTrue(obs_sim.collision.trajectory_is_collision_free(knot))
             self.assertFalse(obs_sim.surface_body_penetrates(knot))
-        safemaniflow = PolicyFactory.create(_policy_spec(obs_sim, "safemaniflow"), obs_sim, obs_cfg)
-        safemaniflow.network.train()
+        obstaclemaniflow = PolicyFactory.create(_policy_spec(obs_sim, "obstaclemaniflow"), obs_sim, obs_cfg)
+        obstaclemaniflow.network.train()
         single_obs = {k: v[:1] for k, v in self.obs_batch.items()}
-        loss = safemaniflow.compute_loss(single_obs, self.pos_batch[:1], {"paths": torch.as_tensor(obs_path[None], dtype=torch.float32)})
+        loss = obstaclemaniflow.compute_loss(single_obs, self.pos_batch[:1], {"paths": torch.as_tensor(obs_path[None], dtype=torch.float32)})
         self.assertTrue(torch.isfinite(loss))
         loss.backward()
 
@@ -864,8 +864,8 @@ class RiemannianFlowMatchingTests(unittest.TestCase):
             root = Path(tmpdir)
             cases = (
                 ("maniflow", False, True, None),
-                ("safeflow", True, False, PATH_SEGMENTS),
-                ("safemaniflow", True, False, GEODESIC_SEGMENTS),
+                ("surfacesafeflow", True, False, PATH_SEGMENTS),
+                ("obstaclemaniflow", True, False, GEODESIC_SEGMENTS),
             )
             for policy_type, expects_pairs, expects_samples, expected_segments in cases:
                 cfg = DaggerConfig(
@@ -940,7 +940,7 @@ class RiemannianFlowMatchingTests(unittest.TestCase):
             "prediction_horizon": HORIZON,
             "policy_type": "maniflow",
         }
-        for target_type in ("flow", "maniflow", "safeflow", "safemaniflow"):
+        for target_type in ("flow", "maniflow", "surfacesafeflow", "obstaclemaniflow"):
             with self.subTest(target_type=target_type):
                 cond_dim, action_dim, history_len = resolve_checkpoint_observation_dimensions(
                     ckpt, self.simulator, target_type
@@ -1009,17 +1009,17 @@ class SphereManifoldAndPolicyTests(unittest.TestCase):
         self.assertEqual(tuple(actions.shape), (1, HORIZON, self.simulator.nu))
         self.assertTrue(torch.isfinite(actions).all())
 
-    def test_safemaniflow_projector_enforces_body_safety_only(self) -> None:
+    def test_surfacesafeflow_projector_enforces_surface_and_body_safety(self) -> None:
         num_spheres = len(self.simulator.collision_spheres(np.zeros(self.simulator.n))[2])
-        safe_only = PolicyFactory.create(_policy_spec(self.simulator, "safemaniflow"), self.simulator, self.config)
-        safe_only.network.eval()
-        assert isinstance(safe_only, SafeFlowMPCPolicy)
+        safe_surf = PolicyFactory.create(_policy_spec(self.simulator, "surfacesafeflow"), self.simulator, self.config)
+        safe_surf.network.eval()
+        assert isinstance(safe_surf, SafeFlowMPCPolicy)
 
-        self.assertEqual(safe_only.projector._graph.num_halfspaces, num_spheres)
+        self.assertEqual(safe_surf.projector._graph.num_halfspaces, num_spheres + 3 + self.simulator.surface.num_lateral_constraints)
 
         single_obs = {k: v[:1] for k, v in self.obs_batch.items()}
         state0 = self.obs_batch["observation.state"][0].numpy().astype(float)
-        actions = safe_only.select_action(single_obs)
+        actions = safe_surf.select_action(single_obs)
         positions = self.simulator.rollout_positions(state0, actions[0].numpy().astype(float))[1:]
         self.assertFalse(self.simulator.surface_body_penetrates(positions))
 
@@ -1043,24 +1043,24 @@ class SphereManifoldAndPolicyTests(unittest.TestCase):
         np.testing.assert_allclose(lo_f64.numpy(), self.simulator.state_lower_bounds[: self.simulator.n], atol=1e-15)
         np.testing.assert_allclose(hi_f64.numpy(), self.simulator.state_upper_bounds[: self.simulator.n], atol=1e-15)
 
-    def test_safemaniflow_projects_guided_proposals_onto_manifold(self) -> None:
-        safe_only = PolicyFactory.create(
-            _policy_spec(self.simulator, "safemaniflow", num_inference_steps=3),
+    def test_obstaclemaniflow_projects_flow_iterates_onto_manifold(self) -> None:
+        obs_mf = PolicyFactory.create(
+            _policy_spec(self.simulator, "obstaclemaniflow", num_inference_steps=3),
             self.simulator,
             self.config,
         )
-        safe_only.network.eval()
-        assert isinstance(safe_only, SafeFlowMPCPolicy)
+        obs_mf.network.eval()
+        assert isinstance(obs_mf, SafeFlowMPCPolicy)
 
         recorded_refs: list[np.ndarray] = []
-        real_project = safe_only.projector.project
+        real_project = obs_mf.projector.project
 
         def recording_project(state: np.ndarray, ref: np.ndarray):
             recorded_refs.append(ref.copy())
             return real_project(state, ref)
 
         manifold_project_calls = 0
-        real_manifold_project = safe_only.inner_policy.manifold.project
+        real_manifold_project = obs_mf.inner_policy.manifold.project
 
         def spying_manifold_project(*args, **kwargs):
             nonlocal manifold_project_calls
@@ -1068,7 +1068,7 @@ class SphereManifoldAndPolicyTests(unittest.TestCase):
             return real_manifold_project(*args, **kwargs)
 
         manifold_retract_calls = 0
-        real_manifold_retract = safe_only.inner_policy.manifold.retract
+        real_manifold_retract = obs_mf.inner_policy.manifold.retract
 
         def spying_manifold_retract(*args, **kwargs):
             nonlocal manifold_retract_calls
@@ -1077,13 +1077,13 @@ class SphereManifoldAndPolicyTests(unittest.TestCase):
 
         single_obs = {k: v[:1] for k, v in self.obs_batch.items()}
         with (
-            mock.patch.object(safe_only.projector, "project", side_effect=recording_project),
-            mock.patch.object(safe_only.inner_policy.manifold, "project", side_effect=spying_manifold_project),
-            mock.patch.object(safe_only.inner_policy.manifold, "retract", side_effect=spying_manifold_retract),
+            mock.patch.object(obs_mf.projector, "project", side_effect=recording_project),
+            mock.patch.object(obs_mf.inner_policy.manifold, "project", side_effect=spying_manifold_project),
+            mock.patch.object(obs_mf.inner_policy.manifold, "retract", side_effect=spying_manifold_retract),
         ):
-            safe_only.select_action(single_obs)
+            obs_mf.select_action(single_obs)
 
-        # 1 initial chunk + 3 ODE x_on exact Eq. 27 projects, plus >= 3 tangent-step retractions before safety projection
+        # 1 initial chunk + 3 ODE x_on exact Eq. 27 projects, plus >= 3 tangent-step retractions before dynamics projection
         self.assertGreaterEqual(manifold_project_calls, 4)
         self.assertGreaterEqual(manifold_project_calls + manifold_retract_calls, 7)
         for ref in recorded_refs:
@@ -1091,9 +1091,9 @@ class SphereManifoldAndPolicyTests(unittest.TestCase):
             self.assertLess(float(pos_errs.max()), 5e-3)
             self.assertLess(float(tilt_errs.max()), 0.05)
 
-    def test_maniflow_and_safemaniflow_reject_systems_without_surface(self) -> None:
+    def test_manifold_policies_reject_systems_without_surface(self) -> None:
         no_surface_sim = FrankaSystem({k: v for k, v in self.config.items() if k not in ("surface", "expert")})
-        for policy_type in ("maniflow", "safemaniflow"):
+        for policy_type in ("maniflow", "surfacesafeflow", "obstaclemaniflow"):
             with self.subTest(policy_type=policy_type), self.assertRaises(ValueError):
                 PolicyFactory.create(_policy_spec(no_surface_sim, policy_type), no_surface_sim, self.config)
 
@@ -1140,10 +1140,10 @@ class SinkManifoldPolicyTests(unittest.TestCase):
         self.assertEqual(tuple(actions.shape), (1, HORIZON, self.simulator.nu))
         self.assertTrue(torch.isfinite(actions).all())
 
-        safemaniflow = PolicyFactory.create(_policy_spec(self.simulator, "safemaniflow"), self.simulator, self.config)
-        safemaniflow.network.eval()
+        obstaclemaniflow = PolicyFactory.create(_policy_spec(self.simulator, "obstaclemaniflow"), self.simulator, self.config)
+        obstaclemaniflow.network.eval()
         state0 = self.obs_batch["observation.state"][0].numpy().astype(float)
-        safe_actions = safemaniflow.select_action(single_obs)
+        safe_actions = obstaclemaniflow.select_action(single_obs)
         self.assertEqual(tuple(safe_actions.shape), (1, HORIZON, self.simulator.nu))
         self.assertTrue(torch.isfinite(safe_actions).all())
         positions = self.simulator.rollout_positions(state0, safe_actions[0].numpy().astype(float))[1:]

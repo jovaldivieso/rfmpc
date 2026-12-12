@@ -267,9 +267,30 @@ class SinkSurface(SurfaceModel):
         nearer = on_basin & (np.linalg.norm(points - y, axis=-1) < np.linalg.norm(points - below, axis=-1))
         return np.where(nearer[:, None], y, below)
 
-    def compute_body_clearance_and_normal(self, sphere_centers: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def compute_body_clearance_and_normal(
+        self, sphere_centers: np.ndarray, *, cutoff_distance: np.ndarray | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
         """Signed clearance and outward push normal from the open-top ceramic sink shell of thickness ``SINK_WALL_THICKNESS``."""
         pts = np.asarray(sphere_centers, dtype=float)
+        if cutoff_distance is not None:
+            half_ext = np.array(
+                [self.radii[0] + SINK_WALL_THICKNESS, self.radii[1] + SINK_WALL_THICKNESS, self.radii[2] + SINK_WALL_THICKNESS],
+                dtype=float,
+            )
+            aabb_lo = self.center - half_ext
+            aabb_hi = np.array([self.center[0] + half_ext[0], self.center[1] + half_ext[1], self.center[2]], dtype=float)
+            delta = np.maximum(pts - aabb_hi, 0.0) - np.maximum(aabb_lo - pts, 0.0)
+            d_aabb = np.linalg.norm(delta, axis=-1)
+            cutoff = np.broadcast_to(np.asarray(cutoff_distance, dtype=float), pts.shape[:-1])
+            near = d_aabb <= cutoff
+            clearance = d_aabb.copy()
+            normal = delta / np.maximum(d_aabb, 1e-12)[..., None]
+            if np.any(near):
+                c_near, n_near = self.compute_body_clearance_and_normal(pts[near])
+                clearance[near] = c_near
+                normal[near] = n_near
+            return clearance, normal
+
         above_rim = pts[..., 2] > self.center[2]
         below_rim = ~above_rim
         clearance = np.empty(pts.shape[:-1], dtype=float)

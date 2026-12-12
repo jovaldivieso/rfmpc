@@ -1028,7 +1028,7 @@ class PointMassSystemTests(unittest.TestCase):
         observation = _observed(simulator, np.concatenate([simulator.goal, np.zeros(4)]))
         batch = {name: torch.as_tensor(value)[None] for name, value in observation.items()}
         cond_dim = observation["observation.environment_state"].shape[0] + observation["observation.history"].shape[0]
-        for policy_type in ("flow", "safeflow"):
+        for policy_type in ("flow",):
             with self.subTest(policy_type=policy_type):
                 spec = PolicySpec(
                     policy_type=policy_type,
@@ -1044,7 +1044,7 @@ class PointMassSystemTests(unittest.TestCase):
                 policy.network.eval()
                 self.assertEqual(tuple(policy.select_action(batch).shape), (1, CHUNK, 2))
                 self.assertEqual(policy.execution_horizon, 2)
-        for policy_type in ("maniflow", "safemaniflow"):
+        for policy_type in ("maniflow", "surfacesafeflow", "obstaclemaniflow"):
             with self.subTest(policy_type=policy_type), self.assertRaises(ValueError):
                 spec = PolicySpec(
                     policy_type=policy_type,

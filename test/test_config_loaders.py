@@ -161,21 +161,15 @@ class LoadModelSectionTests(unittest.TestCase):
         self.assertEqual(load_policy_type(None), "flow")
         self.assertEqual(load_policy_type(self._write("unet:", "  dim: 8")), "flow")
 
-    def test_policy_type_accepts_flow_and_safeflow_in_any_case(self) -> None:
+    def test_policy_type_accepts_registered_types_in_any_case(self) -> None:
         for raw, expected in (
             ("flow", "flow"),
             ("maniflow", "maniflow"),
-            ("safeflow", "safeflow"),
-            ("safemaniflow", "safemaniflow"),
             ("surfacesafeflow", "surfacesafeflow"),
-            ("surfacesafemaniflow", "surfacesafemaniflow"),
-            ("obstaclesafemaniflow", "obstaclesafemaniflow"),
             ("obstaclemaniflow", "obstaclemaniflow"),
-            (' " SafeFlow " ', "safeflow"),
-            (' " SafeManiFlow " ', "safemaniflow"),
+            (' " Flow " ', "flow"),
+            (' " ManiFlow " ', "maniflow"),
             (' " SurfaceSafeFlow " ', "surfacesafeflow"),
-            (' " SurfaceSafeManiFlow " ', "surfacesafemaniflow"),
-            (' " ObstacleSafeManiFlow " ', "obstaclesafemaniflow"),
             (' " ObstacleManiFlow " ', "obstaclemaniflow"),
         ):
             with self.subTest(raw=raw):
@@ -191,18 +185,6 @@ class LoadModelSectionTests(unittest.TestCase):
         path = self._write("flow:", "  num_inference_steps: 5")
         self.assertEqual(load_flow_config(path), FlowConfig(num_inference_steps=5))
         self.assertEqual(load_flow_config(None), FlowConfig())
-
-    def test_the_guidance_and_conflict_resolver_flags_default_true_and_validate_booleans(self) -> None:
-        defaults = load_flow_config(None)
-        self.assertTrue(defaults.use_guidance)
-        self.assertTrue(defaults.use_conflict_resolver)
-        off = load_flow_config(self._write("flow:", "  use_guidance: false", "  use_conflict_resolver: false"))
-        self.assertFalse(off.use_guidance)
-        self.assertFalse(off.use_conflict_resolver)
-        for key in ("use_guidance", "use_conflict_resolver"):
-            for bad in ("1", "0", '"yes"', "[]"):
-                with self.subTest(key=key, bad=bad), self.assertRaises(ValueError):
-                    load_flow_config(self._write("flow:", f"  {key}: {bad}"))
 
     def test_geodesic_interpolation_validates_supported_names(self) -> None:
         self.assertEqual(load_flow_config(None).geodesic_interpolation, "pchip_cone")
@@ -256,14 +238,9 @@ class ShippedPolicyConfigTests(unittest.TestCase):
         for file_name, policy_type in (
             ("franka_flow_config.yaml", "flow"),
             ("franka_maniflow_config.yaml", "maniflow"),
-            ("franka_safeflow_config.yaml", "safeflow"),
-            ("franka_safemaniflow_config.yaml", "safemaniflow"),
             ("franka_surfacesafeflow_config.yaml", "surfacesafeflow"),
-            ("franka_surfacesafemaniflow_config.yaml", "surfacesafemaniflow"),
-            ("franka_obstaclesafemaniflow_config.yaml", "obstaclesafemaniflow"),
             ("franka_obstaclemaniflow_config.yaml", "obstaclemaniflow"),
             ("triple_integrator_flow_config.yaml", "flow"),
-            ("triple_integrator_safeflow_config.yaml", "safeflow"),
         ):
             path = Path(PROJECT_ROOT) / "learning" / "config" / file_name
             with self.subTest(config=file_name):

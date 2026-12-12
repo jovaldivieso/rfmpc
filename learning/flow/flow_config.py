@@ -16,5 +16,3 @@ class FlowConfig:
     trajectory_metric: str = "euclidean"
     sobolev_alpha: float = DEFAULT_SOBOLEV_ALPHA
     geodesic_interpolation: str = DEFAULT_GEODESIC_INTERPOLATION
-    use_guidance: bool = True
-    use_conflict_resolver: bool = True

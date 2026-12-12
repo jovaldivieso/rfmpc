@@ -13,7 +13,6 @@ from learning.flow.flow_training_preparer import FlowTrainingPreparer
 from learning.action_policy import ActionPolicy, PreparedTrainingData, observation_features
 from learning.manifolds.embedded_manifold import INFERENCE_PROJECTION_TOL, EmbeddedManifold
 from learning.flow.flow_velocity_net import FlowVelocityNet
-from learning.flow.pose_guidance import PoseGuidance
 from planning.projector.trajectory_projector import TrajectoryProjector
 
 
@@ -32,22 +31,20 @@ class FlowPolicy(ActionPolicy):
     """Conditional flow-matching policy with Euler ODE inference over chunks of joint positions.
 
     Supports both Euclidean ambient space (``EuclideanManifold``) and embedded Riemannian constraint manifolds
-    (``SurfaceConstraintManifold``) via the injected ``manifold`` (Chen & Lipman, 2024, Sec. 3.2). Because only
-    ``velocity_net`` holds learned weights, ``flow``, ``maniflow``, ``safeflow``, and ``safemaniflow`` expose the
-    exact same ``network`` parameter tree.
+    (``SurfaceConstraintManifold``, ``ObstacleSurfaceManifold``) via the injected ``manifold`` (Chen & Lipman, 2024,
+    Sec. 3.2). Because only ``velocity_net`` holds learned weights, ``flow``, ``maniflow``, ``surfacesafeflow``, and
+    ``obstaclemaniflow`` expose the exact same ``network`` parameter tree.
 
     Every Euler step retracts ``x`` onto ``M`` via ``pi(x)``, evaluates ``velocity_net`` and tangent-cone projection
     at ``pi(x)`` (``u_bar_t(x) = P_{T_{pi(x)}^{cone} M}(v_theta(pi(x), t))``, Chen & Lipman, ICLR 2024, Eq. 27),
-    retracts the stepped point onto ``M`` (App. H), and applies ``correct`` (goal guidance projected back onto ``M``,
-    plus safety projection when wrapped). The jerks executing the final chunk come from ``tracker``; an outer
-    ``SafeFlowMPCPolicy`` passes ``tracker=None``.
+    retracts the stepped point onto ``M`` (App. H), and passes the proposal through ``correct``. The jerks executing
+    the final chunk come from ``tracker``; an outer ``SafeFlowMPCPolicy`` passes ``tracker=None``.
     """
 
     def __init__(
         self,
         velocity_net: FlowVelocityNet,
         manifold: EmbeddedManifold,
-        guidance: PoseGuidance | None,
         tracker: TrajectoryProjector | None,
         history_length: int,
         execution_horizon: int,
@@ -55,7 +52,6 @@ class FlowPolicy(ActionPolicy):
     ) -> None:
         self.velocity_net = velocity_net
         self.manifold = manifold
-        self.guidance = guidance
         self.tracker = tracker
         self._history_length = int(history_length)
         self._execution_horizon = int(execution_horizon)
@@ -85,7 +81,6 @@ class FlowPolicy(ActionPolicy):
             "flow_config": {
                 "num_inference_steps": int(self.velocity_net.num_inference_steps),
                 "position_scale": self.velocity_net.position_scale.detach().cpu().tolist(),
-                "use_guidance": self.guidance is not None,
                 **self.manifold.metric_config(),
             },
         }
@@ -107,6 +102,8 @@ class FlowPolicy(ActionPolicy):
         anchor_q = self._joint_positions(observation_dict).to(device=targets.device, dtype=targets.dtype)
         paths = None if extras is None else extras.get("paths")
         conditional_knots = None if extras is None else extras.get("conditional_knots")
+        path_slopes = None if extras is None else extras.get("path_slopes")
+        conditional_slopes = None if extras is None else extras.get("conditional_slopes")
         return self.velocity_net.compute_loss(
             observation_features(observation_dict),
             targets,
@@ -114,6 +111,8 @@ class FlowPolicy(ActionPolicy):
             manifold=self.manifold,
             anchor_q=anchor_q,
             conditional_knots=conditional_knots,
+            path_slopes=path_slopes,
+            conditional_slopes=conditional_slopes,
         )
 
     def build_tangent_projector(self, q_norm: torch.Tensor) -> Callable[[torch.Tensor], torch.Tensor]:
@@ -135,19 +134,14 @@ class FlowPolicy(ActionPolicy):
     def network(self) -> nn.Module:
         return self.velocity_net
 
-    def reset(self, start_distance: float | None = None) -> None:
-        """Start of a new episode: clears any stateful submodules, guidance, and tracker state."""
+    def reset(self) -> None:
+        """Start of a new episode: clears any stateful submodules and tracker state."""
         self.velocity_net.reset()
-        if self.guidance is not None:
-            if start_distance is None:
-                self.guidance.reset()
-            else:
-                self.guidance.reset(start_distance=start_distance)
         if self.tracker is not None:
             self.tracker.reset()
 
     def notify_external_step(self) -> None:
-        """Clear stale tracker warm-start state after an external (expert) block without resetting guidance ``d_0``."""
+        """Clear stale tracker warm-start state after an external (expert) block."""
         if self.tracker is not None:
             self.tracker.reset()
 
@@ -155,24 +149,12 @@ class FlowPolicy(ActionPolicy):
         """Plant state vector ``[q, v, a]`` of the single observed system."""
         return observation_dict["observation.state"][0].detach().cpu().numpy().astype(float)
 
-    def guide(self, observation_dict: Mapping[str, torch.Tensor], proposal: np.ndarray) -> np.ndarray:
-        """Move the proposed chunk of positions ``(H, n)`` toward the goal pose."""
-        if self.guidance is None:
-            return proposal
-        return self.guidance.guide(
-            observation_dict["observation.environment_state"][0].detach().cpu().numpy().astype(float),
-            self.decode_state(observation_dict),
-            proposal,
-        )
-
     @torch.no_grad()
     def integrate(
         self,
         observation_dict: Mapping[str, torch.Tensor],
         correct: Correction,
         initial: np.ndarray | None = None,
-        *,
-        on_origin: Callable[[np.ndarray], None] | None = None,
     ) -> CorrectionResult:
         """Euler integration of the flow for the single observation in ``observation_dict``, from the physical chunk
         ``initial (H, n)`` or a manifold base sample around the current joint positions. Each step retracts the current
@@ -195,8 +177,6 @@ class FlowPolicy(ActionPolicy):
         for step in range(net.num_inference_steps):
             t = torch.full((1,), step * dt, device=obs_cond.device, dtype=obs_cond.dtype)
             x_on = self.manifold.project(x, scale_t, tol=INFERENCE_PROJECTION_TOL)
-            if on_origin is not None:
-                on_origin((x_on[0].detach().cpu().numpy() * scale_np).astype(float))
             velocity = net.predict_velocity(x_on.flatten(1), obs_cond, t).view_as(x_on)
             # Evaluate the vector field and tangent-cone projection at pi(x) (Chen & Lipman, Eq. 27), then retract onto M.
             v_tan = self.manifold.project_tangent_cone(x_on, velocity, scale_t)
@@ -215,15 +195,7 @@ class FlowPolicy(ActionPolicy):
                 "This flow policy has no tracker to execute its positions with; its safe flow policy selects the action."
             )
 
-        def guided(proposal: np.ndarray) -> np.ndarray:
-            moved = self.guide(observation_dict, proposal)
-            return (
-                proposal
-                if moved is proposal
-                else self.manifold.retract_positions(moved, self.velocity_net.position_scale)
-            )
-
-        positions = self.integrate(observation_dict, guided).positions
+        positions = self.integrate(observation_dict, lambda proposal: proposal).positions
         self.tracker.begin_tick()
         return torch.as_tensor(
             self.tracker.project(self.decode_state(observation_dict), positions).actions, dtype=torch.float32

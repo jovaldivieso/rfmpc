@@ -17,7 +17,6 @@ from learning.flow.flow_policy import FlowPolicy
 from learning.flow.flow_velocity_net import FlowVelocityNet
 from learning.policy_factory import PolicyFactory
 from learning.policy_spec import PolicySpec
-from learning.flow.pose_guidance import PoseGuidance
 from planning.projector.projection import Projection
 from planning.projector.trajectory_projector import TrajectoryProjector
 from systems.dynamics.point_mass_system import PointMassSystem
@@ -32,14 +31,13 @@ STATE_DIM = 6
 
 
 def _flow_policy(horizon: int = 4, **kwargs) -> FlowPolicy:
-    """A flow policy without tracker, guided on a point mass (its guidance is stored, the tests of the network never call it)."""
+    """A flow policy without tracker on a point mass."""
     history_length = kwargs.pop("history_length", HISTORY)
     execution_horizon = kwargs.pop("execution_horizon", EXECUTION)
     net = FlowVelocityNet(prediction_horizon=horizon, **kwargs)
     return FlowPolicy(
         velocity_net=net,
         manifold=EuclideanManifold(),
-        guidance=PoseGuidance(PointMassSystem({}), horizon),
         tracker=None,
         history_length=history_length,
         execution_horizon=execution_horizon,
@@ -389,7 +387,7 @@ class ObservationConditioningTests(unittest.TestCase):
         torch.testing.assert_close(compute_loss.call_args.args[1], positions)
         self.assertIsNone(compute_loss.call_args.args[2])
 
-        with mock.patch.object(policy, "guide", side_effect=lambda _, proposal: proposal), mock.patch.object(
+        with mock.patch.object(
             policy.tracker, "project", side_effect=lambda state, positions: Projection(positions, np.zeros((4, 2)))
         ), mock.patch.object(policy.velocity_net, "predict_velocity", wraps=policy.velocity_net.predict_velocity) as predict:
             policy.select_action(single)
@@ -511,7 +509,7 @@ class SelectActionTests(unittest.TestCase):
         draw = torch.randn(1, 4, 2) * policy.velocity_net.position_scale
         jerks = np.arange(8, dtype=float).reshape(4, 2)
 
-        with mock.patch.object(policy, "guide", side_effect=lambda _, proposal: proposal), mock.patch.object(
+        with mock.patch.object(
             policy.tracker, "project", return_value=Projection(np.zeros((4, 2)), jerks)
         ) as project:
             torch.manual_seed(5)
@@ -521,17 +519,6 @@ class SelectActionTests(unittest.TestCase):
         np.testing.assert_allclose(state, np.zeros(6))
         np.testing.assert_allclose(positions, draw[0].numpy(), atol=1e-5)
         np.testing.assert_allclose(chunk[0].numpy(), jerks, atol=1e-6)
-
-    def test_every_euler_step_is_guided_by_the_observation_it_serves(self) -> None:
-        policy = _tracked_policy(self.simulator, num_inference_steps=3)
-
-        with mock.patch.object(policy, "guide", wraps=policy.guide) as guide:
-            policy.select_action(self.batch)
-
-        self.assertEqual(guide.call_count, 3)
-        for call in guide.call_args_list:
-            torch.testing.assert_close(call.args[0]["observation.state"], self.batch["observation.state"])
-            self.assertEqual(call.args[1].shape, (4, 2))
 
     def test_every_action_starts_a_new_tick_of_the_tracker(self) -> None:
         policy = _tracked_policy(self.simulator)
@@ -552,18 +539,17 @@ class SelectActionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             policy.select_action(doubled)
 
-    def test_the_guidance_and_the_tracker_start_a_new_episode_with_a_reset(self) -> None:
+    def test_the_tracker_starts_a_new_episode_with_a_reset(self) -> None:
         policy = _tracked_policy(self.simulator)
 
-        with mock.patch.object(policy.guidance, "reset") as guidance_reset, mock.patch.object(policy.tracker, "reset") as tracker_reset:
+        with mock.patch.object(policy.tracker, "reset") as tracker_reset:
             policy.reset()
 
-        guidance_reset.assert_called_once_with()
         tracker_reset.assert_called_once_with()
 
 
 class FlowIteratesTests(unittest.TestCase):
-    """The iterates of the flow are only guided: the final chunk is what the tracker gets, whatever its positions."""
+    """The final chunk reaches the tracker without any clipping."""
 
     def test_the_final_chunk_reaches_the_tracker_without_any_clipping(self) -> None:
         simulator = FrankaSystem(pinned_config())
@@ -581,19 +567,18 @@ class FlowIteratesTests(unittest.TestCase):
         observation = simulator.policy_observation(simulator.observe(state), np.tile(Q_READY, HISTORY))
         batch = {name: torch.as_tensor(value)[None] for name, value in observation.items()}
 
-        with mock.patch.object(policy, "guide", side_effect=lambda _, proposal: np.full_like(proposal, 100.0)), mock.patch.object(
+        with mock.patch.object(policy.velocity_net, "predict_velocity", return_value=torch.full((1, horizon * n), 100.0)), mock.patch.object(
             policy.tracker, "project", return_value=Projection(np.zeros((horizon, n)), np.zeros((horizon, n)))
         ) as project:
             policy.select_action(batch)
 
-        np.testing.assert_allclose(project.call_args.args[1], np.full((horizon, n), 100.0))
+        self.assertGreater(float(np.abs(project.call_args.args[1]).max()), 10.0)
 
 
 class PolicyFactoryTests(unittest.TestCase):
     def test_creates_flow_policy(self) -> None:
         policy = PolicyFactory.create(_spec(), PointMassSystem({}), {})
         self.assertIsInstance(policy, FlowPolicy)
-        self.assertIsInstance(policy.guidance, PoseGuidance)  # the flow is always guided toward the goal
         self.assertIsInstance(policy.tracker, TrajectoryProjector)
         self.assertFalse(policy.tracker.safe)  # the tracking within the limits alone
         self.assertEqual(policy.tracker.tracked_horizon, 4)
@@ -611,11 +596,7 @@ class PolicyFactoryTests(unittest.TestCase):
             (
                 "flow",
                 "maniflow",
-                "safeflow",
-                "safemaniflow",
                 "surfacesafeflow",
-                "surfacesafemaniflow",
-                "obstaclesafemaniflow",
                 "obstaclemaniflow",
             ),
         )

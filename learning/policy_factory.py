@@ -13,10 +13,8 @@ from learning.action_policy import ActionPolicy
 from learning.manifolds.euclidean_manifold import EuclideanManifold
 from learning.flow.flow_policy import FlowPolicy
 from learning.flow.flow_velocity_net import FlowVelocityNet
-from learning.flow.nullspace_conflict_resolver import NullspaceConflictResolver
 from learning.manifolds.manifold_factory import ManifoldFactory
 from learning.policy_spec import PolicySpec
-from learning.flow.pose_guidance import PoseGuidance
 from learning.flow.safe_flow_mpc_policy import SafeFlowMPCPolicy
 from learning.flow.safe_source import select_projector_class
 from learning.policy_variant import POLICY_VARIANTS, PolicyVariant
@@ -74,18 +72,6 @@ def build_policy_variant(
         use_surface_projector=variant.use_surface_projector,
         use_dynamics_only_projector=variant.use_dynamics_only_projector,
     )
-    use_guidance = bool(params.get("use_guidance", default_flow.use_guidance))
-    use_conflict_resolver = bool(params.get("use_conflict_resolver", default_flow.use_conflict_resolver))
-    guidance = (
-        PoseGuidance(
-            simulator,
-            spec.prediction_horizon,
-            manifold=manifold,
-            position_scale=velocity_net.position_scale,
-        )
-        if use_guidance
-        else None
-    )
     if variant.use_safety_filter:
         projector_cls = select_projector_class(
             use_surface_projector=variant.use_surface_projector,
@@ -100,20 +86,13 @@ def build_policy_variant(
         inner = FlowPolicy(
             velocity_net=velocity_net,
             manifold=manifold,
-            guidance=guidance,
             tracker=None,
             history_length=spec.history_length,
             execution_horizon=spec.execution_horizon,
         )
-        conflict_resolver = (
-            NullspaceConflictResolver(simulator, manifold, velocity_net.position_scale)
-            if use_conflict_resolver
-            else None
-        )
         return SafeFlowMPCPolicy(
             inner,
             projector,
-            conflict_resolver=conflict_resolver,
             training_preparer=training_preparer,
         )
 
@@ -127,7 +106,6 @@ def build_policy_variant(
     return FlowPolicy(
         velocity_net=velocity_net,
         manifold=manifold,
-        guidance=guidance,
         tracker=tracker,
         history_length=spec.history_length,
         execution_horizon=spec.execution_horizon,

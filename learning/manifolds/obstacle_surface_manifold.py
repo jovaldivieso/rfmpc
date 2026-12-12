@@ -7,6 +7,7 @@ from typing import Any
 
 import numpy as np
 import torch
+from torch.nn import functional as F
 
 from learning.manifolds.discrete_geodesic_solver import GEODESIC_SEGMENTS
 from learning.manifolds.embedded_manifold import (
@@ -23,7 +24,7 @@ from learning.manifolds.manifold_tangent_projector import (
     to_cpu_float64,
 )
 from learning.manifolds.metric_qp_solver import solve_metric_equality_inequality_qp
-from learning.manifolds.obstacle_clearance_model import ObstacleClearanceModel
+from learning.manifolds.obstacle_clearance_model import CLEARANCE_SCREEN_MARGIN, ObstacleClearanceModel
 from learning.manifolds.obstacle_geodesic_solver import ObstacleGeodesicSolver
 from learning.manifolds.obstacle_sqp_projector import (
     OBSTACLE_PROJECTION_ITERS,
@@ -36,6 +37,7 @@ from systems.dynamics.triple_integrator_base import TripleIntegratorBase
 
 TANGENT_CLEARANCE_EPS_F64 = 1e-4  # [m] clearance threshold activating obstacle tangent-cone rows in float64
 TANGENT_CLEARANCE_EPS_F32 = 1e-3  # [m] clearance threshold activating obstacle tangent-cone rows in float32
+OBSTACLE_VEL_VIOL_TOL = 1e-9  # [m/s] inward slope threshold skipping KKT QP when base cone velocity already clears walls
 
 
 class ObstacleSurfaceManifold(EmbeddedManifold):
@@ -86,6 +88,7 @@ class ObstacleSurfaceManifold(EmbeddedManifold):
                 self.sqp_projector,
                 self.project_tangent_cone,
                 self.build_tangent_projector,
+                refine_obstacle_cone_fn=self.refine_obstacle_tangent_cone,
             )
         )
 
@@ -139,62 +142,100 @@ class ObstacleSurfaceManifold(EmbeddedManifold):
     ) -> torch.Tensor:
         return self.base_manifold.project_tangent(q_norm, v_norm, position_scale)
 
-    def project_tangent_cone(
-        self, q_norm: torch.Tensor, v_norm: torch.Tensor, position_scale: torch.Tensor
+    def refine_obstacle_tangent_cone(
+        self,
+        q_norm: torch.Tensor,
+        v_base: torch.Tensor,
+        v_raw: torch.Tensor,
+        position_scale: torch.Tensor,
+        *,
+        g_screen: np.ndarray | None = None,
+        j_tilde: torch.Tensor | None = None,
+        g_mat: torch.Tensor | None = None,
+        g_chol: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """Enforce active obstacle/arm-body tangent-cone rows onto ``v_base`` only where inward slopes violate."""
         with torch.no_grad():
             q_64 = to_cpu_float64(q_norm)
-            v_64 = to_cpu_float64(v_norm)
             scale_64 = to_cpu_float64(position_scale)
             scale_np = scale_64.numpy()
             eps_clear = TANGENT_CLEARANCE_EPS_F64 if q_norm.dtype == torch.float64 else TANGENT_CLEARANCE_EPS_F32
-
-            q_phys_2d = (q_64.numpy() * scale_np).reshape(-1, q_64.shape[-1])
-            g_screen = self.clearance_model.compute_clearances(q_phys_2d)
-            if g_screen.shape[1] == 0 or float(g_screen.min()) > eps_clear:
-                return self.base_manifold.project_tangent_cone(q_norm, v_norm, position_scale)
 
             coupled = self.sqp_projector.uses_coupled_items(q_64, min_ndim=2)
             n = q_64.shape[-1]
             horizon = q_64.shape[-2] if coupled else 1
             item_shape = (horizon, n) if coupled else (n,)
             q_items = q_64.reshape(-1, *item_shape)
-            v_items = v_64.reshape(-1, *item_shape)
 
-            g_item_view = g_screen.reshape(len(q_items), horizon, -1) if coupled else g_screen
-            active_mask = g_item_view.min(axis=tuple(range(1, g_item_view.ndim))) <= eps_clear
-            out_items = self.base_manifold.project_tangent_cone(q_items, v_items, scale_64).clone()
-
-            active_idx = np.flatnonzero(active_mask)
+            g_arr = (
+                self.clearance_model.compute_clearances(
+                    (q_items.numpy() * scale_np).reshape(-1, n), screen_margin=CLEARANCE_SCREEN_MARGIN
+                )
+                if g_screen is None
+                else g_screen
+            )
+            if g_arr.shape[1] == 0:
+                return v_base
+            g_item_view = g_arr.reshape(len(q_items), horizon, -1) if coupled else g_arr.reshape(len(q_items), -1)
+            active_idx = np.flatnonzero(g_item_view.min(axis=tuple(range(1, g_item_view.ndim))) <= eps_clear)
             if len(active_idx) == 0:
-                return out_items.view(v_norm.shape).to(dtype=v_norm.dtype, device=v_norm.device)
+                return v_base
 
             q_act = q_items[active_idx]
-            v_act = v_items[active_idx]
             q_act_phys = q_act * scale_64
-            _, j_act_phys = self.compute_constraint_and_jacobian(q_act_phys)
-            j_act_tilde = j_act_phys * scale_64
-            j_act_eff = assemble_block_jacobian(j_act_tilde) if coupled else j_act_tilde
-            g_clr_act, a_clr_act = self.compute_clearance_and_jacobian(q_act_phys.numpy())
-            metrics = self.sqp_projector.compute_item_metrics(q_act, scale_64, coupled)
+            g_clr_act, a_clr_act = self.clearance_model.compute_clearance_and_jacobian(
+                q_act_phys.numpy(), screen_margin=CLEARANCE_SCREEN_MARGIN
+            )
+            v_base_act = to_cpu_float64(v_base).reshape(-1, *item_shape)[active_idx].numpy()
+            slopes = np.einsum("bhpn,bhn->bhp" if coupled else "bpn,bn->bp", a_clr_act, v_base_act * scale_np)
+            viol_mask = ((g_clr_act <= eps_clear) & (slopes < -OBSTACLE_VEL_VIOL_TOL)).any(
+                axis=(-2, -1) if coupled else -1
+            )
+            viol_local = np.flatnonzero(viol_mask)
+            if len(viol_local) == 0:
+                return v_base
+
+            viol_global = active_idx[viol_local]
+            q_viol = q_items[viol_global]
+            v_viol_np = to_cpu_float64(v_raw).reshape(-1, *item_shape)[viol_global].numpy()
+            if j_tilde is not None:
+                j_item_shape = (horizon, *j_tilde.shape[-2:]) if coupled else j_tilde.shape[-2:]
+                j_v_tilde = to_cpu_float64(j_tilde).reshape(len(q_items), *j_item_shape)[viol_global]
+            else:
+                _, j_v_phys = self.compute_constraint_and_jacobian(q_viol * scale_64)
+                j_v_tilde = j_v_phys * scale_64
+            j_v_eff = assemble_block_jacobian(j_v_tilde) if coupled else j_v_tilde
+
+            if g_mat is not None and not self.base_manifold.metric.is_euclidean:
+                g_v_mat = to_cpu_float64(g_mat).reshape(len(q_items), *g_mat.shape[-2:])[viol_global].numpy()
+                metrics = [g_v_mat[row_i] for row_i in range(len(viol_global))]
+                if g_chol is not None and g_chol.dtype == torch.float64:
+                    g_v_chol = to_cpu_float64(g_chol).reshape(len(q_items), *g_chol.shape[-2:])[viol_global].numpy()
+                    g_factors: list[tuple[np.ndarray, bool] | None] = [(g_v_chol[row_i], True) for row_i in range(len(viol_global))]
+                else:
+                    g_factors = [None] * len(viol_global)
+            else:
+                metrics = self.sqp_projector.compute_item_metrics(q_viol, scale_64, coupled)
+                g_factors = [None] * len(viol_global)
 
             lo_phys, hi_phys = self.bounds_tensors(torch.float64, scale_64.device)
             lo_np = (lo_phys / scale_64).numpy()
             hi_np = (hi_phys / scale_64).numpy()
             bound_eps = (PROJECTION_BOUND_EPS if q_norm.dtype == torch.float64 else FLOAT32_BOUND_EPS) * np.ones(n)
 
-            q_act_np = q_act.numpy()
-            v_act_np = v_act.numpy()
-            j_act_np = j_act_eff.numpy()
+            q_viol_np = q_viol.numpy()
+            g_viol_clr = g_clr_act[viol_local]
+            a_viol_clr = a_clr_act[viol_local]
+            j_viol_np = j_v_eff.numpy()
             d_dim = horizon * n if coupled else n
-            zero_h = np.zeros(j_act_np.shape[-2], dtype=np.float64)
+            zero_h = np.zeros(j_viol_np.shape[-2], dtype=np.float64)
 
-            solved = np.empty((len(active_idx), d_dim), dtype=np.float64)
-            for row_i in range(len(active_idx)):
+            solved = np.empty((len(viol_global), d_dim), dtype=np.float64)
+            for row_i in range(len(viol_global)):
                 c_ineq, b_ineq, penalties, _ = self.clearance_model.build_item_inequalities(
-                    q_act_np[row_i],
-                    g_clr_act[row_i],
-                    a_clr_act[row_i],
+                    q_viol_np[row_i],
+                    g_viol_clr[row_i],
+                    a_viol_clr[row_i],
                     scale_np,
                     lo_np,
                     hi_np,
@@ -204,15 +245,26 @@ class ObstacleSurfaceManifold(EmbeddedManifold):
                 )
                 solved[row_i] = solve_metric_equality_inequality_qp(
                     metrics[row_i],
-                    j_act_np[row_i],
+                    j_viol_np[row_i],
                     zero_h,
-                    v_act_np[row_i].reshape(-1),
+                    v_viol_np[row_i].reshape(-1),
                     c_ineq,
                     b_ineq,
                     penalties,
+                    g_factor=g_factors[row_i],
                 )
-            out_items[active_idx] = torch.from_numpy(solved.reshape(-1, *item_shape))
-            return out_items.view(v_norm.shape).to(dtype=v_norm.dtype, device=v_norm.device)
+            out_items = v_base.clone().reshape(-1, *item_shape)
+            out_items[viol_global] = torch.from_numpy(solved.reshape(-1, *item_shape)).to(
+                dtype=v_base.dtype, device=v_base.device
+            )
+            return out_items.view(v_base.shape)
+
+    def project_tangent_cone(
+        self, q_norm: torch.Tensor, v_norm: torch.Tensor, position_scale: torch.Tensor
+    ) -> torch.Tensor:
+        with torch.no_grad():
+            v_base = self.base_manifold.project_tangent_cone(q_norm, v_norm, position_scale)
+            return self.refine_obstacle_tangent_cone(q_norm, v_base, v_norm, position_scale)
 
     def are_clearances_feasible(self, q_norm: torch.Tensor, position_scale: torch.Tensor) -> torch.Tensor:
         """True per leading batch item where finite and obstacle/arm-body clearances satisfy ``g >= -MANIFOLD_CLEARANCE_TOL``."""
@@ -223,7 +275,7 @@ class ObstacleSurfaceManifold(EmbeddedManifold):
             q_64, scale_64 = to_cpu_float64(q_norm), to_cpu_float64(position_scale)
             finite = torch.isfinite(q_64).reshape(batch_sz, -1).all(dim=1).numpy()
             q_phys = np.nan_to_num(q_64.numpy() * scale_64.numpy()).reshape(-1, q_64.shape[-1])
-            g_flat = self.clearance_model.compute_clearances(q_phys)
+            g_flat = self.clearance_model.compute_clearances(q_phys, screen_margin=CLEARANCE_SCREEN_MARGIN)
             if g_flat.shape[1] == 0:
                 return torch.from_numpy(finite).to(device=q_norm.device, dtype=torch.bool)
             g_view = g_flat.reshape(batch_sz, -1)
@@ -285,8 +337,46 @@ class ObstacleSurfaceManifold(EmbeddedManifold):
         with torch.no_grad():
             return self.geodesic_solver.solve_geodesic(x_0, x_1, position_scale, GEODESIC_SEGMENTS).movedim(-2, 1)
 
+    def precompute_geodesic_slopes(self, knots: torch.Tensor, position_scale: torch.Tensor) -> torch.Tensor | None:
+        return self.geodesic_solver.precompute_geodesic_slopes(knots, position_scale)
+
     def evaluate_geodesic(
-        self, knots: torch.Tensor, t: torch.Tensor, position_scale: torch.Tensor
+        self,
+        knots: torch.Tensor,
+        t: torch.Tensor,
+        position_scale: torch.Tensor,
+        *,
+        knot_slopes: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, Callable[[torch.Tensor], torch.Tensor]]:
         with torch.no_grad():
-            return self.geodesic_solver.evaluate_geodesic(knots, t, position_scale)
+            return self.geodesic_solver.evaluate_geodesic(knots, t, position_scale, knot_slopes=knot_slopes)
+
+    def evaluate_geodesic_and_loss_fn(
+        self,
+        knots: torch.Tensor,
+        t: torch.Tensor,
+        position_scale: torch.Tensor,
+        *,
+        knot_slopes: torch.Tensor | None = None,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        Callable[[torch.Tensor], torch.Tensor],
+        Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    ]:
+        with torch.no_grad():
+            x_t, target_velocity, projector, g_mat = self.geodesic_solver.evaluate_geodesic_with_metric(
+                knots, t, position_scale, knot_slopes=knot_slopes
+            )
+        metric = self.base_manifold.metric
+        if metric.is_euclidean or g_mat is None:
+            return x_t, target_velocity, projector, F.mse_loss
+        if metric.is_constant:
+            def constant_loss_fn(pred_velocity: torch.Tensor, tgt_velocity: torch.Tensor) -> torch.Tensor:
+                per_elem_dim = float(pred_velocity[0].numel())
+                return metric.compute_squared_norm(x_t, pred_velocity - tgt_velocity, position_scale).mean() / per_elem_dim
+            return x_t, target_velocity, projector, constant_loss_fn
+        def cached_loss_fn(pred_velocity: torch.Tensor, tgt_velocity: torch.Tensor) -> torch.Tensor:
+            per_elem_dim = float(pred_velocity[0].numel())
+            return metric.compute_squared_norm_with_matrix(g_mat, pred_velocity - tgt_velocity).mean() / per_elem_dim
+        return x_t, target_velocity, projector, cached_loss_fn

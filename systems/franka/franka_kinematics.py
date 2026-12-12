@@ -329,6 +329,9 @@ class FrankaKinematics:
         self._tcp_local_jac_maps: dict[int, ca.Function] = {}
 
         # Bounding spheres covering the collision meshes of the moving links, fixed in the frame of their joint
+        self.sphere_specs: tuple[tuple[int, np.ndarray, float], ...] = tuple(
+            (int(joint), np.asarray(center, dtype=np.float64).copy(), float(radius)) for joint, center, radius in spheres
+        )
         sphere_centers = [(joint_frames[joint - 1] @ ca.DM([*center, 1.0]))[:3] for joint, center, _ in spheres]
         self.sphere_radii = np.array([radius for _, _, radius in spheres], dtype=float)
         centers_mat = ca.vertcat(*[c.T for c in sphere_centers])
