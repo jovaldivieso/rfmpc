@@ -59,6 +59,7 @@ rfmpc/
 ├── systems/
 │   ├── system_simulator.py             # SystemSimulator: the plant, goal, observations and the policy's view of them
 │   ├── system_factory.py               # SystemFactory: registry of the systems the config chooses from
+│   ├── c_kernel_loader.py              # On-demand cached C99 shared-library compiler and loader
 │   ├── configuration_error.py          # ConfigurationError exception
 │   ├── config_fields.py                # Config field readers and validators
 │   ├── collision/                      # Generic spherical obstacle collision checking and free-space linearization
@@ -82,6 +83,7 @@ rfmpc/
 │   │   ├── surface_model.py            # SurfaceModel base geometry and Weingarten curvature residual/Jacobian logic
 │   │   ├── plane_surface.py            # PlaneSurface: rectangular planar patch geometry and geodesic interpolation
 │   │   ├── sink_surface.py             # SinkSurface: concave open-top superellipsoid basin geometry and shell clearance
+│   │   ├── sink_surface_kernel.py      # C99 evaluation kernels for SinkSurface constraints, Jacobians, and clearances
 │   │   ├── sphere_surface.py           # SphereSurface: sphere/spherical cap geometry, parallel-transport basis, SLERP
 │   │   └── surface_factory.py          # SurfaceFactory: registry and validator for surface manifold models
 │   ├── mujoco/                         # 1 kHz torque-controlled MuJoCo physics evaluation backend
@@ -131,7 +133,7 @@ rfmpc/
 │   ├── config_loaders.py               # YAML and policy configuration loaders
 │   ├── config/                         # Policy + DAgger schedule configs (flow, maniflow, surfacesafeflow, obstaclemaniflow)
 │   ├── flow/                           # FlowConfig, UnetConfig, FlowPolicy, SafeFlowMPCPolicy, FlowVelocityNet, TemporalUnet, FlowTrainingPreparer, SafeSource, SafePairs, PooledPairs, ConditionalSamples, PooledConditionalSamples
-│   ├── manifolds/                      # EmbeddedManifold, EuclideanManifold, SurfaceConstraintManifold, ObstacleSurfaceManifold, ObstacleGeodesicSolver, ObstacleClearanceModel, ObstacleSqpProjector, MetricQpSolver, ClosestPointProjector, MetricClosestPointProjector, ManifoldRestorer, RiemannianLbfgsMemory, LinearizedBoxProjector, ManifoldTangentProjector, DiscreteGeodesicSolver, GeodesicLbfgsDirection, GeodesicInterpolator (pchip_cone, linear), TrajectoryMetric family (euclidean, sobolev, mass_matrix, sobolev_mass), TorchSerialChainKinematics, TorchSerialChainInertia, ManifoldFactory
+│   ├── manifolds/                      # EmbeddedManifold, EuclideanManifold, SurfaceConstraintManifold, ObstacleSurfaceManifold, ObstacleGeodesicSolver, ObstacleClearanceModel, ObstacleSqpProjector, MetricQpSolver, ClosestPointProjector, MetricClosestPointProjector, ManifoldRestorer, RiemannianLbfgsMemory, LinearizedBoxProjector, ManifoldTangentProjector, DiscreteGeodesicSolver, GeodesicLbfgsDirection, GeodesicInterpolator (pchip_cone, linear), TrajectoryMetric family (euclidean, sobolev, mass_matrix, sobolev_mass), TorchSerialChainKinematics, TorchSerialChainInertia, SerialChainKernel, ManifoldFactory
 │   ├── data_utils.py                   # LeRobot dataset adapter and policy batch collation
 │   ├── dagger/                         # DAgger trainer, rollout collector/evaluator, dataset repository, checkpoints, EMA
 │   └── train_dagger.py                 # CLI: parses args, builds DaggerConfig, runs DaggerTrainer

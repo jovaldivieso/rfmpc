@@ -13,7 +13,6 @@ from torch import nn
 from learning.flow.flow_training_preparer import FlowTrainingPreparer
 from learning.action_policy import ActionPolicy, PreparedTrainingData, observation_features
 from learning.flow.flow_policy import CorrectionResult, FlowPolicy
-from learning.manifolds.embedded_manifold import INFERENCE_PROJECTION_TOL
 from planning.projector.trajectory_projector import TrajectoryProjector
 
 
@@ -106,14 +105,10 @@ class SafeFlowMPCPolicy(ActionPolicy):
         self.projector.begin_tick()
         state = inner.decode_state(observation_dict)
 
-        initial_chunk = inner.manifold.project_positions(
-            self._initial_chunk(state), inner.velocity_net.position_scale, tol=INFERENCE_PROJECTION_TOL
-        )
-
         def project(proposal: np.ndarray) -> CorrectionResult:
             projection = self.projector.project(state, proposal)
             return CorrectionResult(positions=projection.positions, actions=projection.actions)
 
-        result = inner.integrate(observation_dict, project, initial=initial_chunk)
+        result = inner.integrate(observation_dict, project, initial=self._initial_chunk(state))
         assert result.actions is not None
         return torch.as_tensor(result.actions, dtype=torch.float32).unsqueeze(0)

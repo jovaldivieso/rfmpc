@@ -238,13 +238,16 @@ def main() -> None:
 
     dyn = SystemFactory.create(config["system"], config)
     assert isinstance(dyn, FrankaSystem)
+    device = torch.device(args.device)
+    if device.type == "cpu":
+        torch.set_num_threads(1)
     policy_type = args.policy_type or checkpoint_policy_type(args.model_dir)
     policy = load_policy(
         policy_type,
         args.model_dir,
         dyn,
         config,
-        torch.device(args.device),
+        device,
         policy_config=args.policy_config,
     )
     ctrl_cfg = PdControllerConfig(use_inverse_dynamics_ff=not args.no_feedforward)

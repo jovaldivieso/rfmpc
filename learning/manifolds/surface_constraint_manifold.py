@@ -23,6 +23,7 @@ from learning.manifolds.geodesic_interpolator import (
     GeodesicInterpolator,
     create_geodesic_interpolator,
 )
+from learning.manifolds.manifold_restorer import PROJECTION_TOL
 from learning.manifolds.manifold_tangent_projector import (
     ManifoldTangentProjector,
     assemble_block_jacobian,
@@ -140,7 +141,7 @@ class SurfaceConstraintManifold(EmbeddedManifold):
         if (
             not torch.is_grad_enabled()
             and q_phys.device.type == "cpu"
-            and positions.shape[:-1].numel() <= NUMPY_SURFACE_EVAL_MAX_POINTS
+            and (positions.shape[:-1].numel() <= NUMPY_SURFACE_EVAL_MAX_POINTS or self.surface.prefers_numpy_cpu)
         ):
             h_np, j_np = self.surface.compute_equality_constraint_and_jacobian(
                 positions.numpy(), rotations.numpy(), pos_jac.numpy(), z_jac.numpy(), xp=np
@@ -183,17 +184,46 @@ class SurfaceConstraintManifold(EmbeddedManifold):
             lo, hi = self.bounds_tensors(q_norm.dtype, q_norm.device)
             return self.tangent_projector.project_tangent_cone(q_norm, j_eff, v_norm, lo / scale, hi / scale, g_mat=g_mat)
 
+    def project_with_jacobian(
+        self, q_norm: torch.Tensor, position_scale: torch.Tensor, *, tol: float | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project ``q_norm`` onto ``M`` in CPU float64, returning ``(y_64, j_tilde_64)``."""
+        with torch.no_grad():
+            x, scale = to_cpu_float64(q_norm), to_cpu_float64(position_scale)
+            eff_tol = PROJECTION_TOL if tol is None else float(tol)
+            return self.closest_point_projector.project_closest_point(x, scale, tol=eff_tol)
+
     def project(
         self, q_norm: torch.Tensor, position_scale: torch.Tensor, *, tol: float | None = None
     ) -> torch.Tensor:
         with torch.no_grad():
-            x, scale = to_cpu_float64(q_norm), to_cpu_float64(position_scale)
-            y, _ = (
-                self.closest_point_projector.project_closest_point(x, scale)
-                if tol is None
-                else self.closest_point_projector.project_closest_point(x, scale, tol=tol)
-            )
+            y, _ = self.project_with_jacobian(q_norm, position_scale, tol=tol)
             return y.to(q_norm.dtype).to(q_norm.device)
+
+    def project_for_step(
+        self, q_norm: torch.Tensor, position_scale: torch.Tensor, *, tol: float | None = None
+    ) -> tuple[torch.Tensor, Callable[[torch.Tensor], torch.Tensor]]:
+        with torch.no_grad():
+            y_64, j_tilde_64 = self.project_with_jacobian(q_norm, position_scale, tol=tol)
+            x_on = y_64.to(q_norm.dtype).to(q_norm.device)
+            scale_64 = to_cpu_float64(position_scale)
+
+            def project_cone(v_norm: torch.Tensor) -> torch.Tensor:
+                v_64 = to_cpu_float64(v_norm)
+                if self.metric.is_euclidean:
+                    j_eff, g_mat = j_tilde_64, None
+                else:
+                    coupled = self.metric.is_temporally_coupled and y_64.ndim >= 2 and y_64.shape[-2] > 1
+                    j_eff = assemble_block_jacobian(j_tilde_64) if coupled else j_tilde_64
+                    metric_in = y_64.unsqueeze(-2) if (not coupled and self.metric.is_temporally_coupled) else y_64
+                    g_mat = self.metric.compute_metric_matrix(metric_in, scale_64)
+                lo_phys, hi_phys = self.bounds_tensors(torch.float64, scale_64.device)
+                out_64 = self.tangent_projector.project_tangent_cone(
+                    y_64, j_eff, v_64, lo_phys / scale_64, hi_phys / scale_64, g_mat=g_mat
+                )
+                return out_64.to(dtype=v_norm.dtype, device=v_norm.device)
+
+            return x_on, project_cone
 
     def retract(self, q_norm: torch.Tensor, position_scale: torch.Tensor) -> torch.Tensor:
         """Metric-compatible Gauss-Newton retraction onto ``M`` stopping at ``RETRACTION_TOL``."""

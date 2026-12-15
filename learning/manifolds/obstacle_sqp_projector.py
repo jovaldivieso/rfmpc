@@ -312,7 +312,7 @@ class ObstacleSqpProjector:
             need_jac = True
         return y_cur
 
-    def solve_over_items(
+    def solve_over_items_with_screen(
         self,
         q_norm: torch.Tensor,
         position_scale: torch.Tensor,
@@ -321,8 +321,8 @@ class ObstacleSqpProjector:
         with_target: bool,
         tol: float,
         max_iters: int,
-    ) -> torch.Tensor:
-        """Screen ``base_out`` for clearance violations and solve SQP restoration/projection on violating items."""
+    ) -> tuple[torch.Tensor, np.ndarray, bool]:
+        """Screen ``base_out`` and solve SQP on violating items, returning ``(out_64_cpu, g_screen, modified)``."""
         base_64 = to_cpu_float64(base_out)
         scale_64 = to_cpu_float64(position_scale)
         scale_np = scale_64.numpy()
@@ -330,7 +330,7 @@ class ObstacleSqpProjector:
             (base_64.numpy() * scale_np).reshape(-1, q_norm.shape[-1]), screen_margin=CLEARANCE_SCREEN_MARGIN
         )
         if g_screen.shape[1] == 0 or float(g_screen.min()) >= -OBSTACLE_CLEARANCE_TOL:
-            return base_out
+            return base_64, g_screen, False
 
         coupled = self.uses_coupled_items(base_64, min_ndim=3)
         n = base_64.shape[-1]
@@ -342,7 +342,7 @@ class ObstacleSqpProjector:
         g_item_view = g_screen.reshape(len(base_items), horizon, -1) if coupled else g_screen
         viol_idx = np.flatnonzero(g_item_view.min(axis=tuple(range(1, g_item_view.ndim))) < -OBSTACLE_CLEARANCE_TOL)
         if len(viol_idx) == 0:
-            return base_out
+            return base_64, g_screen, False
 
         init_viol = base_items[viol_idx]
         restore_metrics: list[np.ndarray | None] = []
@@ -373,7 +373,25 @@ class ObstacleSqpProjector:
         )
         out_items = base_items.clone()
         out_items[viol_idx] = torch.from_numpy(sol_np)
-        return out_items.view(q_norm.shape).to(dtype=q_norm.dtype, device=q_norm.device)
+        return out_items.view(q_norm.shape), g_screen, True
+
+    def solve_over_items(
+        self,
+        q_norm: torch.Tensor,
+        position_scale: torch.Tensor,
+        base_out: torch.Tensor,
+        *,
+        with_target: bool,
+        tol: float,
+        max_iters: int,
+    ) -> torch.Tensor:
+        """Screen ``base_out`` for clearance violations and solve SQP restoration/projection on violating items."""
+        out_64, _, modified = self.solve_over_items_with_screen(
+            q_norm, position_scale, base_out, with_target=with_target, tol=tol, max_iters=max_iters
+        )
+        if not modified and base_out.device == q_norm.device and base_out.dtype == q_norm.dtype:
+            return base_out
+        return out_64.to(dtype=q_norm.dtype, device=q_norm.device)
 
     def project_local_polytope(
         self,

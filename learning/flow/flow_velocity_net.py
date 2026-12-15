@@ -13,25 +13,13 @@ TIME_BETA_ALPHA = 1.5
 TIME_BETA_BETA = 1.0
 
 
-def sample_flow_time(
-    distribution: torch.distributions.Distribution,
-    shape: tuple[int, ...],
-    device: torch.device,
-    dtype: torch.dtype,
-) -> torch.Tensor:
-    """Sample rectified flow times ``t = 1 - Beta(1.5, 1)`` in ``[0, 1]`` on CPU and block-transfer to ``device``."""
-    # Sampled on the CPU because the Dirichlet sampler behind Beta is not implemented on MPS; the copy must
-    # block (never non_blocking=True) so temporary host memory is not freed before transfer completes.
-    return 1.0 - distribution.sample(shape).to(device=device, dtype=dtype)
-
-
 class FlowVelocityNet(nn.Module):
     """Conditional flow-matching velocity-prediction network: given a noisy chunk of positions, a conditioning vector,
-    and a flow time in ``[0, 1]``, predicts the denoising velocity trained via conditional flow matching
+    and a scalar flow time ``t in [0, 1]``, predicts the denoising velocity trained via conditional flow matching
     (``compute_loss``).
 
     The network is SafeFlowMPC's temporal U-Net (``TemporalUnet``), conditioned on the flat ``obs_cond`` vector and on
-    the scalar flow time ``t`` in ``[0, 1]``. The horizon must be divisible by ``2 ** (len(unet_dim_mults) - 1)``.
+    ``t``. The horizon must be divisible by ``2 ** (len(unet_dim_mults) - 1)``.
     """
 
     def __init__(
@@ -80,8 +68,8 @@ class FlowVelocityNet(nn.Module):
         # Non-persistent: derived from the system's position range and rebuilt from checkpoint metadata rather than
         # loaded with the network weights so all flow variants share identical state dict keys.
         self.register_buffer("position_scale", position_scale_tensor, persistent=False)
-
-        self._flow_time_distribution = torch.distributions.Beta(
+        # Held on CPU because the Dirichlet sampler behind Beta is not implemented on MPS.
+        self.time_distribution = torch.distributions.Beta(
             torch.tensor(TIME_BETA_ALPHA), torch.tensor(TIME_BETA_BETA)
         )
 
@@ -92,6 +80,13 @@ class FlowVelocityNet(nn.Module):
             dim=self.unet_dim,
             dim_mults=self.unet_dim_mults,
         )
+
+    def sample_training_time(
+        self, batch_size: int, device: torch.device, dtype: torch.dtype
+    ) -> torch.Tensor:
+        """Sample ``t ~ 1 - Beta(1.5, 1)`` on CPU and copy synchronously to ``(device, dtype)``."""
+        # Synchronous host-to-device copy ensures temporary CPU storage outlives the transfer on MPS.
+        return 1.0 - self.time_distribution.sample((batch_size,)).to(device=device, dtype=dtype)
 
     def reset(self) -> None:
         """Start of a new episode; forwards reset to the underlying ``TemporalUnet``."""
@@ -137,7 +132,7 @@ class FlowVelocityNet(nn.Module):
         """
         active_manifold: EmbeddedManifold = EuclideanManifold() if manifold is None else manifold
         scale = self.position_scale.to(device=positions.device, dtype=positions.dtype)
-        t = sample_flow_time(self._flow_time_distribution, (positions.shape[0], 1), positions.device, positions.dtype)[:, 0]
+        t = self.sample_training_time(positions.shape[0], positions.device, positions.dtype)
         knot_slopes: torch.Tensor | None = None
         if conditional_knots is not None:
             knots = conditional_knots.to(device=positions.device) if positions.device.type != "mps" else conditional_knots

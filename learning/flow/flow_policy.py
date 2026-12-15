@@ -175,11 +175,11 @@ class FlowPolicy(ActionPolicy):
         dt = 1.0 / float(net.num_inference_steps)
         last_actions: np.ndarray | None = None
         for step in range(net.num_inference_steps):
-            t = torch.full((1,), step * dt, device=obs_cond.device, dtype=obs_cond.dtype)
-            x_on = self.manifold.project(x, scale_t, tol=INFERENCE_PROJECTION_TOL)
+            t = torch.full((1,), float(step) * dt, device=obs_cond.device, dtype=obs_cond.dtype)
+            x_on, project_cone = self.manifold.project_for_step(x, scale_t, tol=INFERENCE_PROJECTION_TOL)
             velocity = net.predict_velocity(x_on.flatten(1), obs_cond, t).view_as(x_on)
             # Evaluate the vector field and tangent-cone projection at pi(x) (Chen & Lipman, Eq. 27), then retract onto M.
-            v_tan = self.manifold.project_tangent_cone(x_on, velocity, scale_t)
+            v_tan = project_cone(velocity)
             x_step = self.manifold.retract(x_on + dt * v_tan, scale_t)
             corrected = correct(x_step[0].detach().cpu().numpy() * scale_np)
             if isinstance(corrected, CorrectionResult):

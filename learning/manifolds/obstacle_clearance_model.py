@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 
+from learning.manifolds.serial_chain_kernel import eval_serial_chain_spheres
 from learning.manifolds.torch_serial_chain_kinematics import TorchSerialChainKinematics
 from systems.collision.sphere_collision_model import COLLISION_BUFFER
 from systems.dynamics.triple_integrator_base import TripleIntegratorBase
@@ -34,6 +35,8 @@ class ObstacleClearanceModel:
         self._sphere_parent_idx: torch.Tensor | None = None
         self._sphere_local_centers: torch.Tensor | None = None
         self._sphere_ancestor_mask: torch.Tensor | None = None
+        self._sphere_parent_i32 = np.zeros(0, dtype=np.int32)
+        self._sphere_local_f64 = np.zeros((0, 3), dtype=np.float64)
         self._sphere_radii = np.zeros(0, dtype=float)
         self._init_vectorized_sphere_kinematics()
 
@@ -60,6 +63,10 @@ class ObstacleClearanceModel:
         self._sphere_parent_idx = p_idx
         self._sphere_local_centers = local_c
         self._sphere_ancestor_mask = ancestor
+        self._sphere_parent_i32 = np.ascontiguousarray(parent_indices, dtype=np.int32)
+        self._sphere_local_f64 = np.ascontiguousarray(
+            np.stack([np.asarray(center, dtype=np.float64) for _, center, _ in sphere_specs]), dtype=np.float64
+        )
         self._sphere_radii = np.array([float(radius) for _, _, radius in sphere_specs], dtype=float)
 
     @property
@@ -79,6 +86,13 @@ class ObstacleClearanceModel:
 
     def _eval_sphere_centers_chunked(self, q_phys_2d: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         if self._chain_kin is not None:
+            jt_r, jt_t, axes_i32, idx_q_i32 = self._chain_kin.c_kernel_arrays()
+            c_res = eval_serial_chain_spheres(
+                q_phys_2d, jt_r, jt_t, axes_i32, idx_q_i32,
+                self._sphere_parent_i32, self._sphere_local_f64, with_jacobian=False,
+            )
+            if c_res is not None:
+                return c_res[0], self._sphere_radii
             assert self._sphere_parent_idx is not None and self._sphere_local_centers is not None
             with torch.no_grad():
                 q_t = torch.as_tensor(q_phys_2d, dtype=torch.float64)
@@ -103,6 +117,13 @@ class ObstacleClearanceModel:
 
     def _eval_spheres_chunked(self, q_phys_2d: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         if self._chain_kin is not None:
+            jt_r, jt_t, axes_i32, idx_q_i32 = self._chain_kin.c_kernel_arrays()
+            c_res = eval_serial_chain_spheres(
+                q_phys_2d, jt_r, jt_t, axes_i32, idx_q_i32,
+                self._sphere_parent_i32, self._sphere_local_f64, with_jacobian=True,
+            )
+            if c_res is not None and c_res[1] is not None:
+                return c_res[0], c_res[1], self._sphere_radii
             assert (
                 self._sphere_parent_idx is not None
                 and self._sphere_local_centers is not None

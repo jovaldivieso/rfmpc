@@ -59,6 +59,13 @@ class EmbeddedManifold(ABC):
     ) -> torch.Tensor:
         """Closest point ``pi(q) = argmin_{y in M} ||q - y||`` of ambient normalized configurations (Eq. 27)."""
 
+    def project_for_step(
+        self, q_norm: torch.Tensor, position_scale: torch.Tensor, *, tol: float | None = None
+    ) -> tuple[torch.Tensor, Callable[[torch.Tensor], torch.Tensor]]:
+        """Project ``q_norm`` onto ``M`` and return ``(x_on, project_cone)`` reusing step geometric data."""
+        x_on = self.project(q_norm, position_scale, tol=tol)
+        return x_on, lambda v_norm: self.project_tangent_cone(x_on, v_norm, position_scale)
+
     def retract(self, q_norm: torch.Tensor, position_scale: torch.Tensor) -> torch.Tensor:
         """First-order Riemannian retraction ``R_q(v)`` onto ``M`` (``R_q(0) = q``, ``D R_q(0) = I_{T_q M}``,
         Absil et al., 2008, Def. 4.1.1; Chen & Lipman, 2024, Sec. 3.1), defaulting to ``project``."""

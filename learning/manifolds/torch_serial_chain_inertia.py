@@ -6,6 +6,7 @@ import numpy as np
 import pinocchio as pin
 import torch
 
+from learning.manifolds.serial_chain_kernel import eval_serial_chain_mass_matrix
 from learning.manifolds.torch_serial_chain_kinematics import (
     advance_revolute_joint_frame,
     parse_serial_revolute_chain,
@@ -32,6 +33,14 @@ class TorchSerialChainInertia:
         self._levers_f64 = np.stack(levers)
         self._inertias_f64 = np.stack(inertias)
         self._armature_f64 = np.asarray(model.armature, dtype=np.float64).reshape(self.n).copy()
+        self._jt_r_f64 = np.ascontiguousarray(self._joint_transforms_f64[:, :3, :3], dtype=np.float64)
+        self._jt_t_f64 = np.ascontiguousarray(self._joint_transforms_f64[:, :3, 3], dtype=np.float64)
+        self._axes_i32 = np.ascontiguousarray(self._axes, dtype=np.int32)
+        self._idx_q_i32 = np.ascontiguousarray(self._idx_q, dtype=np.int32)
+        self._masses_c = np.ascontiguousarray(self._masses_f64, dtype=np.float64)
+        self._levers_c = np.ascontiguousarray(self._levers_f64, dtype=np.float64)
+        self._inertias_c = np.ascontiguousarray(self._inertias_f64, dtype=np.float64)
+        self._armature_c = np.ascontiguousarray(self._armature_f64, dtype=np.float64)
         self._cache: dict[tuple[torch.device, torch.dtype], tuple[torch.Tensor, ...]] = {}
 
     @property
@@ -68,6 +77,13 @@ class TorchSerialChainInertia:
 
         Shapes & units: ``q (..., n)`` [rad] -> ``M (..., n, n)`` [kg*m^2/rad^2] in world/base-aligned frames.
         """
+        if not torch.is_grad_enabled() and q.device.type == "cpu":
+            m_np = eval_serial_chain_mass_matrix(
+                q.detach().numpy(), self._jt_r_f64, self._jt_t_f64, self._axes_i32, self._idx_q_i32,
+                self._masses_c, self._levers_c, self._inertias_c, self._armature_c,
+            )
+            if m_np is not None:
+                return torch.from_numpy(m_np).to(dtype=q.dtype)
         dtype = q.dtype
         jt_r, jt_t, masses, levers, inertias, armature, tril = self._model_tensors(q.device, dtype)
         batch_shape = q.shape[:-1]

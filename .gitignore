@@ -7,3 +7,4 @@ c_generated_code/
 codegen_*/
 acados_ocp*.json
 .acados_cache/
+.c_kernel_cache/

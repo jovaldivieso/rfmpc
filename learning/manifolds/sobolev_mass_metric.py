@@ -37,6 +37,17 @@ class SobolevMassMetric(TrajectoryMetric):
         self.sobolev_alpha = alpha
         self._node_metric = MassMatrixMetric(inertia)
         self._rest_norm_cache: dict[tuple[int, tuple[float, ...]], float] = {}
+        self._idx_cache: dict[tuple[int, torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def _step_indices(self, horizon: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        key = (horizon, device)
+        cached = self._idx_cache.get(key)
+        if cached is not None:
+            return cached
+        with torch.inference_mode(False):
+            entry = (torch.arange(horizon, device=device), torch.arange(horizon - 1, device=device))
+        self._idx_cache[key] = entry
+        return entry
 
     @property
     def name(self) -> str:
@@ -94,12 +105,11 @@ class SobolevMassMetric(TrajectoryMetric):
         m_nodes, m_mid = self._compute_node_and_mid_blocks(q_norm, position_scale)
         alpha = self.sobolev_alpha
         out = torch.zeros((*q_norm.shape[:-2], horizon, horizon, n, n), dtype=q_norm.dtype, device=q_norm.device)
-        idx_h = torch.arange(horizon, device=q_norm.device)
+        idx_h, idx_m = self._step_indices(horizon, q_norm.device)
         diag_blocks = m_nodes.clone()
         diag_blocks[..., :-1, :, :] += alpha * m_mid
         diag_blocks[..., 1:, :, :] += alpha * m_mid
         out[..., idx_h, idx_h, :, :] = diag_blocks
-        idx_m = torch.arange(horizon - 1, device=q_norm.device)
         off = -alpha * m_mid
         out[..., idx_m, idx_m + 1, :, :] = off
         out[..., idx_m + 1, idx_m, :, :] = off

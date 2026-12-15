@@ -32,6 +32,7 @@ from learning.manifolds.obstacle_sqp_projector import (
     ObstacleSqpProjector,
 )
 from learning.manifolds.surface_constraint_manifold import SurfaceConstraintManifold
+from learning.manifolds.trajectory_metric import factorize_spd_cholesky
 from systems.collision.sphere_collision_model import COLLISION_BUFFER
 from systems.dynamics.triple_integrator_base import TripleIntegratorBase
 
@@ -153,13 +154,15 @@ class ObstacleSurfaceManifold(EmbeddedManifold):
         j_tilde: torch.Tensor | None = None,
         g_mat: torch.Tensor | None = None,
         g_chol: torch.Tensor | None = None,
+        tol_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
         """Enforce active obstacle/arm-body tangent-cone rows onto ``v_base`` only where inward slopes violate."""
         with torch.no_grad():
             q_64 = to_cpu_float64(q_norm)
             scale_64 = to_cpu_float64(position_scale)
             scale_np = scale_64.numpy()
-            eps_clear = TANGENT_CLEARANCE_EPS_F64 if q_norm.dtype == torch.float64 else TANGENT_CLEARANCE_EPS_F32
+            eff_dtype = q_norm.dtype if tol_dtype is None else tol_dtype
+            eps_clear = TANGENT_CLEARANCE_EPS_F64 if eff_dtype == torch.float64 else TANGENT_CLEARANCE_EPS_F32
 
             coupled = self.sqp_projector.uses_coupled_items(q_64, min_ndim=2)
             n = q_64.shape[-1]
@@ -221,7 +224,7 @@ class ObstacleSurfaceManifold(EmbeddedManifold):
             lo_phys, hi_phys = self.bounds_tensors(torch.float64, scale_64.device)
             lo_np = (lo_phys / scale_64).numpy()
             hi_np = (hi_phys / scale_64).numpy()
-            bound_eps = (PROJECTION_BOUND_EPS if q_norm.dtype == torch.float64 else FLOAT32_BOUND_EPS) * np.ones(n)
+            bound_eps = (PROJECTION_BOUND_EPS if eff_dtype == torch.float64 else FLOAT32_BOUND_EPS) * np.ones(n)
 
             q_viol_np = q_viol.numpy()
             g_viol_clr = g_clr_act[viol_local]
@@ -314,6 +317,58 @@ class ObstacleSurfaceManifold(EmbeddedManifold):
                 tol=eff_tol,
                 max_iters=OBSTACLE_PROJECTION_ITERS,
             )
+
+    def project_for_step(
+        self, q_norm: torch.Tensor, position_scale: torch.Tensor, *, tol: float | None = None
+    ) -> tuple[torch.Tensor, Callable[[torch.Tensor], torch.Tensor]]:
+        """Project onto ``M_obs`` and return ``(x_on, project_cone)`` reusing surface Jacobian, metric, and clearances."""
+        with torch.no_grad():
+            y_base_64, j_base_64 = self.base_manifold.project_with_jacobian(q_norm, position_scale, tol=tol)
+            eff_tol = PROJECTION_TOL if tol is None else float(tol)
+            y_64, g_screen, sqp_modified = self.sqp_projector.solve_over_items_with_screen(
+                q_norm, position_scale, y_base_64, with_target=True, tol=eff_tol, max_iters=OBSTACLE_PROJECTION_ITERS
+            )
+            x_on = y_64.to(dtype=q_norm.dtype, device=q_norm.device)
+            scale_64 = to_cpu_float64(position_scale)
+
+            def project_cone(v_norm: torch.Tensor) -> torch.Tensor:
+                v_64 = to_cpu_float64(v_norm)
+                if sqp_modified:
+                    _, j_h = self.compute_constraint_and_jacobian(y_64 * scale_64)
+                    j_tilde_64 = j_h * scale_64
+                    g_clr_cached = None
+                else:
+                    j_tilde_64 = j_base_64
+                    g_clr_cached = g_screen
+
+                metric = self.base_manifold.metric
+                if metric.is_euclidean:
+                    j_eff, g_mat, g_chol = j_tilde_64, None, None
+                else:
+                    coupled = metric.is_temporally_coupled and y_64.ndim >= 2 and y_64.shape[-2] > 1
+                    j_eff = assemble_block_jacobian(j_tilde_64) if coupled else j_tilde_64
+                    metric_in = y_64.unsqueeze(-2) if (not coupled and metric.is_temporally_coupled) else y_64
+                    g_mat = metric.compute_metric_matrix(metric_in, scale_64)
+                    g_chol = factorize_spd_cholesky(g_mat)
+
+                lo_phys, hi_phys = self.bounds_tensors(torch.float64, scale_64.device)
+                v_base_64 = self.base_manifold.tangent_projector.project_tangent_cone(
+                    y_64, j_eff, v_64, lo_phys / scale_64, hi_phys / scale_64, g_mat=g_mat, g_chol=g_chol
+                )
+                v_out_64 = self.refine_obstacle_tangent_cone(
+                    y_64,
+                    v_base_64,
+                    v_64,
+                    scale_64,
+                    g_screen=g_clr_cached,
+                    j_tilde=j_tilde_64,
+                    g_mat=g_mat,
+                    g_chol=g_chol,
+                    tol_dtype=q_norm.dtype,
+                )
+                return v_out_64.to(dtype=v_norm.dtype, device=v_norm.device)
+
+            return x_on, project_cone
 
     def sample_base(
         self, anchor_norm: torch.Tensor, position_scale: torch.Tensor, noise_std: float = RFM_BASE_NOISE_STD

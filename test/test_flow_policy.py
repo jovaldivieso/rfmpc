@@ -177,7 +177,7 @@ class PathLossTests(unittest.TestCase):
             if flow_times is None:
                 self.net.compute_loss(torch.zeros(4, COND_DIM), self.actions, paths)
             else:
-                with mock.patch.object(self.net._flow_time_distribution, "sample", return_value=(1.0 - flow_times).unsqueeze(1)):
+                with mock.patch.object(self.net, "sample_training_time", return_value=flow_times):
                     self.net.compute_loss(torch.zeros(4, COND_DIM), self.actions, paths)
         return shown[0][0], shown[0][1], targets[0]
 
@@ -472,7 +472,7 @@ class FlowTimeDeviceTests(unittest.TestCase):
 
     def test_the_sampler_is_built_once_and_the_loss_stays_reproducible(self) -> None:
         net = _build_policy().velocity_net
-        sampler = net._flow_time_distribution
+        dist = net.time_distribution
         obs, actions = torch.zeros(5, COND_DIM), torch.randn(5, 4, 2)
 
         torch.manual_seed(3)
@@ -480,7 +480,7 @@ class FlowTimeDeviceTests(unittest.TestCase):
         torch.manual_seed(3)
         second = net.compute_loss(obs, actions)
 
-        self.assertIs(net._flow_time_distribution, sampler)
+        self.assertIs(net.time_distribution, dist)
         torch.testing.assert_close(first, second)
 
 

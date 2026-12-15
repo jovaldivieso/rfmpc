@@ -172,6 +172,11 @@ class SurfaceModel(ABC):
         """Boolean mask ``(H,)`` indicating whether TCP ``points`` project inside the active surface patch."""
 
     @property
+    def prefers_numpy_cpu(self) -> bool:
+        """Whether CPU equality constraint evaluations run faster in the NumPy/C path at any batch size."""
+        return False
+
+    @property
     @abstractmethod
     def num_lateral_constraints(self) -> int:
         """Number of linearized lateral patch-boundary rows per horizon node."""

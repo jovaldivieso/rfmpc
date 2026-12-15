@@ -369,8 +369,7 @@ def load_policy(
     default_flow = FlowConfig()
     if policy_config_path is not None:
         execution_horizon = load_execution_horizon(policy_config_path, prediction_horizon)
-        resolved_flow_cfg = load_flow_config(policy_config_path)
-        num_inference_steps = resolved_flow_cfg.num_inference_steps
+        num_inference_steps = load_flow_config(policy_config_path).num_inference_steps
     else:
         execution_horizon = int(checkpoint.get("execution_horizon", 1))  # absent: a run that executed one step per call
         num_inference_steps = int(flow_config["num_inference_steps"])
@@ -439,6 +438,8 @@ def run_evaluation(
     )
 
     device = torch.device(device_override) if device_override else get_inference_device()
+    if device.type == "cpu":
+        torch.set_num_threads(1)
     print(f"running inference on {device}")
     print(f"action noise seed: {action_noise_seed}")
 

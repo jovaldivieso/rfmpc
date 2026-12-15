@@ -6,6 +6,8 @@ import numpy as np
 import pinocchio as pin
 import torch
 
+from learning.manifolds.serial_chain_kernel import eval_serial_chain_tcp_kinematics
+
 _AXIS_INDEX = {"X": 0, "Y": 1, "Z": 2}
 
 
@@ -67,9 +69,19 @@ class TorchSerialChainKinematics:
         self._axes, self._idx_q, self._joint_transforms_f64 = parse_serial_revolute_chain(model)
         self.is_identity_idx_q = self._idx_q == tuple(range(self.n))
         self._tcp_transform_f64 = frame.placement.homogeneous.astype(np.float64)
+        self._jt_r_f64 = np.ascontiguousarray(self._joint_transforms_f64[:, :3, :3], dtype=np.float64)
+        self._jt_t_f64 = np.ascontiguousarray(self._joint_transforms_f64[:, :3, 3], dtype=np.float64)
+        self._tcp_r_f64 = np.ascontiguousarray(self._tcp_transform_f64[:3, :3], dtype=np.float64)
+        self._tcp_t_f64 = np.ascontiguousarray(self._tcp_transform_f64[:3, 3], dtype=np.float64)
+        self._axes_i32 = np.ascontiguousarray(self._axes, dtype=np.int32)
+        self._idx_q_i32 = np.ascontiguousarray(self._idx_q, dtype=np.int32)
         self._transforms_cache: dict[
             tuple[torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
         ] = {}
+
+    def c_kernel_arrays(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Pre-packed contiguous placement rotations, translations, joint axes, and joint indices for C99 kernels."""
+        return self._jt_r_f64, self._jt_t_f64, self._axes_i32, self._idx_q_i32
 
     def _placement_tensors(
         self, device: torch.device, dtype: torch.dtype
@@ -125,6 +137,20 @@ class TorchSerialChainKinematics:
         Shapes & frames (world/base frame; physical meters and radians):
             ``q (..., n) -> (positions (..., 3), rotations (..., 3, 3), pos_jacobians (..., 3, n), z_jacobians (..., 3, n))``.
         """
+        if not torch.is_grad_enabled() and q.device.type == "cpu":
+            res = eval_serial_chain_tcp_kinematics(
+                q.detach().numpy(), self._jt_r_f64, self._jt_t_f64,
+                self._tcp_r_f64, self._tcp_t_f64, self._axes_i32, self._idx_q_i32,
+            )
+            if res is not None:
+                pos, rot, pos_jac, z_jac = res
+                dt = q.dtype
+                return (
+                    torch.from_numpy(pos).to(dtype=dt),
+                    torch.from_numpy(rot).to(dtype=dt),
+                    torch.from_numpy(pos_jac).to(dtype=dt),
+                    torch.from_numpy(z_jac).to(dtype=dt),
+                )
         _, _, tcp_r, tcp_t = self._placement_tensors(q.device, q.dtype)
         orig_t, rots_t, axes_t = self.joint_frames_and_axes(q)
         end_pos = orig_t[..., -1, :]

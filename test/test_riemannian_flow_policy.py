@@ -487,7 +487,9 @@ class TorchKinematicsAndManifoldTests(unittest.TestCase):
         obs_dict, _ = _policy_batch(self.simulator, self.planner, (0,))
         single_obs = {k: v[:1] for k, v in obs_dict.items()}
         with mock.patch.object(
-            maniflow.manifold, "project_tangent_cone", wraps=maniflow.manifold.project_tangent_cone
+            maniflow.manifold.tangent_projector,
+            "project_tangent_cone",
+            wraps=maniflow.manifold.tangent_projector.project_tangent_cone,
         ) as cone_spy:
             maniflow.integrate(single_obs, lambda p: p)
         self.assertEqual(cone_spy.call_count, 2)
@@ -508,19 +510,24 @@ class TorchKinematicsAndManifoldTests(unittest.TestCase):
         net_inputs: list[torch.Tensor] = []
         cone_inputs: list[torch.Tensor] = []
         orig_predict = maniflow.velocity_net.predict_velocity
-        orig_cone = maniflow.manifold.project_tangent_cone
+        orig_project_for_step = maniflow.manifold.project_for_step
 
         def spy_predict(x_flat: torch.Tensor, obs_cond: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
             net_inputs.append(x_flat.detach().view(1, HORIZON, self.simulator.n).clone())
             return orig_predict(x_flat, obs_cond, t)
 
-        def spy_cone(x_in: torch.Tensor, vel: torch.Tensor, scale_t: torch.Tensor) -> torch.Tensor:
-            cone_inputs.append(x_in.detach().clone())
-            return orig_cone(x_in, vel, scale_t)
+        def spy_project_for_step(x_in: torch.Tensor, scale_t: torch.Tensor, *, tol: float | None = None):
+            x_on, proj_cone = orig_project_for_step(x_in, scale_t, tol=tol)
+
+            def wrapped_cone(vel: torch.Tensor) -> torch.Tensor:
+                cone_inputs.append(x_on.detach().clone())
+                return proj_cone(vel)
+
+            return x_on, wrapped_cone
 
         with (
             mock.patch.object(maniflow.velocity_net, "predict_velocity", side_effect=spy_predict),
-            mock.patch.object(maniflow.manifold, "project_tangent_cone", side_effect=spy_cone),
+            mock.patch.object(maniflow.manifold, "project_for_step", side_effect=spy_project_for_step),
         ):
             maniflow.integrate(single_obs, lambda prop: prop + 0.08, initial=init_off)
 
@@ -1060,7 +1067,7 @@ class SphereManifoldAndPolicyTests(unittest.TestCase):
             return real_project(state, ref)
 
         manifold_project_calls = 0
-        real_manifold_project = obs_mf.inner_policy.manifold.project
+        real_manifold_project = obs_mf.inner_policy.manifold.project_for_step
 
         def spying_manifold_project(*args, **kwargs):
             nonlocal manifold_project_calls
@@ -1078,14 +1085,14 @@ class SphereManifoldAndPolicyTests(unittest.TestCase):
         single_obs = {k: v[:1] for k, v in self.obs_batch.items()}
         with (
             mock.patch.object(obs_mf.projector, "project", side_effect=recording_project),
-            mock.patch.object(obs_mf.inner_policy.manifold, "project", side_effect=spying_manifold_project),
+            mock.patch.object(obs_mf.inner_policy.manifold, "project_for_step", side_effect=spying_manifold_project),
             mock.patch.object(obs_mf.inner_policy.manifold, "retract", side_effect=spying_manifold_retract),
         ):
             obs_mf.select_action(single_obs)
 
-        # 1 initial chunk + 3 ODE x_on exact Eq. 27 projects, plus >= 3 tangent-step retractions before dynamics projection
-        self.assertGreaterEqual(manifold_project_calls, 4)
-        self.assertGreaterEqual(manifold_project_calls + manifold_retract_calls, 7)
+        # 3 ODE x_on exact Eq. 27 projects + 3 tangent-step retractions before dynamics projection
+        self.assertGreaterEqual(manifold_project_calls, 3)
+        self.assertGreaterEqual(manifold_project_calls + manifold_retract_calls, 6)
         for ref in recorded_refs:
             pos_errs, tilt_errs = self.simulator.surface_errors_along(ref)
             self.assertLess(float(pos_errs.max()), 5e-3)

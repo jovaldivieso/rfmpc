@@ -44,6 +44,16 @@ class ManifoldRestorer:
         self._constraint_and_jacobian = constraint_and_jacobian
         self.constraint_dim = int(constraint_dim)
         self._metric: TrajectoryMetric = EuclideanMetric() if metric is None else metric
+        self._eye_cache: dict[tuple[int, torch.dtype, torch.device], torch.Tensor] = {}
+
+    def _eye_matrix(self, dim: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+        key = (dim, dtype, device)
+        eye = self._eye_cache.get(key)
+        if eye is None:
+            with torch.inference_mode(False):
+                eye = torch.eye(dim, dtype=dtype, device=device)
+            self._eye_cache[key] = eye
+        return eye
 
     def _uses_coupled_chunks(self, tensor: torch.Tensor) -> bool:
         return self._metric.is_temporally_coupled and tensor.ndim >= 3 and tensor.shape[-2] > 1
@@ -82,7 +92,7 @@ class ManifoldRestorer:
         scale_d = scale.view(1, n).expand(horizon, n).reshape(1, d_dim) if coupled else scale.view(1, n)
         beps_d = bound_eps.expand(horizon, n).reshape(1, d_dim) if coupled else bound_eps
         held_d = None if held is None else held.reshape(b_rows, d_dim)
-        eye_m = torch.eye(m_eff, dtype=y.dtype, device=y.device)
+        eye_m = self._eye_matrix(m_eff, y.dtype, y.device)
 
         g_const: torch.Tensor | None = None
         chol_const: torch.Tensor | None = None
@@ -100,7 +110,6 @@ class ManifoldRestorer:
             h_val = h_init_in.reshape(*y_work.shape[:-1], self.constraint_dim).clone()
             j_tilde = j_init_in.reshape(*y_work.shape[:-1], self.constraint_dim, n).clone()
         h_vec = h_val.reshape(b_rows, m_eff)
-        j_mat = assemble_block_jacobian(j_tilde) if coupled else j_tilde
 
         for _ in range(max_iters):
             active = h_vec.abs().amax(dim=-1) >= tol
@@ -109,7 +118,8 @@ class ManifoldRestorer:
             y_a_raw = y_work[active]
             y_a = y_a_raw.reshape(-1, d_dim)
             h_a = h_vec[active]
-            j_a = j_mat[active]
+            j_a_src = j_tilde[active]
+            j_a = assemble_block_jacobian(j_a_src) if coupled else j_a_src
             n_act = len(y_a_raw)
             if fixed_g_mat is not None:
                 g_a = fixed_g_mat[active]
@@ -120,7 +130,7 @@ class ManifoldRestorer:
             else:
                 g_a = self._compute_work_metric(y_a_raw, scale, coupled)
                 g_chol_a = factorize_spd_cholesky(g_a)
-            j_a_blk = j_tilde[active] if coupled else None
+            j_a_blk = j_a_src if coupled else None
             blocked = held_d[active].clone() if held_d is not None else torch.zeros_like(y_a, dtype=torch.bool)
 
             def solve_min_norm_step(blk: torch.Tensor) -> torch.Tensor:
@@ -167,7 +177,6 @@ class ManifoldRestorer:
             h_val[active] = h_new
             j_tilde[active] = j_new_t
             h_vec[active] = h_new.reshape(len(y_new_raw), m_eff)
-            j_mat[active] = assemble_block_jacobian(j_new_t) if coupled else j_new_t
 
         return (
             y_work.view(orig_shape),
@@ -211,7 +220,7 @@ class ManifoldRestorer:
             )
         orig_shape = y.shape
         n = orig_shape[-1]
-        eye = torch.eye(self.constraint_dim, dtype=y.dtype, device=y.device)
+        eye = self._eye_matrix(self.constraint_dim, y.dtype, y.device)
         bound_eps = RESTORE_BOUND_EPS / scale
         y_flat = y.reshape(-1, n).clone()
         held_flat = None if held is None else held.reshape(-1, n)

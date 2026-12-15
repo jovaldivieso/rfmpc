@@ -9,6 +9,11 @@ import numpy as np
 
 from systems.config_fields import read_float, read_vector, require_only_known_keys
 from systems.configuration_error import ConfigurationError
+from .sink_surface_kernel import (
+    eval_sink_body_clearance_and_normal,
+    eval_sink_equality_constraint_and_jacobian,
+    is_sink_kernel_available,
+)
 from .surface_model import (
     COMMON_SURFACE_KEYS,
     INTERPOLATION_MAX_ROLL_STEP,
@@ -66,10 +71,8 @@ class SinkSurface(SurfaceModel):
         if self.standoff_distance >= float(np.min(self.radii)):
             raise ConfigurationError("'surface.standoff_distance' must be smaller than min(surface.radii).")
 
-        self._z_max = float(self.center[2] - self.rim_margin)
-        self._max_newton_step = 0.5 * float(np.min(self.radii))
-        self._pole = np.array([0.0, 0.0, 1.0], dtype=float)
-        self._u = np.array([1.0, 0.0, 0.0], dtype=float)
+        self._z_max, self._max_newton_step = float(self.center[2] - self.rim_margin), 0.5 * float(np.min(self.radii))
+        self._pole, self._u = np.array([0.0, 0.0, 1.0], dtype=float), np.array([1.0, 0.0, 0.0], dtype=float)
 
     @classmethod
     def config_keys(cls) -> set[str]:
@@ -267,16 +270,38 @@ class SinkSurface(SurfaceModel):
         nearer = on_basin & (np.linalg.norm(points - y, axis=-1) < np.linalg.norm(points - below, axis=-1))
         return np.where(nearer[:, None], y, below)
 
+    @property
+    def prefers_numpy_cpu(self) -> bool:
+        return is_sink_kernel_available()
+
+    def compute_equality_constraint_and_jacobian(
+        self, tcp_positions: np.ndarray, tcp_rotations: np.ndarray, tcp_pos_jacobians: np.ndarray,
+        tcp_z_jacobians: np.ndarray, xp: ModuleType = np,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if xp is np:
+            res = eval_sink_equality_constraint_and_jacobian(
+                tcp_positions, tcp_rotations, tcp_pos_jacobians, tcp_z_jacobians,
+                self.center, self.radii, self.exponent, self.standoff_distance,
+            )
+            if res is not None:
+                return res
+        return super().compute_equality_constraint_and_jacobian(
+            tcp_positions, tcp_rotations, tcp_pos_jacobians, tcp_z_jacobians, xp=xp
+        )
+
     def compute_body_clearance_and_normal(
         self, sphere_centers: np.ndarray, *, cutoff_distance: np.ndarray | None = None
     ) -> tuple[np.ndarray, np.ndarray]:
         """Signed clearance and outward push normal from the open-top ceramic sink shell of thickness ``SINK_WALL_THICKNESS``."""
+        kernel_res = eval_sink_body_clearance_and_normal(
+            sphere_centers, self.center, self.radii, self.exponent, SINK_WALL_THICKNESS,
+            cutoff_distance=cutoff_distance,
+        )
+        if kernel_res is not None:
+            return kernel_res
         pts = np.asarray(sphere_centers, dtype=float)
         if cutoff_distance is not None:
-            half_ext = np.array(
-                [self.radii[0] + SINK_WALL_THICKNESS, self.radii[1] + SINK_WALL_THICKNESS, self.radii[2] + SINK_WALL_THICKNESS],
-                dtype=float,
-            )
+            half_ext = self.radii + SINK_WALL_THICKNESS
             aabb_lo = self.center - half_ext
             aabb_hi = np.array([self.center[0] + half_ext[0], self.center[1] + half_ext[1], self.center[2]], dtype=float)
             delta = np.maximum(pts - aabb_hi, 0.0) - np.maximum(aabb_lo - pts, 0.0)
@@ -465,10 +490,6 @@ class SinkSurface(SurfaceModel):
 
     def build_mesh_spec(self) -> dict[str, Any]:
         return {
-            "type": "sink",
-            "center": self.center.copy(),
-            "radii": self.radii.copy(),
-            "exponent": self.exponent,
-            "rim_margin": self.rim_margin,
-            "standoff_distance": self.standoff_distance,
+            "type": "sink", "center": self.center.copy(), "radii": self.radii.copy(),
+            "exponent": self.exponent, "rim_margin": self.rim_margin, "standoff_distance": self.standoff_distance,
         }
