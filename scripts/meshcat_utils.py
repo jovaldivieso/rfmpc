@@ -126,9 +126,9 @@ def draw_obstacles(viz, obstacles: list[tuple[np.ndarray, float]]) -> None:
 
 
 def draw_surface(viz, surface) -> None:
-    """Draw an attached ``SurfaceModel`` (when present) and its standoff wiping patch border."""
+    """Draw an attached physical ``SurfaceModel`` (when present) and its standoff wiping patch border."""
     viz.viewer["surface"].delete()
-    if surface is None:
+    if surface is None or not surface.has_body_clearance:
         return
     spec = surface.build_mesh_spec()
     if spec["type"] == "plane":

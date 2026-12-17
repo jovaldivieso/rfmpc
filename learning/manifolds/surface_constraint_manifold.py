@@ -31,7 +31,7 @@ from learning.manifolds.manifold_tangent_projector import (
 )
 from learning.manifolds.torch_serial_chain_kinematics import TorchSerialChainKinematics
 from learning.manifolds.trajectory_metric import TrajectoryMetric
-from systems.manifolds.surface_model import SurfaceModel
+from systems.manifolds.task_constraint import TaskConstraint
 
 NUMPY_SURFACE_EVAL_MAX_POINTS = 64  # small no-grad CPU batches run faster in NumPy with zero numeric difference
 COUPLED_TANGENT_BATCH = 16  # micro-batch size for coupled metric tangent projections in sample_base
@@ -43,7 +43,7 @@ class SurfaceConstraintManifold(EmbeddedManifold):
     def __init__(
         self,
         kinematics: TorchSerialChainKinematics,
-        surface: SurfaceModel,
+        surface: TaskConstraint,
         lower: np.ndarray,
         upper: np.ndarray,
         tangent_projector: ManifoldTangentProjector,
@@ -107,8 +107,8 @@ class SurfaceConstraintManifold(EmbeddedManifold):
 
     @property
     def constraint_dim(self) -> int:
-        """Equality constraints per configuration: standoff and two tilt residuals."""
-        return 3
+        """Equality constraints per configuration delegated to ``self.surface``."""
+        return self.surface.constraint_dim
 
     def cache_metadata(self) -> dict[str, Any]:
         return {
@@ -136,18 +136,20 @@ class SurfaceConstraintManifold(EmbeddedManifold):
         return self.metric.compute_squared_norm(x_t, pred_velocity - target_velocity, position_scale).mean() / per_elem_dim
 
     def compute_constraint_and_jacobian(self, q_phys: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute surface constraint residual ``h (..., 3)`` and physical joint Jacobian ``J_h (..., 3, n)``."""
-        positions, rotations, pos_jac, z_jac = self.kinematics.tcp_kinematics(q_phys)
+        """Compute surface constraint residual ``h (..., m)`` and physical joint Jacobian ``J_h (..., m, n)``."""
+        positions, rotations, pos_jac, axis_jac = self.kinematics.tcp_kinematics(
+            q_phys, axis_index=self.surface.tcp_axis_index
+        )
         if (
             not torch.is_grad_enabled()
             and q_phys.device.type == "cpu"
             and (positions.shape[:-1].numel() <= NUMPY_SURFACE_EVAL_MAX_POINTS or self.surface.prefers_numpy_cpu)
         ):
             h_np, j_np = self.surface.compute_equality_constraint_and_jacobian(
-                positions.numpy(), rotations.numpy(), pos_jac.numpy(), z_jac.numpy(), xp=np
+                positions.numpy(), rotations.numpy(), pos_jac.numpy(), axis_jac.numpy(), xp=np
             )
             return torch.from_numpy(h_np).to(dtype=q_phys.dtype), torch.from_numpy(j_np).to(dtype=q_phys.dtype)
-        return self.surface.compute_equality_constraint_and_jacobian(positions, rotations, pos_jac, z_jac, xp=torch)
+        return self.surface.compute_equality_constraint_and_jacobian(positions, rotations, pos_jac, axis_jac, xp=torch)
 
     def _tangent_jacobian_and_metric(
         self, q_norm: torch.Tensor, position_scale: torch.Tensor

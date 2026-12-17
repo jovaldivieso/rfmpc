@@ -316,16 +316,16 @@ class FrankaKinematics:
         tcp_origin = transform[:3, 3]
         tcp_rotation = transform[:3, :3]
         self.fk = ca.Function("fk", [q], [tcp_origin, tcp_rotation])
-        self._tcp_kin_fn = ca.Function(
-            "tcp_kin",
-            [q],
-            [tcp_origin, tcp_rotation, ca.jacobian(tcp_origin, q), ca.jacobian(tcp_rotation[:, 2], q)],
+        pos_jac = ca.jacobian(tcp_origin, q)
+        self._tcp_kin_fns = tuple(
+            ca.Function(f"tcp_kin_{ax}", [q], [tcp_origin, tcp_rotation, pos_jac, ca.jacobian(tcp_rotation[:, ax], q)])
+            for ax in range(3)
         )
         j_v = ca.horzcat(*[ca.cross(joint_axes[j], tcp_origin - joint_frames[j][:3, 3]) for j in range(self.n)])
         j_w = ca.horzcat(*joint_axes)
         j_local = ca.vertcat(tcp_rotation.T @ j_v, tcp_rotation.T @ j_w)
         self._tcp_local_jac_fn = ca.Function("tcp_local_jac", [q], [tcp_origin, tcp_rotation, j_local])
-        self._tcp_kin_maps: dict[int, ca.Function] = {}
+        self._tcp_kin_maps: dict[tuple[int, int], ca.Function] = {}
         self._tcp_local_jac_maps: dict[int, ca.Function] = {}
 
         # Bounding spheres covering the collision meshes of the moving links, fixed in the frame of their joint
@@ -383,9 +383,9 @@ class FrankaKinematics:
         return centers, self.sphere_radii
 
     def tcp_kinematics_along(
-        self, q_trajectory: np.ndarray
+        self, q_trajectory: np.ndarray, *, axis_index: int = 2
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """TCP ``(positions (H, 3), rotations (H, 3, 3), pos_jacobians (H, 3, n), z_jacobians (H, 3, n))`` along ``q_trajectory``."""
+        """TCP ``(positions (H, 3), rotations (H, 3, 3), pos_jacobians (H, 3, n), axis_jacobians (H, 3, n))``."""
         q_traj = np.asarray(q_trajectory, dtype=float)
         horizon = len(q_traj)
         if horizon == 0:
@@ -395,14 +395,16 @@ class FrankaKinematics:
                 np.zeros((0, 3, self.n)),
                 np.zeros((0, 3, self.n)),
             )
-        if horizon not in self._tcp_kin_maps:
-            self._tcp_kin_maps[horizon] = self._tcp_kin_fn.map(horizon)
-        pos, rot, pos_jac, z_jac = self._tcp_kin_maps[horizon](q_traj.T)
+        ax = int(axis_index)
+        key = (ax, horizon)
+        if key not in self._tcp_kin_maps:
+            self._tcp_kin_maps[key] = self._tcp_kin_fns[ax].map(horizon)
+        pos, rot, pos_jac, axis_jac = self._tcp_kin_maps[key](q_traj.T)
         return (
             np.array(pos, dtype=float).T,
             np.array(rot, dtype=float).reshape(3, horizon, 3).transpose(1, 0, 2),
             np.array(pos_jac, dtype=float).reshape(3, horizon, self.n).transpose(1, 0, 2),
-            np.array(z_jac, dtype=float).reshape(3, horizon, self.n).transpose(1, 0, 2),
+            np.array(axis_jac, dtype=float).reshape(3, horizon, self.n).transpose(1, 0, 2),
         )
 
     def _se3_error(self, q: np.ndarray, target: pin.SE3) -> tuple[pin.SE3, np.ndarray, float, float]:

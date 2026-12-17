@@ -16,7 +16,7 @@ from systems.config_fields import (
     read_vector,
 )
 from systems.configuration_error import ConfigurationError
-from systems.manifolds.surface_factory import SurfaceFactory
+from systems.manifolds.task_constraint_factory import TaskConstraintFactory
 
 FRANKA_CONFIG_KEYS = SYSTEM_CONFIG_KEYS | {"surface"}
 
@@ -48,5 +48,5 @@ def validate_franka_config(raw_config: Mapping[str, Any]) -> dict[str, Any]:
             raise ConfigurationError("'goal' must be a position followed by a rotation matrix (row-major, 9 numbers).")
         fields["goal"] = list(goal)
     if raw_config.get("surface") is not None:
-        fields["surface"] = SurfaceFactory.validate_config(raw_config["surface"])
+        fields["surface"] = TaskConstraintFactory.validate_config(raw_config["surface"])
     return fields

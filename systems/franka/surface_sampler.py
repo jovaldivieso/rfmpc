@@ -1,4 +1,4 @@
-"""IK sampler drawing start configurations and goal poses on a ``SurfaceModel`` standoff manifold."""
+"""IK sampler drawing start configurations and goal poses on a ``TaskConstraint`` manifold."""
 
 from __future__ import annotations
 
@@ -11,15 +11,15 @@ from .pose_sampler import IK_STARTS, PoseSampler
 from .workspace_sampler import workspace_contains
 
 if TYPE_CHECKING:
-    from systems.manifolds.surface_model import SurfaceModel
+    from systems.manifolds.task_constraint import TaskConstraint
 
 
 class SurfaceSampler(PoseSampler):
-    """Draws the start configuration and the goal pose on a ``SurfaceModel`` standoff manifold."""
+    """Draws the start configuration and the goal pose on a ``TaskConstraint`` manifold."""
 
     def __init__(
         self,
-        surface: SurfaceModel,
+        surface: TaskConstraint,
         inverse_kinematics: Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray],
         lower: np.ndarray,
         upper: np.ndarray,

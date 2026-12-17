@@ -23,7 +23,7 @@ from systems.franka.franka_system import FrankaSystem
 from learning.dagger.dataset_coverage import CoverageMetrics
 from learning.dagger.dagger_eval_metrics import DaggerEvalMetrics
 from learning.dagger.dagger_trainer import MIN_LEARNING_RATE, WEIGHT_DECAY
-from learning.dagger.dataset_repository import validate_resumable_dataset_schema
+from learning.dagger.dataset_repository import DatasetRepository, validate_resumable_dataset_schema
 from learning.dagger.round_summary import RoundTiming
 from learning.data_utils import build_dataset_features
 from learning.flow.flow_config import FlowConfig
@@ -37,7 +37,7 @@ from learning.flow.flow_policy import FlowPolicy
 from learning.policy_factory import PolicyFactory
 from learning.policy_spec import PolicySpec
 from learning.flow.safe_flow_mpc_policy import SafeFlowMPCPolicy
-from learning.train_dagger import DaggerConfig, DaggerTrainer
+from learning.train_dagger import DaggerConfig, DaggerTrainer, resolve_dataset_mode
 
 EXPERT_CONFIG_PATH = os.path.join(PROJECT_ROOT, "scripts", "config", "franka_config.yaml")
 SURFACE_EXPERT_CONFIG_PATH = os.path.join(PROJECT_ROOT, "scripts", "config", "franka_sphere_wipe_config.yaml")
@@ -1231,6 +1231,43 @@ class FlowTrainingPreparerSafePairsTests(unittest.TestCase):
 
         summary = yaml.safe_load((ckpt_dir / "training_summary.yaml").read_text())
         self.assertAlmostEqual(summary["rounds"][0]["train_loss"], 0.1234, places=6)
+
+    def test_resolve_dataset_mode_skips_offline_pass_when_continuing_with_checkpoint(self) -> None:
+        fresh_repo, fresh_root, fresh_start = resolve_dataset_mode(None, None, None, 123)
+        self.assertTrue(fresh_start)
+        self.assertEqual(fresh_repo, "local/franka_dagger_123")
+        self.assertTrue(str(fresh_root).endswith("lerobot_dataset_franka_dagger_123"))
+
+        existing = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        ckpt = existing / "dagger_checkpoint.pt"
+        ckpt.write_bytes(b"ckpt")
+
+        _, _, resume_only_start = resolve_dataset_mode("local/ds", existing, None, 123)
+        self.assertFalse(resume_only_start)
+
+        cont_repo, cont_root, cont_start = resolve_dataset_mode("local/ds", existing, ckpt, 123)
+        self.assertEqual((cont_repo, cont_root, cont_start), ("local/ds", existing, True))
+
+        with self.assertRaises(FileNotFoundError):
+            resolve_dataset_mode("local/ds", existing / "missing_dataset", ckpt, 123)
+
+    def test_open_writer_resumes_existing_dataset_even_when_start_with_aggregation_is_true(self) -> None:
+        existing = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        features = {"observation.state": {"dtype": "float32", "shape": (14,), "names": None}}
+        repo = DatasetRepository(repo_id="local/ds", root=existing, prediction_horizon=16, position_dim=7)
+        resumed = object()
+
+        with (
+            mock.patch("learning.dagger.dataset_repository.LeRobotDatasetMetadata") as meta_cls,
+            mock.patch("learning.dagger.dataset_repository.LeRobotDataset") as ds_cls,
+        ):
+            meta_cls.return_value = SimpleNamespace(features=features)
+            ds_cls.resume.return_value = resumed
+            writer = repo.open_writer(fps=10, features=features, start_with_aggregation=True)
+
+        self.assertIs(writer, resumed)
+        ds_cls.create.assert_not_called()
+        ds_cls.resume.assert_called_once_with(repo_id="local/ds", root=existing)
 
 
 if __name__ == "__main__":

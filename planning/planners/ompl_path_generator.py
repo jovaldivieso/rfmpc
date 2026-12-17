@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import numpy as np
 from ompl import base as ob
 from ompl import geometric as og
@@ -8,9 +10,11 @@ from ompl import util as ou
 from planning.planner import goal_configurations
 from planning.planner_solve_error import PlannerSolveError
 from planning.planners.expert_config import ExpertConfig
+from planning.planners.path_generator import PathGenerator
 from planning.timing.blended_path import BlendedPath
 from planning.timing.path_geometry import PathGeometry
 from systems.dynamics.triple_integrator_base import TripleIntegratorBase
+
 
 def initialize_ompl(seed: int, log_level: ou.LogLevel = ou.LogLevel.LOG_ERROR) -> None:
     """Set OMPL's process-wide random seed and log level.
@@ -30,20 +34,19 @@ VALIDITY_RESOLUTION = 0.001
 LENGTH_STEP = 0.05
 
 
-class OmplPathGenerator:
+class OmplPathGenerator(PathGenerator):
     """Global joint-space path planner: a path from a configuration to the goal configuration (OMPL RRT-Connect).
 
-    A configuration is valid if it is within the joint limits, in the workspace of the system (``in_workspace``: the end
-    effector never leaves it along the path) and clear of the obstacles. The path is shortcut and smoothed with OMPL's path
-    simplifier and returned as its waypoints; the straight motions between them are validity checked.
-
-    The planner is stateless regarding OMPL's global environment: its random seed (``ompl_seed``) and log level are set
-    by ``initialize_ompl``, which the entry point of the application calls once.
+    Provides the shared template method (``path`` / ``generate_waypoints``) for validating start and goal
+    configurations, sorting IK candidates, connecting via OMPL RRT-Connect + ``PathSimplifier``, and scoring
+    candidates. Subclasses customize feasibility, endpoint projection, direct-chord shortcuts, and candidate
+    postprocessing.
     """
 
+    _error_prefix = "OMPL"
+
     def __init__(self, simulator: TripleIntegratorBase, config: ExpertConfig) -> None:
-        self.sim = simulator
-        self.n_joints = simulator.n
+        super().__init__(simulator)
         self.timeout = config.ompl_timeout
         self.candidates = config.ompl_candidates
         self._max_deviation = config.path_max_deviation
@@ -56,53 +59,119 @@ class OmplPathGenerator:
         return BlendedPath(waypoints, self._max_deviation)
 
     def generate_waypoints(self, observation: np.ndarray, state: np.ndarray, goal: np.ndarray) -> np.ndarray:
-        del state, goal
-        return self.path(observation)
+        del state
+        return self.path(observation, goal)
 
-    def safe_prefix(self, reference: np.ndarray) -> int:
-        return self.sim.collision.free_prefix(reference)
+    # --- template hooks --------------------------------------------------------
 
-    def path(self, observation: np.ndarray) -> np.ndarray:
-        """The waypoints (M, n) of a path from the configuration in ``observation`` (the first row) to its goal
-        configuration (the last): of ``ompl_candidates`` RRT-Connect paths (the ones that found none are left out), the one
-        along which the end effector (``tcp_position``) travels the shortest. Raises ``PlannerSolveError`` when the start or goal is out of bounds, outside the workspace or in collision, or when none
-        of the candidates finds an exact path within ``ompl_timeout`` seconds."""
-        q_start = np.asarray(self.sim.invert_obs(observation), dtype=float)[: self.n_joints]
-        lower, upper = self.sim.path_lower, self.sim.path_upper
+    def _is_clear(self, q: np.ndarray) -> bool:
+        return not self.sim.collision.obstacles or self.sim.collision.is_collision_free(q)
+
+    def _clear_error_detail(self) -> str:
+        return "in collision"
+
+    def _prepare_endpoint(self, q: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
+        del lower, upper
+        return q
+
+    def _goal_sort_key(self, q_start: np.ndarray) -> Callable[[np.ndarray], float]:
+        return lambda q_g: float(np.linalg.norm(q_g - q_start))
+
+    def _try_direct_paths(
+        self, q_start: np.ndarray, valid_goals: list[np.ndarray], lower: np.ndarray, upper: np.ndarray
+    ) -> list[np.ndarray]:
+        del q_start, valid_goals, lower, upper
+        return []
+
+    def _postprocess_candidate(self, path: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
+        del lower, upper
+        return path
+
+    def _score_path(self, path: np.ndarray) -> float:
+        return self._end_effector_length(path)
+
+    # --- shared OMPL helpers ---------------------------------------------------
+
+    def _validate_start_and_goals(
+        self, q_start: np.ndarray, goal: np.ndarray, lower: np.ndarray, upper: np.ndarray
+    ) -> tuple[np.ndarray, list[np.ndarray]]:
+        prefix = self._error_prefix
+        clear_detail = self._clear_error_detail()
         if np.any(q_start < lower) or np.any(q_start > upper):
-            raise PlannerSolveError("OMPL: the start configuration is out of bounds.")
+            raise PlannerSolveError(f"{prefix}: the start configuration is out of bounds.")
         if not self.sim.in_workspace(q_start):
-            raise PlannerSolveError("OMPL: the start configuration is outside the workspace.")
-        if self.sim.collision.obstacles and not self.sim.collision.is_collision_free(q_start):
-            raise PlannerSolveError("OMPL: the start configuration is in collision.")
-        raw_goals = goal_configurations(self.sim, observation[: self.sim.goal_dim], q_start)
+            raise PlannerSolveError(f"{prefix}: the start configuration is outside the workspace.")
+        if not self._is_clear(q_start):
+            raise PlannerSolveError(f"{prefix}: the start configuration is {clear_detail}.")
+
+        raw_goals = goal_configurations(self.sim, goal, q_start)
         valid_goals: list[np.ndarray] = []
         rejection: str | None = None
         for q_goal in raw_goals:
             if np.any(q_goal < lower) or np.any(q_goal > upper):
-                rejection = rejection or "OMPL: the goal configuration is out of bounds."
+                rejection = rejection or f"{prefix}: the goal configuration is out of bounds."
                 continue
             if not self.sim.in_workspace(q_goal):
-                rejection = rejection or "OMPL: the goal configuration is outside the workspace."
+                rejection = rejection or f"{prefix}: the goal configuration is outside the workspace."
                 continue
-            if self.sim.collision.obstacles and not self.sim.collision.is_collision_free(q_goal):
-                rejection = rejection or "OMPL: the goal configuration is in collision."
+            if not self._is_clear(q_goal):
+                rejection = rejection or f"{prefix}: the goal configuration is {clear_detail}."
                 continue
-            valid_goals.append(q_goal)
+            valid_goals.append(self._prepare_endpoint(q_goal, lower, upper))
         if not valid_goals:
-            raise PlannerSolveError(rejection or "OMPL: no valid goal configuration found.")
-        valid_goals.sort(key=lambda q_g: float(np.linalg.norm(q_g - q_start)))
-        paths, failure = [], None
+            raise PlannerSolveError(rejection or f"{prefix}: no valid goal configuration found.")
+        valid_goals.sort(key=self._goal_sort_key(q_start))
+        return self._prepare_endpoint(q_start, lower, upper), valid_goals
+
+    def _build_bounded_space(self, lower: np.ndarray, upper: np.ndarray) -> ob.RealVectorStateSpace:
+        space = ob.RealVectorStateSpace(self.n_joints)
+        bounds = ob.RealVectorBounds(self.n_joints)
+        for joint in range(self.n_joints):
+            bounds.setLow(joint, float(lower[joint]))
+            bounds.setHigh(joint, float(upper[joint]))
+        space.setBounds(bounds)
+        return space
+
+    def _solve_rrt_connect(
+        self, space_information: ob.SpaceInformation, problem: ob.ProblemDefinition, timeout_message: str
+    ) -> og.PathGeometric:
+        planner = og.RRTConnect(space_information)
+        planner.setProblemDefinition(problem)
+        planner.setup()
+        planner.solve(self.timeout)
+        if not problem.hasExactSolution():
+            raise PlannerSolveError(timeout_message)
+        path = problem.getSolutionPath()
+        og.PathSimplifier(space_information).simplifyMax(path)
+        return path
+
+    def path(self, observation: np.ndarray, goal: np.ndarray | None = None) -> np.ndarray:
+        """Return ``(M, n)`` waypoints from the observed configuration to a valid goal IK configuration."""
+        q_start = np.asarray(self.sim.invert_obs(observation), dtype=float)[: self.n_joints]
+        target_goal = observation[: self.sim.goal_dim] if goal is None else goal
+        lower, upper = self.sim.path_lower, self.sim.path_upper
+        q_start_plan, valid_goals = self._validate_start_and_goals(q_start, target_goal, lower, upper)
+
+        direct_paths = self._try_direct_paths(q_start_plan, valid_goals, lower, upper)
+        if direct_paths:
+            best = min(direct_paths, key=self._score_path)
+            best[0] = q_start
+            return best
+
+        paths: list[np.ndarray] = []
+        failure: PlannerSolveError | None = None
         for _ in range(self.candidates):
             try:
-                paths.append(self._connect(q_start, valid_goals, lower, upper))
+                raw_path = self._connect(q_start_plan, valid_goals, lower, upper)
+                paths.append(self._postprocess_candidate(raw_path, lower, upper))
             except PlannerSolveError as exc:
                 failure = exc
         if not paths:
+            assert failure is not None
             raise failure
-        path = min(paths, key=self._end_effector_length)
-        path[0] = q_start
-        return path
+        best = min(paths, key=self._score_path)
+        best[0] = q_start
+        return best
 
     def _end_effector_length(self, path: np.ndarray) -> float:
         """The length of the path the end effector travels along the straight joint-space motions between the waypoints, summed
@@ -122,12 +191,7 @@ class OmplPathGenerator:
 
     def _connect(self, q_start: np.ndarray, goals: list[np.ndarray], lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
         """RRT-Connect from the start to any of the goal configurations: the waypoints of the simplified path."""
-        space = ob.RealVectorStateSpace(self.n_joints)
-        bounds = ob.RealVectorBounds(self.n_joints)
-        for joint in range(self.n_joints):
-            bounds.setLow(joint, float(lower[joint]))
-            bounds.setHigh(joint, float(upper[joint]))
-        space.setBounds(bounds)
+        space = self._build_bounded_space(lower, upper)
         space_information = ob.SpaceInformation(space)
         has_obstacles = bool(self.sim.collision.obstacles)
 
@@ -147,14 +211,11 @@ class OmplPathGenerator:
         for q in goals:
             goal_states.addState(self._state(space_information, q))
         problem.setGoal(goal_states)
-        planner = og.RRTConnect(space_information)
-        planner.setProblemDefinition(problem)
-        planner.setup()
-        planner.solve(self.timeout)
-        if not problem.hasExactSolution():
-            raise PlannerSolveError(f"OMPL: RRT-Connect found no path to the goal pose within {self.timeout} s.")
-        path = problem.getSolutionPath()
-        og.PathSimplifier(space_information).simplifyMax(path)
+        path = self._solve_rrt_connect(
+            space_information,
+            problem,
+            f"OMPL: RRT-Connect found no path to the goal pose within {self.timeout} s.",
+        )
         return np.array(
             [[path.getState(index)[joint] for joint in range(self.n_joints)] for index in range(path.getStateCount())]
         )

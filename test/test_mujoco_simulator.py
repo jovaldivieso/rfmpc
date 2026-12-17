@@ -177,6 +177,60 @@ class MujocoSimulatorTests(unittest.TestCase):
         self.assertGreater(cont_res.physics.obstacle_contact_substeps, 0)
         self.assertGreater(cont_res.physics.max_obstacle_force_n, 0.0)
 
+    def test_expert_planner_rollout_runs_in_mujoco_cubic_spline_mode(self) -> None:
+        import torch
+        from planning.planner_factory import PlannerFactory
+        from scripts.mujoco_policy import run_mujoco_rollout
+
+        upright_cfg = load_and_validate_system_config(
+            os.path.join(PROJECT_ROOT, "scripts", "config", "franka_upright_transport_config.yaml")
+        )
+        upright_sim = FrankaSystem(upright_cfg)
+        mj_sim = MujocoPdSimulator(
+            upright_sim, interpolator=CubicSplineInterpolator(), controller_config=PdControllerConfig()
+        )
+        planner = PlannerFactory.create(upright_cfg["expert"], upright_sim, upright_cfg)
+        init0 = sample_initial_state(upright_sim, 0)
+        res = run_mujoco_rollout(
+            upright_sim,
+            mj_sim,
+            planner,
+            init0,
+            0,
+            num_steps=80,
+            device=torch.device("cpu"),
+            action_noise_seed=0,
+        )
+        self.assertEqual(res.outcome, "reached")
+        self.assertEqual(res.kin_collision_steps, 0)
+        self.assertEqual(res.physics.obstacle_contact_substeps, 0)
+        self.assertTrue(res.physics.has_cup)
+        self.assertFalse(res.physics.cup_dropped)
+        self.assertLess(res.physics.max_cup_tilt_deg, 15.0)
+        self.assertEqual(res.playback_qpos.shape[1], mj_sim.model.nq)
+        self.assertIsNotNone(res.surface)
+        assert res.surface is not None
+        self.assertTrue(res.surface.within_tolerance)
+        self.assertGreater(len(res.playback_qpos), res.steps)
+
+    def test_unattached_cup_drops_when_gripper_tilts_sharply(self) -> None:
+        upright_cfg = load_and_validate_system_config(
+            os.path.join(PROJECT_ROOT, "scripts", "config", "franka_upright_transport_config.yaml")
+        )
+        upright_sim = FrankaSystem(upright_cfg)
+        mj_sim = MujocoPdSimulator(
+            upright_sim, interpolator=CubicSplineInterpolator(), controller_config=PdControllerConfig()
+        )
+        init0 = sample_initial_state(upright_sim, 0)
+        mj_sim.reset(init0, goal=upright_sim.goal)
+        # Apply wrist + shoulder jerk over 1.0 s so the unattached free-body cup slides/tips off the tray.
+        twist_action = np.array([[0.0, 0.0, 0.0, 15.0, 0.0, 15.0, 0.0]] * 4, dtype=float)
+        dropped = False
+        for _ in range(10):
+            _, tel = mj_sim.step_control_period(twist_action)
+            dropped = dropped or tel.cup_dropped
+        self.assertTrue(dropped)
+
 
 if __name__ == "__main__":
     unittest.main()

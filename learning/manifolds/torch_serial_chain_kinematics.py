@@ -125,19 +125,22 @@ class TorchSerialChainKinematics:
             axes.append(axis_w)
         return torch.stack(origins, dim=-2), torch.stack(rots, dim=-3), torch.stack(axes, dim=-2)
 
-    def tcp_kinematics(self, q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    def tcp_kinematics(
+        self, q: torch.Tensor, *, axis_index: int = 2
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute batched TCP pose and base-frame geometric Jacobians for serial revolute joints.
 
         Formula (standard serial-chain forward kinematics & geometric Jacobian):
         with cumulative joint frame origins ``o_j`` and unit rotation axes ``omega_j`` in the base frame:
-            p_tcp   = o_n + R_n p_{n,tcp},     R_tcp = R_n R_{n,tcp},     z_tcp = R_tcp[:, 2]
-            J_{p,j} = omega_j x (p_tcp - o_j),
-            J_{z,j} = omega_j x z_tcp.
+            p_tcp    = o_n + R_n p_{n,tcp},     R_tcp = R_n R_{n,tcp},     e_tcp = R_tcp[:, axis_index]
+            J_{p,j}  = omega_j x (p_tcp - o_j),
+            J_{e,j}  = omega_j x e_tcp.
 
         Shapes & frames (world/base frame; physical meters and radians):
-            ``q (..., n) -> (positions (..., 3), rotations (..., 3, 3), pos_jacobians (..., 3, n), z_jacobians (..., 3, n))``.
+            ``q (..., n) -> (positions (..., 3), rotations (..., 3, 3), pos_jacobians (..., 3, n), axis_jacobians (..., 3, n))``.
         """
-        if not torch.is_grad_enabled() and q.device.type == "cpu":
+        ax = int(axis_index)
+        if ax == 2 and not torch.is_grad_enabled() and q.device.type == "cpu":
             res = eval_serial_chain_tcp_kinematics(
                 q.detach().numpy(), self._jt_r_f64, self._jt_t_f64,
                 self._tcp_r_f64, self._tcp_t_f64, self._axes_i32, self._idx_q_i32,
@@ -157,8 +160,8 @@ class TorchSerialChainKinematics:
         end_rot = rots_t[..., -1, :, :]
         positions = end_pos + torch.matmul(end_rot, tcp_t)
         rotations = torch.matmul(end_rot, tcp_r)
-        z_axis = rotations[..., :, 2]
+        axis_vec = rotations[..., :, ax]
 
         pos_jac = torch.linalg.cross(axes_t, positions.unsqueeze(-2) - orig_t, dim=-1).transpose(-1, -2)
-        z_jac = torch.linalg.cross(axes_t, z_axis.unsqueeze(-2).expand_as(axes_t), dim=-1).transpose(-1, -2)
-        return positions, rotations, pos_jac, z_jac
+        axis_jac = torch.linalg.cross(axes_t, axis_vec.unsqueeze(-2).expand_as(axes_t), dim=-1).transpose(-1, -2)
+        return positions, rotations, pos_jac, axis_jac

@@ -140,7 +140,10 @@ class DaggerTrainer:
             f"seed={self.action_noise_seed}"
         )
         if self.cfg.start_with_aggregation:
-            print("Mode: fresh DAgger collection before any offline pretraining")
+            if self.cfg.dataset_root.exists():
+                print("Mode: continue DAgger collection on existing dataset (skipping initial offline pretraining)")
+            else:
+                print("Mode: fresh DAgger collection before any offline pretraining")
         else:
             print("Mode: resume from existing expert dataset")
 

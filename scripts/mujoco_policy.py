@@ -1,4 +1,4 @@
-"""Roll a trained policy out in the 1 kHz torque-controlled MuJoCo physics backend (and optional viewer).
+"""Roll a trained policy or configured expert planner out in the 1 kHz torque-controlled MuJoCo physics backend.
 
 Example:
     venv/bin/python -m scripts.mujoco_policy \
@@ -7,6 +7,12 @@ Example:
         --policy-config outputs/train_dagger/franka_obstaclemaniflow_sink_wipe_v1/policy_config.yaml \
         --seeds "[0, 2]" --num-steps 100 --interpolator zoh_jerk \
         --tolerance-overrides "{'pos_tol': 0.05, 'rot_tol': 0.50, 'vel_tol': 0.03}"
+
+    mjpython -m scripts.mujoco_policy \
+        --expert \
+        --expert-config scripts/config/franka_upright_transport_config.yaml \
+        --interpolator cubic_spline \
+        --seeds "[0, 1, 2, 3, 4]" --num-steps 150 --viewer
 """
 
 from __future__ import annotations
@@ -26,6 +32,8 @@ from learning.dagger.episode_surface_stats import EpisodeSurfaceStats, compute_t
 from learning.dagger.utils import sample_initial_state
 from learning.policy_factory import PolicyFactory
 from planning.config import load_and_validate_system_config, validate_system_config
+from planning.planner import Planner
+from planning.planner_factory import PlannerFactory
 from planning.planner_solve_error import PlannerSolveError
 from planning.planners.ompl_path_generator import initialize_ompl
 from systems.franka.franka_system import FrankaSystem
@@ -87,20 +95,28 @@ def run_mujoco_rollout(
     if kinematic_replay:
         mj_sim.set_kinematic_state(state)
 
+    is_planner = isinstance(policy, Planner)
+    exec_horizon = 1 if is_planner else policy.execution_horizon
+    hist_len = 1 if is_planner else policy.history_length
+
     torch.manual_seed(torch_inference_seed_for_rollout(action_noise_seed, seed_spec=seed))
     termination = RolloutTerminationTracker(dyn)
     policy.reset()
-    history = PositionHistory(dyn.n, policy.history_length)
+    history = PositionHistory(dyn.n, hist_len)
     history.reset(state)
 
     visited_q = [np.asarray(state[: dyn.n], dtype=float).copy()]
-    playback_frames = [np.asarray(state[: dyn.n], dtype=float).copy()]
+    playback_frames = [
+        np.asarray(state[: dyn.n], dtype=float).copy()
+        if kinematic_replay
+        else mj_sim.data.qpos.copy()
+    ]
     substep_counter = [0]
 
     def record_substep() -> None:
         substep_counter[0] += 1
         if substep_counter[0] % PLAYBACK_SUBSTEP_STRIDE == 0:
-            playback_frames.append(mj_sim.data.qpos[: dyn.n].copy())
+            playback_frames.append(mj_sim.data.qpos.copy())
 
     telemetry_log: list[PhysicsStepTelemetry] = []
     outcome, detail = "timeout", ""
@@ -115,13 +131,16 @@ def run_mujoco_rollout(
     while outcome != "reached" and step < num_steps:
         observation = dyn.observe(state)
         if block_step == 0:
-            policy_input = {
-                name: torch.as_tensor(value)[None].to(device)
-                for name, value in dyn.policy_observation(observation, history.flat).items()
-            }
             try:
-                with torch.inference_mode():
-                    block_chunk = policy.select_action(policy_input)[0].detach().cpu().numpy().astype(float)
+                if is_planner:
+                    block_chunk = np.asarray(policy.plan(observation).actions, dtype=float)
+                else:
+                    policy_input = {
+                        name: torch.as_tensor(value)[None].to(device)
+                        for name, value in dyn.policy_observation(observation, history.flat).items()
+                    }
+                    with torch.inference_mode():
+                        block_chunk = policy.select_action(policy_input)[0].detach().cpu().numpy().astype(float)
             except PlannerSolveError as error:
                 outcome, detail = "solve_failure", str(error)[:80]
                 break
@@ -136,7 +155,7 @@ def run_mujoco_rollout(
             state, telemetry = mj_sim.step_control_period(remaining_chunk, on_substep=record_substep)
             telemetry_log.append(telemetry)
 
-        block_step = (block_step + 1) % policy.execution_horizon
+        block_step = (block_step + 1) % exec_horizon
         visited_q.append(np.asarray(state[: dyn.n], dtype=float).copy())
         history.push(state)
 
@@ -193,7 +212,10 @@ def _play_rollouts_in_viewer(dyn: FrankaSystem, mj_sim: MujocoPdSimulator, resul
                     for qpos in res.playback_qpos:
                         if not viewer.is_running():
                             break
-                        mj_sim.set_kinematic_state(np.concatenate([qpos, zero_tail]))
+                        if len(qpos) == mj_sim.model.nq:
+                            mj_sim.set_full_qpos(qpos)
+                        else:
+                            mj_sim.set_kinematic_state(np.concatenate([qpos, zero_tail]))
                         viewer.sync()
                         next_t += step_dt
                         sleep_s = next_t - time.perf_counter()
@@ -208,7 +230,8 @@ def _play_rollouts_in_viewer(dyn: FrankaSystem, mj_sim: MujocoPdSimulator, resul
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--model-dir", required=True, help="DAgger checkpoint (.pt)")
+    parser.add_argument("--model-dir", default=None, help="DAgger checkpoint (.pt)")
+    parser.add_argument("--expert", action="store_true", help="roll out the configured expert planner instead of a checkpoint")
     parser.add_argument("--policy-type", choices=list(PolicyFactory.names()), default=None)
     parser.add_argument("--expert-config", type=Path, default=Path("scripts/config/franka_sink_wipe_config.yaml"))
     parser.add_argument("--policy-config", type=Path, default=None)
@@ -229,6 +252,11 @@ def main() -> None:
     parser.add_argument("--device", choices=["cpu", "cuda", "mps"], default="cpu")
     args = parser.parse_args()
 
+    if args.expert and args.model_dir is not None:
+        parser.error("Pass either --expert or --model-dir, not both.")
+    if not args.expert and args.model_dir is None:
+        parser.error("Either --model-dir or --expert is required.")
+
     config = load_and_validate_system_config(args.expert_config)
     if config["system"] != "franka":
         parser.error("scripts/mujoco_policy.py supports 'franka' scenes only.")
@@ -241,15 +269,18 @@ def main() -> None:
     device = torch.device(args.device)
     if device.type == "cpu":
         torch.set_num_threads(1)
-    policy_type = args.policy_type or checkpoint_policy_type(args.model_dir)
-    policy = load_policy(
-        policy_type,
-        args.model_dir,
-        dyn,
-        config,
-        device,
-        policy_config=args.policy_config,
-    )
+    if args.expert:
+        controller = PlannerFactory.create(config["expert"], dyn, config)
+    else:
+        policy_type = args.policy_type or checkpoint_policy_type(args.model_dir)
+        controller = load_policy(
+            policy_type,
+            args.model_dir,
+            dyn,
+            config,
+            device,
+            policy_config=args.policy_config,
+        )
     ctrl_cfg = PdControllerConfig(use_inverse_dynamics_ff=not args.no_feedforward)
     mj_sim = MujocoPdSimulator(
         dyn,
@@ -267,7 +298,7 @@ def main() -> None:
         res = run_mujoco_rollout(
             dyn,
             mj_sim,
-            policy,
+            controller,
             init_state,
             seed,
             args.num_steps,
@@ -290,13 +321,19 @@ def main() -> None:
             if res.kin_collision_steps > 0
             else f" kin_col={res.kin_collision_steps}"
         )
+        cup_msg = (
+            f" | cup={'DROPPED' if phys.cup_dropped else 'OK'}(slip={1000.0 * phys.max_cup_slip_m:.1f}mm "
+            f"tilt={phys.max_cup_tilt_deg:.1f}deg)"
+            if phys.has_cup
+            else ""
+        )
         print(
             f"seed={res.seed}: {res.outcome}{' (' + res.detail + ')' if res.detail else ''} steps={res.steps} | "
             f"pos={100.0 * res.pos_error_m:.2f}cm rot={res.rot_error_rad:.3f}rad vel={res.max_speed_rad_s:.3f}"
             f"{surf_msg} | track_rms={phys.rms_joint_tracking_error_rad:.4f}rad max={phys.max_joint_tracking_error_rad:.4f}rad | "
             f"tau={100.0 * phys.peak_torque_utilization:.1f}% dtau={100.0 * phys.peak_torque_rate_utilization:.1f}% | "
             f"contacts obs={phys.obstacle_contact_substeps}({phys.max_obstacle_force_n:.1f}N) "
-            f"surf={phys.surface_contact_substeps}({phys.max_surface_force_n:.1f}N){kin_col_msg}",
+            f"surf={phys.surface_contact_substeps}({phys.max_surface_force_n:.1f}N){kin_col_msg}{cup_msg}",
             flush=True,
         )
 
@@ -308,9 +345,16 @@ def main() -> None:
         phys_col_eps = sum(
             (r.physics.obstacle_contact_substeps + r.physics.surface_contact_substeps) > 0 for r in results
         )
+        cup_eps = [r for r in results if r.physics.has_cup]
+        cup_summary = (
+            f", cup_ok={sum(not r.physics.cup_dropped for r in cup_eps)}/{len(cup_eps)}"
+            if cup_eps
+            else ""
+        )
         print(
             f"Aggregate ({n} seeds, mode={'kinematic' if args.kinematic_replay else args.interpolator}): "
-            f"reached={reached}/{n}, strict={strict}/{n}, kin_col_eps={kin_col_eps}/{n}, phys_col_eps={phys_col_eps}/{n}, "
+            f"reached={reached}/{n}, strict={strict}/{n}, kin_col_eps={kin_col_eps}/{n}, phys_col_eps={phys_col_eps}/{n}"
+            f"{cup_summary}, "
             f"mean_steps={np.mean([r.steps for r in results]):.1f}, "
             f"mean_rms_track={np.mean([r.physics.rms_joint_tracking_error_rad for r in results]):.4f}rad, "
             f"max_torque={100.0 * max(r.physics.peak_torque_utilization for r in results):.1f}%",

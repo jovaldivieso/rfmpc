@@ -13,6 +13,7 @@ from systems.franka.franka_model import FINGER_OPEN
 from systems.franka.franka_system import FrankaSystem
 from systems.manifolds.sink_surface import SINK_WALL_THICKNESS, SinkSurface
 from systems.manifolds.surface_model import SurfaceModel
+from systems.manifolds.upright_constraint import UprightConstraint
 
 MENAGERIE_DIR = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
 FR3_XML_PATH = MENAGERIE_DIR / "franka_fr3" / "fr3.xml"
@@ -43,6 +44,19 @@ FINGER_VISUAL_PARTS = (("finger_0.obj", "white"), ("finger_1.obj", "black"))
 TCP_POS_IN_HAND = (0.0, 0.0, 0.1034)
 TCP_SITE_NAME = "fr3_hand_tcp"
 GOAL_SITE_NAME = "goal_site"
+TRAY_GEOM_NAME = "upright_tray_geom"
+TRAY_TOP_SITE_NAME = "upright_tray_top"
+TRAY_POS_IN_HAND = (0.011, 0.0, 0.095)
+TRAY_HALF_EXTENTS = (0.003, 0.055, 0.048)
+TRAY_MASS = 0.02
+CUP_BODY_NAME = "upright_cup"
+CUP_JOINT_NAME = "upright_cup_freejoint"
+CUP_GEOM_NAME = "upright_cup_geom"
+CUP_RADIUS = 0.028
+CUP_HALF_HEIGHT = 0.045
+CUP_MASS = 0.12
+CUP_FRICTION = (0.65, 0.005, 0.0001)
+CUP_SPAWN_CLEARANCE = 0.0002
 
 DEFAULT_PHYSICS_DT = 0.001  # [s] 1 kHz physics integration step
 ROBOT_COLLISION_GROUP = 3
@@ -120,8 +134,14 @@ class FrankaMujocoBuilder:
         cls._add_environment_lights_and_floor(spec)
         if include_scene:
             cls._add_obstacles(spec, simulator.collision.obstacles)
-            if simulator.surface is not None:
+            if simulator.surface is not None and simulator.surface.has_body_clearance:
                 cls._add_surface(spec, simulator.surface)
+            if (
+                isinstance(simulator.surface, UprightConstraint)
+                and simulator.surface.tcp_axis_index == 0
+                and simulator.surface.axis[2] > 0.5
+            ):
+                cls._add_upright_tray_and_cup(spec)
         cls._add_goal_site(spec, simulator.goal)
         return spec.compile()
 
@@ -205,8 +225,8 @@ class FrankaMujocoBuilder:
             pos=[0.0, 0.0, 0.0],
             rgba=[0.90, 0.91, 0.93, 1.0],
             group=VISUAL_GROUP,
-            contype=0,
-            conaffinity=0,
+            contype=2,
+            conaffinity=2,
         )
 
     @staticmethod
@@ -359,6 +379,44 @@ class FrankaMujocoBuilder:
             contype=1,
             conaffinity=1,
             rgba=[0.38, 0.72, 1.0, 0.15],
+        )
+
+    @staticmethod
+    def _add_upright_tray_and_cup(spec: mujoco.MjSpec) -> None:
+        hand = spec.body("fr3_hand")
+        hand.add_geom(
+            name=TRAY_GEOM_NAME,
+            type=mujoco.mjtGeom.mjGEOM_BOX,
+            size=list(TRAY_HALF_EXTENTS),
+            pos=list(TRAY_POS_IN_HAND),
+            mass=TRAY_MASS,
+            friction=list(CUP_FRICTION),
+            rgba=[0.22, 0.25, 0.30, 0.95],
+            group=VISUAL_GROUP,
+            contype=2,
+            conaffinity=2,
+        )
+        tray_site = hand.add_site(
+            name=TRAY_TOP_SITE_NAME,
+            pos=[TRAY_POS_IN_HAND[0] + TRAY_HALF_EXTENTS[0], TRAY_POS_IN_HAND[1], TRAY_POS_IN_HAND[2]],
+        )
+        tray_site.size = [0.003, 0.003, 0.003]
+        tray_site.rgba = [1.0, 0.65, 0.15, 0.9]
+
+        cup = spec.worldbody.add_body(
+            name=CUP_BODY_NAME,
+            pos=[0.0, 0.0, 0.5],
+        )
+        cup.add_freejoint(name=CUP_JOINT_NAME)
+        cup.add_geom(
+            name=CUP_GEOM_NAME,
+            type=mujoco.mjtGeom.mjGEOM_CYLINDER,
+            size=[CUP_RADIUS, CUP_HALF_HEIGHT, 0.0],
+            mass=CUP_MASS,
+            friction=list(CUP_FRICTION),
+            rgba=[0.18, 0.72, 0.96, 0.85],
+            contype=2,
+            conaffinity=3,
         )
 
     @staticmethod

@@ -152,7 +152,9 @@ class AcadosKinematicGraph:
         self._num_obs_halfspaces = obs_spheres * set_size
         self._num_obs_slacks = obs_spheres if self._num_obs_halfspaces > 0 else 0
 
-        self._check_surface_body = bool(with_obstacles and self.sim.surface is not None)
+        self._check_surface_body = bool(
+            with_obstacles and self.sim.surface is not None and self.sim.surface.has_body_clearance
+        )
         extra_slacks, extra_local_map = self._extra_row_layout(with_obstacles)
         self._num_extra_rows = len(extra_local_map)
         self._num_extra_slacks = extra_slacks
@@ -317,7 +319,7 @@ class AcadosKinematicGraph:
 
     def _extra_row_layout(self, with_obstacles: bool) -> tuple[int, np.ndarray]:
         """Return ``(num_slacks, local_slack_map)`` for non-obstacle safety rows."""
-        if not (with_obstacles and self.sim.surface is not None):
+        if not (with_obstacles and self.sim.surface is not None and self.sim.surface.has_body_clearance):
             return 0, np.empty(0, dtype=int)
         num_body_spheres = len(self.sim.collision_spheres(np.zeros(self.n_joints))[2])
         return num_body_spheres, np.arange(num_body_spheres, dtype=int)

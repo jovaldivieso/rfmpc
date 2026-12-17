@@ -10,6 +10,10 @@ import numpy as np
 
 from systems.franka.franka_system import FrankaSystem
 from .franka_mujoco_builder import (
+    CUP_BODY_NAME,
+    CUP_HALF_HEIGHT,
+    CUP_JOINT_NAME,
+    CUP_SPAWN_CLEARANCE,
     DEFAULT_PHYSICS_DT,
     FR3_TORQUE_LIMITS,
     FR3_TORQUE_RATE_LIMITS,
@@ -18,12 +22,16 @@ from .franka_mujoco_builder import (
     ROBOT_COLLISION_GROUP,
     SURFACE_GEOM_PREFIX,
     TCP_SITE_NAME,
+    TRAY_TOP_SITE_NAME,
     FrankaMujocoBuilder,
 )
 from .reference_interpolator import ReferenceInterpolator, ZohJerkInterpolator
 
 DEFAULT_FR3_KP = (600.0, 600.0, 600.0, 600.0, 250.0, 150.0, 50.0)
 DEFAULT_FR3_KD = (50.0, 50.0, 50.0, 50.0, 20.0, 15.0, 8.0)
+CUP_DROP_TILT_DEG = 30.0  # [deg] cup tilt threshold flagging a tip-over
+CUP_DROP_SLIP_M = 0.06  # [m] horizontal slip from tray center flagging cup loss
+CUP_DROP_Z_MARGIN = 0.02  # [m] vertical drop below tray top surface flagging cup fall
 
 
 @dataclass(frozen=True)
@@ -49,6 +57,10 @@ class PhysicsStepTelemetry:
     surface_contact_substeps: int
     max_obstacle_force_n: float
     max_surface_force_n: float
+    has_cup: bool = False
+    max_cup_tilt_deg: float = 0.0
+    max_cup_slip_m: float = 0.0
+    cup_dropped: bool = False
 
 
 @dataclass(frozen=True)
@@ -63,6 +75,10 @@ class PhysicsRolloutMetrics:
     surface_contact_substeps: int
     max_obstacle_force_n: float
     max_surface_force_n: float
+    has_cup: bool = False
+    max_cup_tilt_deg: float = 0.0
+    max_cup_slip_m: float = 0.0
+    cup_dropped: bool = False
 
 
 def aggregate_rollout_metrics(steps: list[PhysicsStepTelemetry]) -> PhysicsRolloutMetrics:
@@ -78,6 +94,10 @@ def aggregate_rollout_metrics(steps: list[PhysicsStepTelemetry]) -> PhysicsRollo
         surface_contact_substeps=int(sum(s.surface_contact_substeps for s in steps)),
         max_obstacle_force_n=float(max(s.max_obstacle_force_n for s in steps)),
         max_surface_force_n=float(max(s.max_surface_force_n for s in steps)),
+        has_cup=any(s.has_cup for s in steps),
+        max_cup_tilt_deg=float(max(s.max_cup_tilt_deg for s in steps)),
+        max_cup_slip_m=float(max(s.max_cup_slip_m for s in steps)),
+        cup_dropped=any(s.cup_dropped for s in steps),
     )
 
 
@@ -111,12 +131,17 @@ class MujocoPdSimulator:
         self.data = mujoco.MjData(self.model)
         self.tcp_site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, TCP_SITE_NAME)
         self.goal_site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, GOAL_SITE_NAME)
+        self.tray_top_site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, TRAY_TOP_SITE_NAME)
+        self.cup_body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, CUP_BODY_NAME)
+        self.cup_joint_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, CUP_JOINT_NAME)
+        self._cup_qpos_adr = int(self.model.jnt_qposadr[self.cup_joint_id]) if self.cup_joint_id >= 0 else -1
+        self._cup_qvel_adr = int(self.model.jnt_dofadr[self.cup_joint_id]) if self.cup_joint_id >= 0 else -1
 
         self._kp = np.asarray(self.controller_config.kp, dtype=float)
         self._kd = np.asarray(self.controller_config.kd, dtype=float)
         self._torque_limits = np.asarray(self.controller_config.torque_limits, dtype=float)
         self._torque_rate_limits = np.asarray(self.controller_config.torque_rate_limits, dtype=float)
-        self._mass_buf = np.zeros((simulator.n, simulator.n), dtype=np.float64)
+        self._mass_buf = np.zeros((self.model.nv, self.model.nv), dtype=np.float64)
         self._force_buf = np.zeros(6, dtype=np.float64)
 
         self._robot_geom_ids: set[int] = set()
@@ -134,6 +159,11 @@ class MujocoPdSimulator:
         self._prev_tau = np.zeros(simulator.n, dtype=float)
         self._est_acc = np.zeros(simulator.n, dtype=float)
 
+    @property
+    def has_cup(self) -> bool:
+        """True if an unattached free-body cup is present on the horizontal gripper tray."""
+        return self.cup_body_id >= 0 and self.tray_top_site_id >= 0 and self._cup_qpos_adr >= 0
+
     def reset(self, initial_state: np.ndarray, goal: np.ndarray | None = None) -> np.ndarray:
         """Reset MuJoCo plant state to ``initial_state = [q, v, a]`` and return the synced 21-D state."""
         n = self.sim.n
@@ -145,8 +175,22 @@ class MujocoPdSimulator:
         if goal is not None and self.goal_site_id >= 0:
             self.model.site_pos[self.goal_site_id] = np.asarray(goal, dtype=float)[:3]
         mujoco.mj_forward(self.model, self.data)
+        if self.has_cup:
+            tray_pos = self.data.site_xpos[self.tray_top_site_id].copy()
+            q_adr, v_adr = self._cup_qpos_adr, self._cup_qvel_adr
+            self.data.qpos[q_adr : q_adr + 3] = tray_pos + np.array([0.0, 0.0, CUP_HALF_HEIGHT + CUP_SPAWN_CLEARANCE])
+            self.data.qpos[q_adr + 3 : q_adr + 7] = [1.0, 0.0, 0.0, 0.0]
+            self.data.qvel[v_adr : v_adr + 6] = 0.0
+            mujoco.mj_forward(self.model, self.data)
         self._prev_tau = np.clip(self.data.qfrc_bias[:n].copy(), -self._torque_limits, self._torque_limits)
         return self.read_plant_state()
+
+    def set_full_qpos(self, qpos: np.ndarray) -> None:
+        """Set full MuJoCo ``qpos`` (arm + any free bodies) and run ``mj_forward`` for playback."""
+        q_arr = np.asarray(qpos, dtype=float)
+        self.data.qpos[: len(q_arr)] = q_arr
+        self.data.qvel[:] = 0.0
+        mujoco.mj_forward(self.model, self.data)
 
     def set_kinematic_state(self, state: np.ndarray) -> None:
         """Set joint configuration/velocities kinematically without torque actuation (visualization/replay)."""
@@ -168,8 +212,25 @@ class MujocoPdSimulator:
 
     def mass_matrix(self) -> np.ndarray:
         """Dense ``(n, n)`` joint-space inertia matrix (including armature) at the current MuJoCo state."""
+        n = self.sim.n
         mujoco.mj_fullM(self.model, self.data, self._mass_buf)
-        return self._mass_buf.copy()
+        return self._mass_buf[:n, :n].copy()
+
+    def _inspect_cup(self) -> tuple[float, float, bool]:
+        if not self.has_cup:
+            return 0.0, 0.0, False
+        cup_pos = self.data.xpos[self.cup_body_id]
+        cup_rot = self.data.xmat[self.cup_body_id].reshape(3, 3)
+        tray_pos = self.data.site_xpos[self.tray_top_site_id]
+        tilt_deg = float(np.rad2deg(np.arccos(np.clip(cup_rot[2, 2], -1.0, 1.0))))
+        cup_bottom = cup_pos - CUP_HALF_HEIGHT * cup_rot[:, 2]
+        slip_m = float(np.linalg.norm(cup_bottom[:2] - tray_pos[:2]))
+        dropped = (
+            tilt_deg > CUP_DROP_TILT_DEG
+            or slip_m > CUP_DROP_SLIP_M
+            or float(cup_pos[2]) < float(tray_pos[2]) - CUP_DROP_Z_MARGIN
+        )
+        return tilt_deg, slip_m, dropped
 
     def _inspect_contacts(self) -> tuple[int, int, float, float]:
         obs_contacts = 0
@@ -222,6 +283,10 @@ class MujocoPdSimulator:
         surf_substeps = 0
         max_obs_f = 0.0
         max_surf_f = 0.0
+        has_cup = self.has_cup
+        max_cup_tilt = 0.0
+        max_cup_slip = 0.0
+        cup_dropped = False
 
         for sub in range(substeps):
             tau_eval = (sub + 1) * dt_phys
@@ -235,7 +300,7 @@ class MujocoPdSimulator:
             tau_cmd = self._kp * (ref.q - q) + self._kd * (ref.qd - qd) + self.data.qfrc_bias[:n]
             if self.controller_config.use_inverse_dynamics_ff:
                 mujoco.mj_fullM(self.model, self.data, self._mass_buf)
-                tau_cmd = tau_cmd + self._mass_buf @ ref.qdd
+                tau_cmd = tau_cmd + self._mass_buf[:n, :n] @ ref.qdd
             tau_cmd = np.clip(tau_cmd, self._prev_tau - max_dtau, self._prev_tau + max_dtau)
             tau_cmd = np.clip(tau_cmd, -self._torque_limits, self._torque_limits)
 
@@ -258,6 +323,11 @@ class MujocoPdSimulator:
             if n_surf > 0:
                 surf_substeps += 1
                 max_surf_f = max(max_surf_f, f_surf)
+            if has_cup:
+                c_tilt, c_slip, c_drop = self._inspect_cup()
+                max_cup_tilt = max(max_cup_tilt, c_tilt)
+                max_cup_slip = max(max_cup_slip, c_slip)
+                cup_dropped = cup_dropped or c_drop
             if on_substep is not None:
                 on_substep()
 
@@ -271,5 +341,9 @@ class MujocoPdSimulator:
             surface_contact_substeps=surf_substeps,
             max_obstacle_force_n=max_obs_f,
             max_surface_force_n=max_surf_f,
+            has_cup=has_cup,
+            max_cup_tilt_deg=max_cup_tilt,
+            max_cup_slip_m=max_cup_slip,
+            cup_dropped=cup_dropped,
         )
         return self.read_plant_state(), telemetry

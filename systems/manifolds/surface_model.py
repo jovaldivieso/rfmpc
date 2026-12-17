@@ -10,7 +10,7 @@ projector's QP linearization and the flow's tangent projection evaluate the same
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
+from abc import abstractmethod
 from types import ModuleType
 from typing import Any, Mapping
 
@@ -18,16 +18,37 @@ import numpy as np
 
 from systems.config_fields import read_float
 from systems.configuration_error import ConfigurationError
+from systems.manifolds.task_constraint import (
+    HEMI_EPS,
+    NORM_FLOOR,
+    ROLL_SAMPLE_LIMIT,
+    SPHERE_PENETRATION_TOLERANCE,
+    SURFACE_BOUNDARY_MARGIN,
+    TaskConstraint,
+    as_constant,
+)
 
-SURFACE_BOUNDARY_MARGIN = 0.01  # [m] outward tolerance on lateral patch bounds in discrete-step checks
-SPHERE_PENETRATION_TOLERANCE = 1e-4  # [m] body-sphere penetration tolerance into the surface
-ROLL_SAMPLE_LIMIT = np.pi / 3  # [rad] roll range sampled around the inward surface normal
-HEMI_EPS = 1e-8  # regularization in phi = sqrt(0.5 * (1 - n . z) + HEMI_EPS) at the inverted anti-normal pole
 INTERPOLATION_MAX_ROLL_STEP = 0.25  # [rad] maximum roll increment per interpolated pose step
-NORM_FLOOR = 1e-12  # [m or dimensionless] denominator floor when normalizing vectors
 PARALLEL_TRANSPORT_DENOM_FLOOR = 1e-6  # lower clamp on stereographic transport denominator 1 + n . pole
 SLERP_ANGLE_EPS = 1e-6  # [rad] threshold for small-angle and antipodal SLERP branches
 RADIUS_FLOOR = 1e-9  # [m] lower clamp on radial distance from surface center
+
+__all__ = [
+    "COMMON_SURFACE_KEYS",
+    "HEMI_EPS",
+    "INTERPOLATION_MAX_ROLL_STEP",
+    "NORM_FLOOR",
+    "PARALLEL_TRANSPORT_DENOM_FLOOR",
+    "RADIUS_FLOOR",
+    "ROLL_SAMPLE_LIMIT",
+    "SLERP_ANGLE_EPS",
+    "SPHERE_PENETRATION_TOLERANCE",
+    "SURFACE_BOUNDARY_MARGIN",
+    "SurfaceModel",
+    "as_constant",
+    "interpolate_unit_vectors_slerp",
+    "parallel_transport_tangent",
+]
 
 COMMON_SURFACE_KEYS = {
     "type",
@@ -37,10 +58,6 @@ COMMON_SURFACE_KEYS = {
     "sphere_margin",
 }
 
-
-def as_constant(value: np.ndarray | list[float], like: Any, xp: ModuleType) -> Any:
-    """``value`` as an array of the namespace ``xp``, with the dtype and device of ``like``."""
-    return xp.asarray(value, dtype=like.dtype, device=like.device)
 
 
 def parallel_transport_tangent(
@@ -100,7 +117,7 @@ def interpolate_unit_vectors_slerp(
     return vectors / np.maximum(np.linalg.norm(vectors, axis=-1, keepdims=True), NORM_FLOOR)
 
 
-class SurfaceModel(ABC):
+class SurfaceModel(TaskConstraint):
     """Abstract signed-distance surface manifold for constrained TCP tracking and body avoidance."""
 
     @staticmethod
@@ -138,24 +155,33 @@ class SurfaceModel(ABC):
         sphere_margin: float,
     ) -> None:
         self.standoff_distance = float(standoff_distance)
-        self.surface_tolerance = float(surface_tolerance)
-        self.max_tilt_angle = float(max_tilt_angle)
-        self.sphere_margin = float(sphere_margin)
+        self._surface_tolerance = float(surface_tolerance)
+        self._max_tilt_angle = float(max_tilt_angle)
+        self._sphere_margin = float(sphere_margin)
 
-    @classmethod
-    @abstractmethod
-    def config_keys(cls) -> set[str]:
-        """Allowed YAML keys for this surface type."""
+    @property
+    def constraint_dim(self) -> int:
+        return 3
 
-    @classmethod
-    @abstractmethod
-    def validate_config(cls, raw_surface: Mapping[str, Any]) -> dict[str, Any]:
-        """Validate and normalize a raw ``surface`` mapping into a typed dict."""
+    @property
+    def has_standoff(self) -> bool:
+        return True
 
-    @classmethod
-    @abstractmethod
-    def from_config(cls, surface_config: Mapping[str, Any]) -> SurfaceModel:
-        """Instantiate the surface from a validated config dictionary."""
+    @property
+    def has_body_clearance(self) -> bool:
+        return True
+
+    @property
+    def surface_tolerance(self) -> float:
+        return self._surface_tolerance
+
+    @property
+    def max_tilt_angle(self) -> float:
+        return self._max_tilt_angle
+
+    @property
+    def sphere_margin(self) -> float:
+        return self._sphere_margin
 
     @abstractmethod
     def compute_signed_distance_and_normal(self, points: np.ndarray, xp: ModuleType = np) -> tuple[np.ndarray, np.ndarray]:
@@ -172,11 +198,6 @@ class SurfaceModel(ABC):
         """Boolean mask ``(H,)`` indicating whether TCP ``points`` project inside the active surface patch."""
 
     @property
-    def prefers_numpy_cpu(self) -> bool:
-        """Whether CPU equality constraint evaluations run faster in the NumPy/C path at any batch size."""
-        return False
-
-    @property
     @abstractmethod
     def num_lateral_constraints(self) -> int:
         """Number of linearized lateral patch-boundary rows per horizon node."""
@@ -189,10 +210,6 @@ class SurfaceModel(ABC):
         q_traj: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Linearized lateral patch constraints ``(A_lat (H, L, n), lb_lat (H, L), ub_lat (H, L))``."""
-
-    @abstractmethod
-    def sample_pose(self, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
-        """Sample a standoff TCP pose ``(position (3,), rotation (3, 3))`` on the surface."""
 
     @abstractmethod
     def interpolate_poses(
@@ -306,26 +323,3 @@ class SurfaceModel(ABC):
         the surface body."""
         clearances = self.compute_body_clearances(np.asarray(sphere_centers, dtype=float))
         return np.any(clearances < np.asarray(sphere_radii, dtype=float) - SPHERE_PENETRATION_TOLERANCE, axis=-1)
-
-    def body_penetrates(self, sphere_centers: np.ndarray, sphere_radii: np.ndarray) -> bool:
-        """True if any robot bounding sphere penetrates the surface body."""
-        return bool(np.any(self.penetrating_rows(sphere_centers, sphere_radii)))
-
-    def violates(
-        self,
-        tcp_positions: np.ndarray,
-        tcp_rotations: np.ndarray,
-        sphere_centers: np.ndarray,
-        sphere_radii: np.ndarray,
-        extra_pos_tol: float = 0.0,
-        extra_tilt_tol: float = 0.0,
-    ) -> bool:
-        """True if any node leaves the standoff band, tilt cone, active patch, or penetrates with a link sphere."""
-        pos_errors, tilt_angles = self.compute_tcp_surface_errors(tcp_positions, tcp_rotations)
-        if np.any(pos_errors > self.surface_tolerance + extra_pos_tol):
-            return True
-        if np.any(tilt_angles > self.max_tilt_angle + extra_tilt_tol):
-            return True
-        if not np.all(self.in_bounds(tcp_positions, margin=SURFACE_BOUNDARY_MARGIN)):
-            return True
-        return self.body_penetrates(sphere_centers, sphere_radii)

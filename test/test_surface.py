@@ -39,7 +39,7 @@ from systems.manifolds.plane_surface import PlaneSurface
 from systems.manifolds.sink_surface import SINK_WALL_THICKNESS, SinkSurface
 from systems.rollout.rollout_termination_tracker import RolloutTerminationTracker
 from systems.manifolds.sphere_surface import SphereSurface
-from systems.manifolds.surface_factory import SurfaceFactory
+from systems.manifolds.task_constraint_factory import TaskConstraintFactory
 from systems.manifolds.surface_model import SurfaceModel
 import torch
 
@@ -69,7 +69,7 @@ def _sink_config() -> dict:
 
 class PlaneSurfaceGeometryTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.surface = SurfaceFactory.create(_wipe_config()["surface"])
+        self.surface = TaskConstraintFactory.create(_wipe_config()["surface"])
         self.assertIsInstance(self.surface, PlaneSurface)
 
     def test_signed_distance_normal_and_bounds(self) -> None:
@@ -102,7 +102,7 @@ class PlaneSurfaceGeometryTests(unittest.TestCase):
         self.assertTrue(self.surface.in_bounds(positions).all())
 
 
-class SurfaceFactoryValidationTests(unittest.TestCase):
+class TaskConstraintFactoryValidationTests(unittest.TestCase):
     def _base(self) -> dict:
         return {
             "type": "plane",
@@ -127,7 +127,7 @@ class SurfaceFactoryValidationTests(unittest.TestCase):
         ]
         for cfg in bad_configs:
             with self.subTest(cfg=cfg), self.assertRaises(ConfigurationError):
-                SurfaceFactory.validate_config(cfg)
+                TaskConstraintFactory.validate_config(cfg)
 
 
 class TcpKinematicsAlongTests(unittest.TestCase):
@@ -303,7 +303,7 @@ class SurfaceProjectionAndPlannerTests(unittest.TestCase):
 
 class SphereSurfaceGeometryTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.surface = SurfaceFactory.create(_sphere_config()["surface"])
+        self.surface = TaskConstraintFactory.create(_sphere_config()["surface"])
         self.assertIsInstance(self.surface, SphereSurface)
 
     def test_full_sphere_has_no_lateral_bounds_and_antipodal_interpolation_is_smooth(self) -> None:
@@ -444,12 +444,12 @@ class SphereSurfaceValidationTests(unittest.TestCase):
         }
 
     def test_accepts_valid_and_rejects_invalid_sphere_configs(self) -> None:
-        validated_full = SurfaceFactory.validate_config(self._base())
+        validated_full = TaskConstraintFactory.validate_config(self._base())
         self.assertEqual(validated_full["type"], "sphere")
         self.assertIsNone(validated_full["cap_axis"])
         self.assertIsNone(validated_full["max_polar_angle"])
 
-        validated_capped = SurfaceFactory.validate_config(
+        validated_capped = TaskConstraintFactory.validate_config(
             {**self._base(), "cap_axis": [-0.80, 0.0, 0.60], "max_polar_angle": 0.75}
         )
         self.assertAlmostEqual(float(np.linalg.norm(validated_capped["cap_axis"])), 1.0, places=12)
@@ -466,16 +466,16 @@ class SphereSurfaceValidationTests(unittest.TestCase):
         ]
         for cfg in bad_configs:
             with self.subTest(cfg=cfg), self.assertRaises(ConfigurationError):
-                SurfaceFactory.validate_config(cfg)
+                TaskConstraintFactory.validate_config(cfg)
 
-        hemisphere = SurfaceFactory.create(
-            SurfaceFactory.validate_config({**self._base(), "max_polar_angle": float(0.5 * np.pi)})
+        hemisphere = TaskConstraintFactory.create(
+            TaskConstraintFactory.validate_config({**self._base(), "max_polar_angle": float(0.5 * np.pi)})
         )
         assert isinstance(hemisphere, SphereSurface)
         self.assertAlmostEqual(hemisphere.max_polar_angle, 0.5 * np.pi)
 
     def test_plane_patch_body_penetration_ignores_spheres_outside_finite_patch(self) -> None:
-        surface = SurfaceFactory.create(_wipe_config()["surface"])
+        surface = TaskConstraintFactory.create(_wipe_config()["surface"])
         assert isinstance(surface, PlaneSurface)
         radii = np.array([0.05])
         # Center behind the infinite plane (d = -0.02), inside patch -> penetrates
@@ -808,7 +808,7 @@ def _basin_brute_force_distance(surface: SinkSurface, points: np.ndarray) -> np.
 
 class SinkSurfaceGeometryTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.surface = SurfaceFactory.create(_sink_config()["surface"])
+        self.surface = TaskConstraintFactory.create(_sink_config()["surface"])
         self.assertIsInstance(self.surface, SinkSurface)
 
     def test_signed_distance_normal_bounds_and_body_clearance(self) -> None:
@@ -950,7 +950,7 @@ class SinkSurfaceValidationTests(unittest.TestCase):
         }
 
     def test_accepts_valid_and_rejects_invalid_sink_configs(self) -> None:
-        validated = SurfaceFactory.validate_config(self._base())
+        validated = TaskConstraintFactory.validate_config(self._base())
         self.assertEqual(validated["type"], "sink")
         self.assertAlmostEqual(validated["exponent"], 4.0)
         self.assertAlmostEqual(validated["rim_margin"], 0.04)
@@ -967,7 +967,7 @@ class SinkSurfaceValidationTests(unittest.TestCase):
         ]
         for cfg in bad_configs:
             with self.subTest(cfg=cfg), self.assertRaises(ConfigurationError):
-                SurfaceFactory.validate_config(cfg)
+                TaskConstraintFactory.validate_config(cfg)
 
 
 class SinkSurfacePlannerTests(unittest.TestCase):

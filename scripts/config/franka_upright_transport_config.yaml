@@ -1,0 +1,56 @@
+# Expert (constrained OMPL RRT-Connect on upright TCP axis manifold + 3rd-order path timing + acados) config
+# Horizontal gripper holding an unattached upright cup (tcp_axis=x aligned with world +z) in free workspace.
+system: franka
+dt: 0.1
+# Limits of the arm [rad/s^2, rad/s^3]; joint position and velocity limits come from the URDF
+max_acceleration: 5.0
+max_jerk: 15.0
+
+# The expert planner (planning/planner_factory.py): constrained_ompl_casadi
+expert: constrained_ompl_casadi
+horizon: 16
+
+# Constrained OMPL search and path-timing settings
+ompl_timeout: 5.0
+ompl_candidates: 3
+ompl_seed: 0
+replan_distance: 0.5
+progress_window: 1.5
+path_velocity_scale: 0.8
+path_acceleration_scale: 0.7
+path_jerk_scale: 0.8
+path_max_deviation: 0.05
+
+# Success: TCP within pos_tol [m] of goal position, rot_tol [rad] of goal orientation, and at rest (vel_tol [rad/s])
+pos_tol: 0.03
+rot_tol: 0.30
+vel_tol: 0.01
+
+# TrajectoryProjector weights (position difference weighs 1)
+projection_velocity_weight: 0.001
+projection_acceleration_weight: 0.001
+projection_jerk_weight: 0.0001
+terminal_velocity_weight: 10.0
+
+min_start_goal_distance: 0.30
+
+# Two red obstacle spheres near the arm/workspace corridor requiring smooth kinetic-energy detours while holding upright
+obstacles:
+  - position: [0.48, 0.08, 0.40]
+    radius: 0.075
+  - position: [0.42, -0.14, 0.30]
+    radius: 0.075
+
+surface:
+  type: upright
+  tcp_axis: x
+  axis: [0.0, 0.0, 1.0]
+  max_tilt_angle: 0.15
+  workspace_box:
+    x: [0.32, 0.68]
+    y: [-0.42, 0.42]
+    z: [0.22, 0.58]
+  roll_limit: 1.0471975511965976
+
+initial_state_seed: 0
+action_noise_seed: 0

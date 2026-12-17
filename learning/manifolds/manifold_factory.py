@@ -18,10 +18,8 @@ from learning.manifolds.surface_constraint_manifold import SurfaceConstraintMani
 from learning.manifolds.torch_serial_chain_inertia import TorchSerialChainInertia
 from learning.manifolds.torch_serial_chain_kinematics import TorchSerialChainKinematics
 from learning.manifolds.trajectory_metric import DEFAULT_SOBOLEV_ALPHA, METRIC_NAMES, TrajectoryMetric
-from systems.manifolds.surface_model import SurfaceModel
+from systems.manifolds.task_constraint import TaskConstraint
 from systems.dynamics.triple_integrator_base import TripleIntegratorBase
-
-SURFACE_CONSTRAINT_DIM = 3  # standoff residual + two half-angle tilt residuals
 
 
 class ManifoldFactory:
@@ -49,7 +47,7 @@ class ManifoldFactory:
     def create_surface_manifold(
         model: pin.Model,
         frame_id: int,
-        surface: SurfaceModel,
+        surface: TaskConstraint,
         lower: np.ndarray,
         upper: np.ndarray,
         *,
@@ -64,7 +62,7 @@ class ManifoldFactory:
             surface=surface,
             lower=lower,
             upper=upper,
-            tangent_projector=ManifoldTangentProjector(SURFACE_CONSTRAINT_DIM),
+            tangent_projector=ManifoldTangentProjector(surface.constraint_dim),
             metric=metric,
             geodesic_interpolation=geodesic_interpolation,
         )

@@ -243,6 +243,24 @@ def save_experiment_configs(args: argparse.Namespace, experiment_dir: Path, repo
         yaml.safe_dump(run_args, f, sort_keys=False)
 
 
+def resolve_dataset_mode(
+    repo_id: str | None,
+    dataset_root: Path | None,
+    init_checkpoint: Path | None,
+    timestamp: int,
+) -> tuple[str, Path, bool]:
+    """Resolve ``(repo_id, dataset_root, start_with_aggregation)`` from dataset and checkpoint flags."""
+    if (repo_id is None) != (dataset_root is None):
+        raise ValueError("Provide both --repo-id and --dataset-root together, or omit both.")
+    fresh = repo_id is None
+    resolved_repo_id = default_repo_id(timestamp) if fresh else str(repo_id)
+    resolved_root = default_dataset_root(timestamp) if fresh else Path(dataset_root)
+    if not fresh and not resolved_root.exists():
+        raise FileNotFoundError(resolved_root)
+    start_with_aggregation = fresh or (init_checkpoint is not None)
+    return resolved_repo_id, resolved_root, start_with_aggregation
+
+
 def main() -> None:
     args = parse_args()
     _print_yaml_block(
@@ -292,12 +310,12 @@ def main() -> None:
         "--eval-tolerance-overrides",
         '{"pos_tol": 0.02, "rot_tol": 0.30, "vel_tol": 0.05}',
     )
-    if (args.repo_id is None) != (args.dataset_root is None):
-        raise ValueError("Provide both --repo-id and --dataset-root together, or omit both.")
-    fresh = args.repo_id is None
-    timestamp = time.time_ns()
-    repo_id = default_repo_id(timestamp) if fresh else str(args.repo_id)
-    dataset_root = default_dataset_root(timestamp) if fresh else Path(args.dataset_root)
+    repo_id, dataset_root, start_with_aggregation = resolve_dataset_mode(
+        args.repo_id,
+        args.dataset_root,
+        args.init_checkpoint,
+        time.time_ns(),
+    )
 
     experiment_dir = (args.checkpoint_dir or default_checkpoint_dir()) / args.experiment_name
     experiment_dir.mkdir(parents=True, exist_ok=True)
@@ -315,7 +333,7 @@ def main() -> None:
         experiment_config=validated,
         repo_id=repo_id,
         dataset_root=dataset_root,
-        start_with_aggregation=fresh,
+        start_with_aggregation=start_with_aggregation,
         dagger_iterations=dagger_iterations,
         trajectories_per_iteration=trajectories_per_iteration,
         steps_per_trajectory=int(option("steps_per_trajectory", 150)),

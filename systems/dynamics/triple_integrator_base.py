@@ -19,7 +19,7 @@ import numpy as np
 from systems.collision.sphere_collision_model import SphereCollisionModel
 from systems.dynamics.discrete_integrator import condensed_state_matrices, step_matrices
 from systems.dynamics.plant_limits import PlantLimits
-from systems.manifolds.surface_model import SurfaceModel
+from systems.manifolds.task_constraint import TaskConstraint
 from systems.system_simulator import SystemSimulator
 
 SAMPLING_ATTEMPTS = 256
@@ -62,7 +62,7 @@ class TripleIntegratorBase(SystemSimulator):
         self.collision = SphereCollisionModel(
             obstacles, self.collision_spheres, self.collision_spheres_along, self.collision_centers_along, n
         )
-        self.surface: SurfaceModel | None = None
+        self.surface: TaskConstraint | None = None
 
     # --- the properties the base class declares ---------------------------------
 

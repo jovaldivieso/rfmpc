@@ -42,7 +42,7 @@ from .franka_kinematics import franka_kinematics
 from .franka_model import Q_READY, TCP_FRAME, build_model, build_robot
 from systems.dynamics.plant_limits import PlantLimits
 from systems.dynamics.triple_integrator_base import TripleIntegratorBase
-from systems.manifolds.surface_factory import SurfaceFactory
+from systems.manifolds.task_constraint_factory import TaskConstraintFactory
 from .surface_sampler import SurfaceSampler
 from .workspace_sampler import WorkspaceSampler, workspace_contains
 
@@ -92,7 +92,7 @@ class FrankaSystem(TripleIntegratorBase):
         self.kinematics = kinematics
         self.tcp_id = model.getFrameId(TCP_FRAME)
         if "surface" in fields:
-            self.surface = SurfaceFactory.create(fields["surface"])
+            self.surface = TaskConstraintFactory.create(fields["surface"])
             self.sampler = SurfaceSampler(
                 self.surface,
                 self.kinematics.inverse_kinematics,
@@ -155,7 +155,7 @@ class FrankaSystem(TripleIntegratorBase):
                         )
                         break
                 return True
-        if self.surface is not None:
+        if self.surface is not None and self.surface.has_body_clearance:
             centers, radii = self.collision_centers_along(q[None])
             if self.surface.body_penetrates(centers, radii):
                 self._last_collision = ("surface", -1)
@@ -258,10 +258,11 @@ class FrankaSystem(TripleIntegratorBase):
         return self.kinematics.collision_centers_along(np.asarray(q_trajectory, dtype=float)[:, : self.n])
 
     def tcp_kinematics_along(
-        self, q_trajectory: np.ndarray
+        self, q_trajectory: np.ndarray, *, axis_index: int | None = None
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """TCP positions, rotations, position Jacobians, and z-axis Jacobians along ``q_trajectory``."""
-        return self.kinematics.tcp_kinematics_along(np.asarray(q_trajectory, dtype=float)[:, : self.n])
+        """TCP positions, rotations, position Jacobians, and selected TCP-axis Jacobians along ``q_trajectory``."""
+        resolved = (2 if self.surface is None else self.surface.tcp_axis_index) if axis_index is None else int(axis_index)
+        return self.kinematics.tcp_kinematics_along(np.asarray(q_trajectory, dtype=float)[:, : self.n], axis_index=resolved)
 
     def surface_errors_along(self, q_trajectory: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Per-node standoff distance errors [m] and tool tilt angles [rad] along ``q_trajectory``."""
@@ -284,7 +285,7 @@ class FrankaSystem(TripleIntegratorBase):
         return self.surface.violates(positions, rotations, centers, radii, extra_pos_tol, extra_tilt_tol)
 
     def surface_body_penetrates(self, q_trajectory: np.ndarray) -> bool:
-        if self.surface is None:
+        if self.surface is None or not self.surface.has_body_clearance:
             return False
         centers, radii = self.collision_centers_along(np.asarray(q_trajectory, dtype=float)[:, : self.n])
         return self.surface.body_penetrates(centers, radii)
@@ -294,7 +295,7 @@ class FrankaSystem(TripleIntegratorBase):
         q_arr = np.asarray(q, dtype=float)[: self.n]
         if not self.collision.is_collision_free(q_arr):
             return False
-        if self.surface is not None:
+        if self.surface is not None and self.surface.has_body_clearance:
             centers, radii = self.collision_centers_along(q_arr[None])
             if self.surface.body_penetrates(centers, radii):
                 return False

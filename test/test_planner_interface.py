@@ -16,6 +16,7 @@ from planning.config import load_and_validate_system_config
 from planning.plan import Plan
 from planning.planner import Planner
 from planning.planner_factory import PlannerFactory
+from planning.planners.constrained_ompl_path_generator import ConstrainedOmplPathGenerator
 from planning.planners.ompl_path_generator import OmplPathGenerator
 from planning.planners.path_tracking_planner import PathTrackingPlanner
 from planning.planners.surface_path_generator import SurfacePathGenerator
@@ -24,6 +25,7 @@ from test.planner_fixtures import pinned_config
 N = 7
 HORIZON = 20
 WIPE_CONFIG_PATH = os.path.join(PROJECT_ROOT, "scripts", "config", "franka_window_wipe_config.yaml")
+UPRIGHT_CONFIG_PATH = os.path.join(PROJECT_ROOT, "scripts", "config", "franka_upright_transport_config.yaml")
 
 
 class _HoldStill(Planner):
@@ -53,9 +55,22 @@ class PlannerInterfaceTests(unittest.TestCase):
         cls.surface_start = sample_initial_state(cls.surface_simulator, 0)
         cls.surface_observation = cls.surface_simulator.observe(cls.surface_start)
 
+        cls.upright_config = {**load_and_validate_system_config(UPRIGHT_CONFIG_PATH), "horizon": HORIZON}
+        cls.upright_simulator = FrankaSystem(cls.upright_config)
+        cls.upright_start = sample_initial_state(cls.upright_simulator, 0)
+        cls.upright_observation = cls.upright_simulator.observe(cls.upright_start)
+
     def _for_planner(self, name: str) -> tuple[FrankaSystem, dict, np.ndarray, type, str]:
         if name == "surface_casadi":
             return self.surface_simulator, self.surface_config, self.surface_observation, SurfacePathGenerator, "surface_paths"
+        if name == "constrained_ompl_casadi":
+            return (
+                self.upright_simulator,
+                self.upright_config,
+                self.upright_observation,
+                ConstrainedOmplPathGenerator,
+                "constrained_ompl_paths",
+            )
         return self.simulator, self.config, self.observation, OmplPathGenerator, "ompl_paths"
 
     def test_the_abstract_interface_cannot_be_instantiated(self) -> None:
@@ -79,8 +94,8 @@ class PlannerInterfaceTests(unittest.TestCase):
         with self.assertRaises(dataclasses.FrozenInstanceError):
             plan.actions = np.zeros((3, 2))
 
-    def test_the_factory_has_both_registered_planners(self) -> None:
-        self.assertEqual(PlannerFactory.names(), ("ompl_casadi", "surface_casadi"))
+    def test_the_factory_has_all_registered_planners(self) -> None:
+        self.assertEqual(PlannerFactory.names(), ("ompl_casadi", "surface_casadi", "constrained_ompl_casadi"))
 
     def test_the_factory_builds_the_planner_of_every_name(self) -> None:
         for name in PlannerFactory.names():

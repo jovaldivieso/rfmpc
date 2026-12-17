@@ -75,7 +75,7 @@ class ObstacleClearanceModel:
 
     @property
     def has_clearances(self) -> bool:
-        return len(self._obs_rad) > 0 or self.sim.surface is not None
+        return len(self._obs_rad) > 0 or (self.sim.surface is not None and self.sim.surface.has_body_clearance)
 
     @staticmethod
     def _select_sphere_bucket(actual: int) -> int:
@@ -164,7 +164,7 @@ class ObstacleClearanceModel:
             dist = np.linalg.norm(diff, axis=-1)
             g_obs = dist - (radii[None, :, None] + self._obs_rad[None, None, :] + self._clearance_buffer)
             blocks.append(g_obs.reshape(len(centers), -1))
-        if self.sim.surface is not None:
+        if self.sim.surface is not None and self.sim.surface.has_body_clearance:
             radii_arr = np.asarray(radii, dtype=float)[None, :]
             cutoff = None if screen_margin is None else (radii_arr + self.sim.surface.sphere_margin + float(screen_margin))
             d_body, _ = self.sim.surface.compute_body_clearance_and_normal(centers, cutoff_distance=cutoff)
@@ -205,7 +205,7 @@ class ObstacleClearanceModel:
             g_blocks.append(g_obs.reshape(len(q_2d), -1))
             a_blocks.append(a_obs.reshape(len(q_2d), -1, n))
 
-        if self.sim.surface is not None:
+        if self.sim.surface is not None and self.sim.surface.has_body_clearance:
             radii_arr = np.asarray(radii, dtype=float)
             cutoff = None if screen_margin is None else (radii_arr + self.sim.surface.sphere_margin + float(screen_margin))[None, :]
             d_body, n_body = self.sim.surface.compute_body_clearance_and_normal(centers, cutoff_distance=cutoff)
