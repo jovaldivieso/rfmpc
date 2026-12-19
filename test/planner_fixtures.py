@@ -55,3 +55,10 @@ def rest_state(simulator: FrankaSystem) -> np.ndarray:
 def pose_goal(simulator: FrankaSystem, q: np.ndarray) -> np.ndarray:
     """The goal pose of the TCP in the configuration ``q``."""
     return simulator.encode_pose_vector(simulator.tcp_placement(q))
+
+
+def goal_jacobian(simulator: FrankaSystem, q: np.ndarray, goal: np.ndarray) -> np.ndarray:
+    """Exact left-perturbed SE(3) goal-error Jacobian ``J (6, n)`` at ``q`` for ``goal``."""
+    q_arr = np.asarray(q, dtype=float)[: simulator.n]
+    relative = simulator.tcp_placement(q_arr).actInv(simulator.decode_pose_vector(goal))
+    return simulator.kinematics.compute_se3_jacobian(q_arr, relative)

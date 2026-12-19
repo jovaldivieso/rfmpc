@@ -33,13 +33,13 @@ sys.path.insert(0, PROJECT_ROOT)
 
 from learning.config_loaders import load_dagger_training_config
 from learning.dagger.episode_starts import EpisodeStarts
-from learning.dagger.policy_action import build_policy_actions
+from learning.dagger.policy_action import build_policy_action_chunk
 from learning.dagger.utils import apply_config_overrides, evaluation_seed_specs
 from planning.config import load_and_validate_system_config, validate_system_config
 from planning.planner_factory import PlannerFactory
 from planning.planner_solve_error import PlannerSolveError
 from planning.planners.ompl_path_generator import initialize_ompl
-from scripts.evaluate_policy import checkpoint_policy_type, load_policy
+from learning.checkpoint_loader import checkpoint_policy_type, load_policy
 from systems.rollout.position_history import PositionHistory
 from systems.rollout.rollout_termination_tracker import RolloutTerminationTracker
 from systems.rollout.seed_utils import default_action_noise_seed_for_config, torch_inference_seed_for_rollout
@@ -152,7 +152,7 @@ def run_policy(
     step = 0
     while step < num_steps:
         try:
-            actions = build_policy_actions(simulator, policy, simulator.observe(state), history.flat, torch.device("cpu"))
+            actions = build_policy_action_chunk(simulator, policy, simulator.observe(state), history.flat, torch.device("cpu"))[: policy.execution_horizon]
         except PlannerSolveError:
             return {**record, "outcome": "solve_failure", "steps": step, "goal_distance": goal_distance[-1]}, state, history
         for action in actions:  # the policy's jerks are executed one after the other until it is asked again
@@ -216,12 +216,9 @@ def compare_proposals(
         observation = simulator.policy_observation(simulator.observe(observation_state), observation_history)
         return {name: torch.as_tensor(np.expand_dims(value, axis=0), dtype=torch.float32) for name, value in observation.items()}
 
-    start_history = PositionHistory(simulator.n, policy.history_length)
-    start_history.reset(initial_state)
-    start_observation = tensors(initial_state, start_history.flat)
+    from learning.flow.flow_policy import CorrectionResult
+
     policy.reset()
-    # The guidance takes the start distance of the episode from its first call
-    inner.guide(start_observation, np.tile(initial_state[: simulator.n], (inner.guidance.horizon, 1)))
     observation = tensors(state, history.flat)
     projector = getattr(policy, "projector", None)
     start_chunk = None
@@ -230,10 +227,10 @@ def compare_proposals(
         coasting = simulator.rollout_positions(state, np.zeros((projector.tracked_horizon, simulator.nu)))[1:]
         start_chunk = projector.project(state, coasting).positions
 
-    def project(proposal: np.ndarray) -> np.ndarray:
-        return projector.project(state, inner.guide(observation, proposal)).positions
+    def project(proposal: np.ndarray) -> CorrectionResult:
+        return CorrectionResult(positions=projector.project(state, proposal).positions)
 
-    variants = {"flow": lambda proposal: proposal, "guided": lambda proposal: inner.guide(observation, proposal)}
+    variants = {"flow": lambda proposal: CorrectionResult(positions=proposal)}
     if projector is not None:
         variants["plan"] = project
     result = {"expert_move": float(np.linalg.norm(expert_move))}

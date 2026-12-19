@@ -55,6 +55,18 @@ class SphereCollisionModel:
         centers, radii = self.centers_along(q_traj[:, : self.n])
         return not self._penetrates(centers, radii)
 
+    def max_buffered_violation(self, q_trajectory: np.ndarray) -> float:
+        """Maximum penetration [m] of ``q_trajectory`` (H, n) into obstacles inflated by ``COLLISION_BUFFER``."""
+        q_traj = np.asarray(q_trajectory, dtype=float)
+        if not self.obstacles or len(q_traj) == 0:
+            return 0.0
+        centers, radii = self.centers_along(q_traj[:, : self.n])
+        positions = np.array([position for position, _ in self.obstacles], dtype=float)
+        obstacle_radii = np.array([radius for _, radius in self.obstacles], dtype=float)
+        dists = np.linalg.norm(centers[:, :, None, :] - positions, axis=-1)
+        penetration = (radii[None, :, None] + obstacle_radii + COLLISION_BUFFER) - dists
+        return max(0.0, float(np.max(penetration)))
+
     def free_prefix(self, q_trajectory: np.ndarray) -> int:
         """The number of leading rows of ``q_trajectory`` (H, n) before the first one at which a bounding sphere
         penetrates an obstacle (all of them if none does)."""

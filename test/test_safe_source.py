@@ -120,14 +120,14 @@ class SafeSourceTests(unittest.TestCase):
         self.assertGreater(np.abs(path[0] - path[-1]).max(), 1e-3)
 
     def test_the_endpoints_are_the_filter_plans_of_a_random_chunk_and_of_the_label(self) -> None:
-        real = self.source._make_safe
+        real = self.source.make_safe
         plans = []
 
         def make_safe(state, reference):
             plans.append((reference, real(state, reference)))
             return plans[-1][1]
 
-        with mock.patch.object(self.source, "_make_safe", make_safe):
+        with mock.patch.object(self.source, "make_safe", make_safe):
             path = self._path()
 
         self.assertEqual(len(plans), 2)
@@ -136,7 +136,7 @@ class SafeSourceTests(unittest.TestCase):
         np.testing.assert_allclose(path[-1], plans[1][1], atol=1e-12)
 
     def test_a_line_clear_of_obstacles_is_its_own_projection(self) -> None:
-        with mock.patch.object(self.source, "_make_safe", wraps=self.source._make_safe) as make_safe:
+        with mock.patch.object(self.source, "make_safe", wraps=self.source.make_safe) as make_safe:
             path = self._path()
 
         self.assertEqual(make_safe.call_count, 2)  # the source and the target only
@@ -225,13 +225,13 @@ class SafeSourceTests(unittest.TestCase):
         projector = TrajectoryProjector(self.simulator, self.projection, horizon=HORIZON)
         source_reuse = SafeSource(self.simulator, projector, HORIZON, seed=0, reuse_safe_targets=True)
         calls: list[np.ndarray] = []
-        real_make_safe = source_reuse._make_safe
+        real_make_safe = source_reuse.make_safe
 
         def tracking_make_safe(state: np.ndarray, reference: np.ndarray) -> np.ndarray | None:
             calls.append(reference.copy())
             return real_make_safe(state, reference)
 
-        with mock.patch.object(source_reuse, "_make_safe", side_effect=tracking_make_safe):
+        with mock.patch.object(source_reuse, "make_safe", side_effect=tracking_make_safe):
             path = source_reuse.build_safe_path(self.states[0], feasible_label, 0)
 
         self.assertIsNotNone(path)
@@ -244,13 +244,13 @@ class SafeSourceTests(unittest.TestCase):
         infeasible_label = np.tile(self.states[0][: self.simulator.n], (HORIZON, 1))
         infeasible_label[-1, 0] += 2.0
         calls: list[np.ndarray] = []
-        real_make_safe = source_reuse._make_safe
+        real_make_safe = source_reuse.make_safe
 
         def tracking_make_safe(state: np.ndarray, reference: np.ndarray) -> np.ndarray | None:
             calls.append(reference.copy())
             return real_make_safe(state, reference)
 
-        with mock.patch.object(source_reuse, "_make_safe", side_effect=tracking_make_safe):
+        with mock.patch.object(source_reuse, "make_safe", side_effect=tracking_make_safe):
             source_reuse.build_safe_path(self.states[0], infeasible_label, 0)
 
         self.assertGreaterEqual(len(calls), 2)
@@ -435,7 +435,7 @@ class SafeSourceCutLineTests(unittest.TestCase):
         replacement = self.source_chunk + 0.1
         make_safe, calls = self._make_safe_of(replacement)
 
-        with mock.patch.object(self.source, "_make_safe", side_effect=make_safe):
+        with mock.patch.object(self.source, "make_safe", side_effect=make_safe):
             path = self.source.build_safe_path(self.state, self.label, 0)
 
         self.assertIsNotNone(path)
@@ -456,7 +456,7 @@ class SafeSourceCutLineTests(unittest.TestCase):
     def test_a_cut_point_whose_projection_fails_gives_no_path(self) -> None:
         make_safe, _ = self._make_safe_of(None)
 
-        with mock.patch.object(self.source, "_make_safe", side_effect=make_safe):
+        with mock.patch.object(self.source, "make_safe", side_effect=make_safe):
             self.assertIsNone(self.source.build_safe_path(self.state, self.label, 0))
 
     def _path_with_failing_filter(self, failure) -> np.ndarray | None:
@@ -486,7 +486,7 @@ class SafeSourceCutLineTests(unittest.TestCase):
             calls.append(len(calls))
             return self.source_chunk if len(calls) == 1 else self.target_chunk
 
-        with mock.patch.object(source_reuse, "_make_safe", side_effect=fake_make_safe):
+        with mock.patch.object(source_reuse, "make_safe", side_effect=fake_make_safe):
             path = source_reuse.build_safe_path(self.state, middle, 0)
 
         self.assertIsNotNone(path)
@@ -621,10 +621,14 @@ class SafePairsTests(unittest.TestCase):
         wipe_cfg = os.path.join(PROJECT_ROOT, "scripts", "config", "franka_window_wipe_config.yaml")
         from planning.config import load_and_validate_system_config
 
+        from learning.flow.safe_path_strategy import RiemannianGeodesicPathStrategy
+
         wipe_sim = FrankaSystem(load_and_validate_system_config(wipe_cfg))
         manifold = build_manifold_for_system(wipe_sim)
-        meta = build_safe_source_metadata(7, SURFACE_SOURCE_ACTION_SCALE, SURFACE_FALLBACK_ACTION_SCALE, manifold=manifold)
-        self.assertEqual(meta["path_construction"], "geodesic_then_safe")
+        meta = build_safe_source_metadata(
+            7, SURFACE_SOURCE_ACTION_SCALE, SURFACE_FALLBACK_ACTION_SCALE, path_strategy=RiemannianGeodesicPathStrategy(manifold)
+        )
+        self.assertEqual(meta["path_construction"], "pure_geodesic")
 
         pairs = SafePairs(self.root, HORIZON, self.N, metadata=meta, num_segments=GEODESIC_SEGMENTS)
         self.assertEqual(pairs.paths.shape, (0, GEODESIC_SEGMENTS + 1, HORIZON, self.N))
@@ -632,6 +636,10 @@ class SafePairsTests(unittest.TestCase):
         pairs.update(2, self._load_of(2), lambda states, labels, first_index: geo_vals)
         reloaded = SafePairs(self.root, HORIZON, self.N, metadata=meta, num_segments=GEODESIC_SEGMENTS)
         self.assertEqual(reloaded.paths.shape, (2, GEODESIC_SEGMENTS + 1, HORIZON, self.N))
+        stale_meta = dict(meta)
+        stale_meta["path_construction"] = "geodesic_then_safe"
+        with self.assertRaises(ValueError):
+            SafePairs(self.root, HORIZON, self.N, metadata=stale_meta, num_segments=GEODESIC_SEGMENTS)
         with self.assertRaises(ValueError):
             SafePairs(
                 self.root,

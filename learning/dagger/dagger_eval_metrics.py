@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .episode_surface_stats import SurfaceEvalMetrics
+from .evaluation_plant import PhysicsEvalMetrics
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,7 @@ class DaggerEvalMetrics:
     timeout_failures: int = 0
     solve_failures: int = 0
     collision_failures: int = 0
+    cup_drop_failures: int = 0
     mean_inference_ms: float | None = None
     attempted_episodes: int = 0
     discarded_episodes: int = 0
@@ -33,6 +35,7 @@ class DaggerEvalMetrics:
     expert_failure_causes: Mapping[str, int] = field(default_factory=dict)
     expert_statistics: Mapping[str, int] = field(default_factory=dict)
     surface: SurfaceEvalMetrics | None = None
+    physics: PhysicsEvalMetrics | None = None
 
     @staticmethod
     def _percent(successes: int, episodes: int) -> float | None:
@@ -62,11 +65,14 @@ class DaggerEvalMetrics:
                 "timeout": self.timeout_failures,
                 "solve_failure": self.solve_failures,
                 "collision": self.collision_failures,
+                "cup_drop": self.cup_drop_failures,
             },
             "eval_mean_inference_ms": self.mean_inference_ms,
         }
         if self.surface is not None:
             summary["eval_surface"] = self.surface.to_dict()
+        if self.physics is not None:
+            summary["eval_physics"] = self.physics.to_dict()
         return summary
 
     @classmethod
@@ -86,6 +92,7 @@ class DaggerEvalMetrics:
                 "timeout": 0,
                 "solve_failure": 0,
                 "collision": 0,
+                "cup_drop": 0,
             },
             "eval_mean_inference_ms": None,
         }

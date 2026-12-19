@@ -37,7 +37,8 @@ class MujocoSimulatorTests(unittest.TestCase):
         for q in configs:
             pin_pose = self.sim.tcp_placement(q)
             self.mj_sim.set_kinematic_state(np.concatenate([q, np.zeros(2 * self.sim.n)]))
-            mj_pos, mj_rot = self.mj_sim.tcp_pose()
+            mj_pos = self.mj_sim.data.site_xpos[self.mj_sim.tcp_site_id].copy()
+            mj_rot = self.mj_sim.data.site_xmat[self.mj_sim.tcp_site_id].reshape(3, 3).copy()
             self.assertLess(float(np.linalg.norm(mj_pos - pin_pose.translation)), 1e-4)
             rot_err = float(np.linalg.norm(pin.log3(pin_pose.rotation.T @ mj_rot)))
             self.assertLess(rot_err, 1e-4)
@@ -133,7 +134,7 @@ class MujocoSimulatorTests(unittest.TestCase):
 
     def test_continue_on_collision_simulates_past_first_impact_and_logs_both(self) -> None:
         import torch
-        from scripts.mujoco_policy import run_mujoco_rollout
+        from scripts.mujoco_policy import PolicyRolloutAdapter, run_mujoco_rollout
 
         class _ZeroJerkPolicy:
             history_length = 2
@@ -159,7 +160,7 @@ class MujocoSimulatorTests(unittest.TestCase):
         policy.nu = obs_sim.nu
 
         stop_res = run_mujoco_rollout(
-            obs_sim, obs_mj, policy, init0, 0, num_steps=4, device=torch.device("cpu"),
+            obs_sim, obs_mj, PolicyRolloutAdapter(policy), init0, 0, num_steps=4, device=torch.device("cpu"),
             action_noise_seed=0, continue_on_collision=False,
         )
         self.assertEqual(stop_res.outcome, "collision")
@@ -167,7 +168,7 @@ class MujocoSimulatorTests(unittest.TestCase):
         self.assertEqual(stop_res.kin_collision_steps, 1)
 
         cont_res = run_mujoco_rollout(
-            obs_sim, obs_mj, policy, init0, 0, num_steps=4, device=torch.device("cpu"),
+            obs_sim, obs_mj, PolicyRolloutAdapter(policy), init0, 0, num_steps=4, device=torch.device("cpu"),
             action_noise_seed=0, continue_on_collision=True,
         )
         self.assertEqual(cont_res.outcome, "timeout")
@@ -180,7 +181,7 @@ class MujocoSimulatorTests(unittest.TestCase):
     def test_expert_planner_rollout_runs_in_mujoco_cubic_spline_mode(self) -> None:
         import torch
         from planning.planner_factory import PlannerFactory
-        from scripts.mujoco_policy import run_mujoco_rollout
+        from scripts.mujoco_policy import PlannerRolloutAdapter, run_mujoco_rollout
 
         upright_cfg = load_and_validate_system_config(
             os.path.join(PROJECT_ROOT, "scripts", "config", "franka_upright_transport_config.yaml")
@@ -194,7 +195,7 @@ class MujocoSimulatorTests(unittest.TestCase):
         res = run_mujoco_rollout(
             upright_sim,
             mj_sim,
-            planner,
+            PlannerRolloutAdapter(planner),
             init0,
             0,
             num_steps=80,

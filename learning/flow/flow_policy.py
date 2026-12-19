@@ -11,7 +11,7 @@ from torch import nn
 
 from learning.flow.flow_training_preparer import FlowTrainingPreparer
 from learning.action_policy import ActionPolicy, PreparedTrainingData, observation_features
-from learning.manifolds.embedded_manifold import INFERENCE_PROJECTION_TOL, EmbeddedManifold
+from learning.manifolds.embedded_manifold import INFERENCE_PROJECTION_TOL, EmbeddedManifold, GeodesicTargetBatch
 from learning.flow.flow_velocity_net import FlowVelocityNet
 from planning.projector.trajectory_projector import TrajectoryProjector
 
@@ -24,7 +24,7 @@ class CorrectionResult:
     actions: np.ndarray | None = None
 
 
-Correction = Callable[[np.ndarray], CorrectionResult | np.ndarray]
+Correction = Callable[[np.ndarray], CorrectionResult]
 
 
 class FlowPolicy(ActionPolicy):
@@ -99,6 +99,21 @@ class FlowPolicy(ActionPolicy):
         targets: torch.Tensor,
         extras: Mapping[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
+        if extras is not None and "precomputed_t" in extras:
+            target_batch = GeodesicTargetBatch(
+                x_t=extras["x_t"],
+                target_velocity=extras["target_velocity"],
+                proj_jacobian=extras.get("proj_jacobian"),
+                proj_left_op=extras.get("proj_left_op"),
+                metric_matrix=extras.get("metric_matrix"),
+            )
+            return self.velocity_net.compute_loss(
+                observation_features(observation_dict),
+                targets,
+                manifold=self.manifold,
+                precomputed_t=extras["precomputed_t"],
+                precomputed_target=target_batch,
+            )
         anchor_q = self._joint_positions(observation_dict).to(device=targets.device, dtype=targets.dtype)
         paths = None if extras is None else extras.get("paths")
         conditional_knots = None if extras is None else extras.get("conditional_knots")
@@ -114,10 +129,6 @@ class FlowPolicy(ActionPolicy):
             path_slopes=path_slopes,
             conditional_slopes=conditional_slopes,
         )
-
-    def build_tangent_projector(self, q_norm: torch.Tensor) -> Callable[[torch.Tensor], torch.Tensor]:
-        """Tangent projector ``P_{T_{q_norm} M}`` using the policy's normalized position scale."""
-        return self.manifold.build_tangent_projector(q_norm, self.velocity_net.position_scale)
 
     def _joint_positions(self, observation_dict: Mapping[str, torch.Tensor]) -> torch.Tensor:
         return observation_dict["observation.state"][:, : self.velocity_net.position_dim]
@@ -182,10 +193,8 @@ class FlowPolicy(ActionPolicy):
             v_tan = project_cone(velocity)
             x_step = self.manifold.retract(x_on + dt * v_tan, scale_t)
             corrected = correct(x_step[0].detach().cpu().numpy() * scale_np)
-            if isinstance(corrected, CorrectionResult):
-                last_actions = corrected.actions
-                corrected = corrected.positions
-            x = torch.as_tensor(corrected / scale_np, device=obs_cond.device, dtype=obs_cond.dtype).unsqueeze(0)
+            last_actions = corrected.actions
+            x = torch.as_tensor(corrected.positions / scale_np, device=obs_cond.device, dtype=obs_cond.dtype).unsqueeze(0)
         return CorrectionResult(positions=(x[0].detach().cpu().numpy() * scale_np).astype(float), actions=last_actions)
 
     @torch.no_grad()
@@ -195,7 +204,7 @@ class FlowPolicy(ActionPolicy):
                 "This flow policy has no tracker to execute its positions with; its safe flow policy selects the action."
             )
 
-        positions = self.integrate(observation_dict, lambda proposal: proposal).positions
+        positions = self.integrate(observation_dict, lambda proposal: CorrectionResult(positions=proposal)).positions
         self.tracker.begin_tick()
         return torch.as_tensor(
             self.tracker.project(self.decode_state(observation_dict), positions).actions, dtype=torch.float32

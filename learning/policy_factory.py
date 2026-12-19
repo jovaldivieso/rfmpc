@@ -16,9 +16,12 @@ from learning.flow.flow_velocity_net import FlowVelocityNet
 from learning.manifolds.manifold_factory import ManifoldFactory
 from learning.policy_spec import PolicySpec
 from learning.flow.safe_flow_mpc_policy import SafeFlowMPCPolicy
+from learning.flow.safe_path_strategy import EuclideanChordPathStrategy, RiemannianGeodesicPathStrategy
 from learning.flow.safe_source import select_projector_class
 from learning.policy_variant import POLICY_VARIANTS, PolicyVariant
+from planning.projector.linearization_strategy import FeasibleCandidateLinearization
 from planning.projector.projection_config import ProjectionConfig
+from planning.projector.refinement_criterion import BufferedObstacleCriterion
 from planning.projector.trajectory_projector import TrajectoryProjector
 from systems.dynamics.triple_integrator_base import TripleIntegratorBase
 
@@ -60,28 +63,29 @@ def build_policy_variant(
         num_inference_steps=int(params.get("num_inference_steps", default_flow.num_inference_steps)),
         position_scale=spec.position_scale,
     )
+    path_strategy = (
+        RiemannianGeodesicPathStrategy(manifold) if variant.use_manifold else EuclideanChordPathStrategy()
+    )
     reuse_safe_targets = planner_config.get("horizon") == spec.prediction_horizon
     training_preparer = FlowTrainingPreparer(
         simulator=simulator,
         planner_config=planner_config,
-        manifold=manifold,
+        path_strategy=path_strategy,
         prediction_horizon=spec.prediction_horizon,
         position_scale=torch.as_tensor(spec.position_scale, dtype=torch.float32),
         use_safe_paths=variant.use_safety_filter,
         reuse_safe_targets=reuse_safe_targets,
         use_surface_projector=variant.use_surface_projector,
-        use_dynamics_only_projector=variant.use_dynamics_only_projector,
     )
     if variant.use_safety_filter:
-        projector_cls = select_projector_class(
-            use_surface_projector=variant.use_surface_projector,
-            use_dynamics_only_projector=variant.use_dynamics_only_projector,
-        )
+        projector_cls = select_projector_class(use_surface_projector=variant.use_surface_projector)
         projector = projector_cls(
             simulator,
             proj_cfg,
             horizon=spec.prediction_horizon,
             tick_steps=spec.execution_horizon,
+            linearization_strategy=FeasibleCandidateLinearization(),
+            refinement_criterion=BufferedObstacleCriterion(),
         )
         inner = FlowPolicy(
             velocity_net=velocity_net,

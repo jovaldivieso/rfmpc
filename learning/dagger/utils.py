@@ -10,6 +10,7 @@ import torch
 
 from systems.system_simulator import SystemSimulator
 
+from .dagger_config import DaggerConfig
 from .dagger_eval_metrics import DaggerEvalMetrics
 
 
@@ -118,11 +119,14 @@ def print_rollout_metrics(label: str, prefix: str, metrics: DaggerEvalMetrics) -
         print(
             f"  {prefix}_success_by_source: config={config_display} random={random_display}"
         )
-    total_failures = metrics.timeout_failures + metrics.solve_failures + metrics.collision_failures
+    total_failures = (
+        metrics.timeout_failures + metrics.solve_failures + metrics.collision_failures + metrics.cup_drop_failures
+    )
     if total_failures > 0:
         print(
             f"  {prefix}_failure_breakdown: timeout={metrics.timeout_failures} "
-            f"solve_failure={metrics.solve_failures} collision={metrics.collision_failures} (of {total_failures} failures)"
+            f"solve_failure={metrics.solve_failures} collision={metrics.collision_failures} "
+            f"cup_drop={metrics.cup_drop_failures} (of {total_failures} failures)"
         )
     if metrics.mean_inference_ms is not None:
         print(f"  {prefix}_mean_inference_time: {metrics.mean_inference_ms:.1f} ms per policy call")
@@ -134,6 +138,20 @@ def print_rollout_metrics(label: str, prefix: str, metrics: DaggerEvalMetrics) -
             f"({s.mean_integrated_standoff_mm_s:.2f} mm*s), mean={s.mean_standoff_mm:.2f} mm, "
             f"mean_max={s.mean_max_standoff_mm:.2f} mm, worst={s.worst_standoff_mm:.2f} mm, "
             f"tilt_mean={s.mean_tilt_deg:.2f} deg, tilt_worst={s.worst_tilt_deg:.2f} deg"
+        )
+    if metrics.physics is not None:
+        p = metrics.physics
+        cup_part = ""
+        if p.has_cup:
+            cup_part = (
+                f", cup_ok={p.cup_intact_episodes}/{p.cup_intact_episodes + p.cup_dropped_episodes} "
+                f"(slip={p.mean_max_cup_slip_mm:.1f}/{p.worst_cup_slip_mm:.1f}mm "
+                f"tilt={p.mean_max_cup_tilt_deg:.1f}/{p.worst_cup_tilt_deg:.1f}deg)"
+            )
+        print(
+            f"  {prefix}_physics: phys_col={p.physical_collision_episodes}/{metrics.num_episodes}, "
+            f"track_rms={p.mean_rms_tracking_error_rad:.4f}rad max={p.max_tracking_error_rad:.4f}rad, "
+            f"max_torque={100.0 * p.peak_torque_utilization:.1f}%{cup_part}"
         )
 
 
@@ -155,3 +173,45 @@ def sample_initial_state(simulator: SystemSimulator, seed_spec: int) -> np.ndarr
     rng = rng_for_seed_spec(seed_spec)
     simulator.randomize_goal_for_reset(rng)
     return simulator.random_initial_state(rng)
+
+
+def select_training_device() -> torch.device:
+    """Select the fastest available training device (CUDA, then MPS, else CPU)."""
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def print_training_banner(
+    system_name: str,
+    cfg: DaggerConfig,
+    device: torch.device,
+    rollout_device: torch.device,
+    action_noise_seed: int,
+) -> None:
+    """Print the run configuration summary at the start of DAgger training."""
+    print(f"Starting DAgger training for {system_name} ({cfg.policy_type})")
+    print(f"Device: {device} (rollouts on {rollout_device}); dataset_root={cfg.dataset_root}")
+    print(
+        "Schedule: "
+        f"rounds={cfg.dagger_iterations}, "
+        f"trajectories_per_round={cfg.trajectories_per_iteration}, "
+        f"steps_per_trajectory={cfg.steps_per_trajectory}, "
+        f"target_epochs={cfg.target_epochs_per_round}, "
+        f"expert_beta={cfg.expert_beta_per_iteration}"
+    )
+    print(
+        "Noise: "
+        f"aggregation_std={cfg.action_noise_std:.6f}, "
+        f"eval_std={cfg.eval_action_noise_std:.6f}, "
+        f"seed={action_noise_seed}"
+    )
+    if cfg.start_with_aggregation:
+        if cfg.dataset_root.exists():
+            print("Mode: continue DAgger collection on existing dataset (skipping initial offline pretraining)")
+        else:
+            print("Mode: fresh DAgger collection before any offline pretraining")
+    else:
+        print("Mode: resume from existing expert dataset")

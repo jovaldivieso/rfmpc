@@ -24,7 +24,7 @@ from planning.planners.path_tracking_planner import PathTrackingPlanner
 from planning.projector.projection_config import ProjectionConfig
 from planning.projector.trajectory_projector import TrajectoryProjector
 from systems.franka.franka_system import FrankaSystem
-from test.planner_fixtures import PINNED_EXPERT_SETTINGS, pinned_config, pose_goal, rest_state
+from test.planner_fixtures import PINNED_EXPERT_SETTINGS, goal_jacobian, pinned_config, pose_goal, rest_state
 
 N = 7
 HORIZON = PINNED_EXPERT_SETTINGS["horizon"]
@@ -187,7 +187,7 @@ class ExpertGoalSetTests(unittest.TestCase):
         self.simulator = FrankaSystem(self.config)
         q = rest_state(self.simulator)[:N]
         self.simulator.set_goal(pose_goal(self.simulator, q))
-        jacobian = self.simulator.compute_goal_task_error(q, self.simulator.goal)[1]
+        jacobian = goal_jacobian(self.simulator, q, self.simulator.goal)
         self.in_goal_set = np.concatenate([q + self.NULLSPACE_MOVE * np.linalg.svd(jacobian)[2][-1], np.zeros(2 * N)])
         self.expert = _expert(self.simulator, self.config)
 
@@ -195,7 +195,7 @@ class ExpertGoalSetTests(unittest.TestCase):
         """A state of the goal set's configuration with the pose error moved to ``ratio`` goal sets, by moving the joints in the
         pose error alone."""
         q = self.in_goal_set[:N]
-        jacobian = self.simulator.compute_goal_task_error(q, self.simulator.goal)[1]
+        jacobian = goal_jacobian(self.simulator, q, self.simulator.goal)
         direction = np.linalg.pinv(jacobian)[:, 0]
         scale = 0.01
         for _ in range(12):
@@ -226,7 +226,7 @@ class ExpertGoalSetTests(unittest.TestCase):
     def test_the_label_in_the_goal_set_moves_the_arm_in_the_pose_error_alone_and_closes_it(self) -> None:
         state = self._pose_error_of(0.8)
         q = state[:N]
-        jacobian = self.simulator.compute_goal_task_error(q, self.simulator.goal)[1]
+        jacobian = goal_jacobian(self.simulator, q, self.simulator.goal)
 
         plan = self.expert.plan(self.simulator.observe(state))
         move = plan.positions[-1] - q

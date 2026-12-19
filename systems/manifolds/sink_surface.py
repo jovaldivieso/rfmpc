@@ -492,4 +492,5 @@ class SinkSurface(SurfaceModel):
         return {
             "type": "sink", "center": self.center.copy(), "radii": self.radii.copy(),
             "exponent": self.exponent, "rim_margin": self.rim_margin, "standoff_distance": self.standoff_distance,
+            "wall_thickness": SINK_WALL_THICKNESS, "surface_point_and_normal": self.surface_point_and_normal,
         }

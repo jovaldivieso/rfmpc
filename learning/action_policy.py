@@ -3,22 +3,42 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import numpy as np
 import torch
 from torch import nn
 
 
+class TrainingBatchLoader(Protocol):
+    """Epoch-iterable batch loader protocol returned by ``DatasetRepository.build_train_loader``."""
+
+    def __len__(self) -> int:
+        ...
+
+    def __iter__(self) -> Iterator[tuple[dict[str, torch.Tensor], torch.Tensor, dict[str, torch.Tensor] | None]]:
+        ...
+
+    def close(self) -> None:
+        ...
+
+
+TrainingLoaderFactory = Callable[
+    [Mapping[str, torch.Tensor], torch.Tensor, np.ndarray, int, int],
+    TrainingBatchLoader,
+]
+
+
 @dataclass(frozen=True)
 class PreparedTrainingData:
-    """Policy-prepared per-frame training extras and usability mask consumed by the DAgger ``DataLoader``."""
+    """Policy-prepared per-frame training extras and usability mask consumed by the DAgger loader."""
 
     usable_mask: np.ndarray | None = None
     collate_extras: Callable[[np.ndarray], dict[str, torch.Tensor]] | None = None
+    build_loader: TrainingLoaderFactory | None = None
 
 
 class ActionPolicy(ABC):

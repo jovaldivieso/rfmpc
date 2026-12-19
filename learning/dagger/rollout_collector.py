@@ -21,7 +21,7 @@ from systems.rollout.seed_utils import (
 from systems.system_simulator import SystemSimulator
 
 from .episode_starts import EpisodeStarts
-from .policy_action import apply_execution_noise, make_policy_action_fn
+from .policy_action import apply_execution_noise, make_policy_action_chunk_fn
 from .utils import isolated_torch_rng_state
 
 MAX_CAUSE_LENGTH = 100  # characters of a failure cause kept for the round summary
@@ -276,7 +276,7 @@ class CollectionSettings:
             simulator,
             expert_planner,
             self,
-            policy_action_fn=make_policy_action_fn(simulator, policy) if queries_policy else None,
+            policy_action_fn=make_policy_action_chunk_fn(simulator, policy) if queries_policy else None,
             policy_reset_fn=policy.reset if queries_policy else None,
             policy_external_step_fn=policy.notify_external_step if queries_policy else None,
         )

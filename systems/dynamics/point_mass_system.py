@@ -96,11 +96,6 @@ class PointMassSystem(TripleIntegratorBase):
         target_goal = self.goal if goal is None else np.asarray(goal, dtype=float)
         return float(np.linalg.norm(np.asarray(state, dtype=float)[: self.n] - target_goal)), 0.0
 
-    def compute_goal_task_error(self, q: np.ndarray, goal: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
-        """The position error to the goal, with the identity as the Jacobian of the error (``e(q + dq) = e(q) - dq``)."""
-        error = np.asarray(goal, dtype=float) - np.asarray(q, dtype=float)[: self.n]
-        return error, np.eye(self.n), float(np.linalg.norm(error))
-
     def goal_configuration(self, goal: np.ndarray, q_reference: np.ndarray) -> np.ndarray:
         """The configuration the planners drive to for ``goal`` (here the goal is a configuration itself)."""
         return np.asarray(goal, dtype=float).copy()

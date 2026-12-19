@@ -6,15 +6,13 @@ from collections.abc import Callable
 
 import torch
 
-from learning.manifolds.euclidean_metric import EuclideanMetric
 from learning.manifolds.manifold_tangent_projector import (
     MANIFOLD_DAMPING,
     assemble_block_jacobian,
     compute_box_step_limit,
     solve_damped_gram,
-    solve_free_metric_system,
 )
-from learning.manifolds.trajectory_metric import TrajectoryMetric, factorize_spd_cholesky
+from learning.manifolds.trajectory_metric import MetricFactor, TrajectoryMetric
 
 PROJECTION_MAX_STEP = 0.3  # [rad] longest physical step of one projection iterate
 PROJECTION_ITERS = 100
@@ -39,11 +37,11 @@ class ManifoldRestorer:
         self,
         constraint_and_jacobian: ConstraintEvalFn,
         constraint_dim: int,
-        metric: TrajectoryMetric | None = None,
+        metric: TrajectoryMetric,
     ) -> None:
         self._constraint_and_jacobian = constraint_and_jacobian
         self.constraint_dim = int(constraint_dim)
-        self._metric: TrajectoryMetric = EuclideanMetric() if metric is None else metric
+        self._metric = metric
         self._eye_cache: dict[tuple[int, torch.dtype, torch.device], torch.Tensor] = {}
 
     def _eye_matrix(self, dim: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
@@ -58,25 +56,26 @@ class ManifoldRestorer:
     def _uses_coupled_chunks(self, tensor: torch.Tensor) -> bool:
         return self._metric.is_temporally_coupled and tensor.ndim >= 3 and tensor.shape[-2] > 1
 
-    def _compute_work_metric(self, q_work: torch.Tensor, scale: torch.Tensor, coupled: bool) -> torch.Tensor:
-        if not coupled and self._metric.is_temporally_coupled:
-            return self._metric.compute_metric_matrix(q_work.unsqueeze(-2), scale)
-        return self._metric.compute_metric_matrix(q_work, scale)
-
-    def _restore_metric(
+    def restore(
         self,
         y: torch.Tensor,
         scale: torch.Tensor,
         lo: torch.Tensor,
         hi: torch.Tensor,
-        tol: float,
-        held: torch.Tensor | None,
-        max_iters: int,
+        tol: float = PROJECTION_TOL,
+        held: torch.Tensor | None = None,
+        max_iters: int = PROJECTION_ITERS,
         *,
-        fixed_g_mat: torch.Tensor | None = None,
-        fixed_g_chol: torch.Tensor | None = None,
+        fixed_factor: MetricFactor | None = None,
         initial_eval: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Restore ``y`` onto ``M`` by damped ``G``-minimum-norm Gauss-Newton steps, returning ``(y, h, J_tilde)``.
+
+        ``held`` coordinates and coordinates pushing against an active bound are held fixed so remaining coordinates
+        absorb ``h``. Steps longer than ``PROJECTION_MAX_STEP`` [rad] per configuration are shortened and scaled to the
+        first hit joint bound (``compute_box_step_limit``) to preserve linearized feasibility; stops when
+        ``||h||_inf < tol`` or at ``max_iters``.
+        """
         orig_shape = y.shape
         n = orig_shape[-1]
         coupled = self._uses_coupled_chunks(y)
@@ -93,14 +92,6 @@ class ManifoldRestorer:
         beps_d = bound_eps.expand(horizon, n).reshape(1, d_dim) if coupled else bound_eps
         held_d = None if held is None else held.reshape(b_rows, d_dim)
         eye_m = self._eye_matrix(m_eff, y.dtype, y.device)
-
-        g_const: torch.Tensor | None = None
-        chol_const: torch.Tensor | None = None
-        if fixed_g_mat is None and self._metric.is_constant:
-            g_const = self._compute_work_metric(y_work[:1], scale, coupled)
-            chol_const = factorize_spd_cholesky(g_const)
-        elif fixed_g_mat is not None and fixed_g_chol is None:
-            fixed_g_chol = factorize_spd_cholesky(fixed_g_mat)
 
         if initial_eval is None:
             h_val, j_phys = self._constraint_and_jacobian(y_work * scale)
@@ -121,15 +112,11 @@ class ManifoldRestorer:
             j_a_src = j_tilde[active]
             j_a = assemble_block_jacobian(j_a_src) if coupled else j_a_src
             n_act = len(y_a_raw)
-            if fixed_g_mat is not None:
-                g_a = fixed_g_mat[active]
-                g_chol_a = None if fixed_g_chol is None else fixed_g_chol[active]
-            elif g_const is not None and chol_const is not None:
-                g_a = g_const.expand(n_act, d_dim, d_dim)
-                g_chol_a = chol_const.expand(n_act, d_dim, d_dim)
-            else:
-                g_a = self._compute_work_metric(y_a_raw, scale, coupled)
-                g_chol_a = factorize_spd_cholesky(g_a)
+            factor_a = (
+                fixed_factor.select(active)
+                if fixed_factor is not None
+                else self._metric.evaluate_work_factor(y_a_raw, scale, coupled=coupled)
+            )
             j_a_blk = j_a_src if coupled else None
             blocked = held_d[active].clone() if held_d is not None else torch.zeros_like(y_a, dtype=torch.bool)
 
@@ -137,9 +124,7 @@ class ManifoldRestorer:
                 free = (~blk).to(dtype=y.dtype)
                 has_held = bool(blk.any())
                 j_free = j_a * free.unsqueeze(-2)
-                ginv_jt = solve_free_metric_system(
-                    g_a, free, j_free.transpose(-1, -2), g_chol=g_chol_a, has_held=has_held
-                )
+                ginv_jt = factor_a.solve_free(free, j_free.transpose(-1, -2), has_held=has_held)
                 if coupled:
                     assert j_a_blk is not None
                     j_free_blk = j_a_blk * free.view(-1, horizon, 1, n)
@@ -182,82 +167,4 @@ class ManifoldRestorer:
             y_work.view(orig_shape),
             h_val.view(*orig_shape[:-1], self.constraint_dim),
             j_tilde.view(*orig_shape[:-1], self.constraint_dim, n),
-        )
-
-    def restore(
-        self,
-        y: torch.Tensor,
-        scale: torch.Tensor,
-        lo: torch.Tensor,
-        hi: torch.Tensor,
-        tol: float = PROJECTION_TOL,
-        held: torch.Tensor | None = None,
-        max_iters: int = PROJECTION_ITERS,
-        *,
-        fixed_g_mat: torch.Tensor | None = None,
-        fixed_g_chol: torch.Tensor | None = None,
-        initial_eval: tuple[torch.Tensor, torch.Tensor] | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Restore ``y`` onto ``M`` by damped ``G``-minimum-norm Gauss-Newton steps, returning ``(y, h, J_tilde)``.
-
-        ``held`` coordinates and coordinates pushing against an active bound are held fixed so remaining coordinates
-        absorb ``h``. Steps longer than ``PROJECTION_MAX_STEP`` [rad] per configuration are shortened and scaled to the
-        first hit joint bound (``compute_box_step_limit``) to preserve linearized feasibility; stops when
-        ``||h||_inf < tol`` or at ``max_iters``.
-        """
-        if not self._metric.is_euclidean:
-            return self._restore_metric(
-                y,
-                scale,
-                lo,
-                hi,
-                tol,
-                held,
-                max_iters,
-                fixed_g_mat=fixed_g_mat,
-                fixed_g_chol=fixed_g_chol,
-                initial_eval=initial_eval,
-            )
-        orig_shape = y.shape
-        n = orig_shape[-1]
-        eye = self._eye_matrix(self.constraint_dim, y.dtype, y.device)
-        bound_eps = RESTORE_BOUND_EPS / scale
-        y_flat = y.reshape(-1, n).clone()
-        held_flat = None if held is None else held.reshape(-1, n)
-        if initial_eval is None:
-            h_flat, j_h = self._constraint_and_jacobian(y_flat * scale)
-            j_flat = j_h * scale
-        else:
-            h_flat = initial_eval[0].reshape(-1, self.constraint_dim).clone()
-            j_flat = initial_eval[1].reshape(-1, self.constraint_dim, n).clone()
-        for _ in range(max_iters):
-            active = h_flat.abs().amax(dim=-1) >= tol
-            if not bool(active.any()):
-                break
-            y_a, h_a, j_a = y_flat[active], h_flat[active], j_flat[active]
-            blocked = held_flat[active].clone() if held_flat is not None else torch.zeros_like(y_a, dtype=torch.bool)
-            j_work = j_a * (~blocked).to(dtype=y.dtype).unsqueeze(-2) if bool(blocked.any()) else j_a
-            gram = j_work @ j_work.transpose(-1, -2) + MANIFOLD_DAMPING * eye
-            step = -torch.einsum("...mn,...m->...n", j_work, solve_damped_gram(gram, h_a))
-            for _ in range(n):
-                outward = (~blocked) & (((y_a <= lo + bound_eps) & (step < 0)) | ((y_a >= hi - bound_eps) & (step > 0)))
-                if not bool(outward.any()):
-                    break
-                blocked = blocked | outward
-                j_free = j_a * (~blocked).to(dtype=y.dtype).unsqueeze(-2)
-                gram_free = j_free @ j_free.transpose(-1, -2) + MANIFOLD_DAMPING * eye
-                step_free = -torch.einsum("...mn,...m->...n", j_free, solve_damped_gram(gram_free, h_a))
-                step = torch.where(outward.any(dim=-1, keepdim=True), step_free, step)
-            length = torch.linalg.norm(step * scale, dim=-1, keepdim=True).clamp(min=PROJECTION_STEP_FLOOR)
-            step_capped = step * torch.clamp(PROJECTION_MAX_STEP / length, max=1.0)
-            alpha_box, _ = compute_box_step_limit(y_a, step_capped, lo, hi, max_alpha=1.0)
-            y_new = torch.clamp(y_a + alpha_box * step_capped, lo, hi)
-            h_new, j_h_new = self._constraint_and_jacobian(y_new * scale)
-            y_flat[active] = y_new
-            h_flat[active] = h_new
-            j_flat[active] = j_h_new * scale
-        return (
-            y_flat.view(orig_shape),
-            h_flat.view(*orig_shape[:-1], self.constraint_dim),
-            j_flat.view(*orig_shape[:-1], self.constraint_dim, n),
         )

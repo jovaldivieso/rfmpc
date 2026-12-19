@@ -88,13 +88,13 @@ class KineticGeodesicSmoother:
         self.n = int(simulator.n)
         self._buffer = float(clearance_buffer)
 
-        pin_model: pin.Model | None = getattr(simulator, "model", None)
-        if pin_model is not None:
-            self._model = pin_model.copy()
+        chain_spec = simulator.serial_chain_spec
+        if chain_spec is not None:
+            self._model: pin.Model | None = chain_spec.model.copy()
             self._model.gravity.linear[:] = 0.0
-            self._data = self._model.createData()
+            self._data: pin.Data | None = self._model.createData()
             self._armature = np.asarray(self._model.armature, dtype=float).reshape(self.n).copy()
-            self._tcp_id: int | None = getattr(simulator, "tcp_id", None)
+            self._tcp_id: int | None = chain_spec.tcp_id
             self._axis_indices = _parse_axis_map(self._model)
         else:
             self._model = None
@@ -103,12 +103,10 @@ class KineticGeodesicSmoother:
             self._tcp_id = None
             self._axis_indices = ()
 
-        kinematics = getattr(simulator, "kinematics", None)
-        sphere_specs = None if kinematics is None else getattr(kinematics, "sphere_specs", None)
-        if self._model is not None and sphere_specs:
-            self._sphere_parents: tuple[int, ...] = tuple(int(j) for j, _, _ in sphere_specs)
-            self._sphere_locals = np.stack([np.asarray(c, dtype=float) for _, c, _ in sphere_specs])
-            self._sphere_radii = np.array([float(r) for _, _, r in sphere_specs], dtype=float)
+        if chain_spec is not None and self._model is not None and chain_spec.sphere_specs:
+            self._sphere_parents: tuple[int, ...] = tuple(int(j) for j, _, _ in chain_spec.sphere_specs)
+            self._sphere_locals = np.stack([np.asarray(c, dtype=float) for _, c, _ in chain_spec.sphere_specs])
+            self._sphere_radii = np.array([float(r) for _, _, r in chain_spec.sphere_specs], dtype=float)
         else:
             self._sphere_parents = ()
             self._sphere_locals = np.zeros((0, 3), dtype=float)

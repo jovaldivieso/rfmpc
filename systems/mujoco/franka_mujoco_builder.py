@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -11,9 +12,7 @@ import pinocchio as pin
 
 from systems.franka.franka_model import FINGER_OPEN
 from systems.franka.franka_system import FrankaSystem
-from systems.manifolds.sink_surface import SINK_WALL_THICKNESS, SinkSurface
-from systems.manifolds.surface_model import SurfaceModel
-from systems.manifolds.upright_constraint import UprightConstraint
+from systems.manifolds.task_constraint import TaskConstraint
 
 MENAGERIE_DIR = Path(__file__).resolve().parents[2] / "third_party" / "mujoco_menagerie"
 FR3_XML_PATH = MENAGERIE_DIR / "franka_fr3" / "fr3.xml"
@@ -134,16 +133,36 @@ class FrankaMujocoBuilder:
         cls._add_environment_lights_and_floor(spec)
         if include_scene:
             cls._add_obstacles(spec, simulator.collision.obstacles)
-            if simulator.surface is not None and simulator.surface.has_body_clearance:
-                cls._add_surface(spec, simulator.surface)
-            if (
-                isinstance(simulator.surface, UprightConstraint)
-                and simulator.surface.tcp_axis_index == 0
-                and simulator.surface.axis[2] > 0.5
-            ):
-                cls._add_upright_tray_and_cup(spec)
+            if simulator.surface is not None:
+                if simulator.surface.has_body_clearance:
+                    cls._add_surface(spec, simulator.surface)
+                attachment = simulator.surface.mujoco_attachment
+                if attachment is not None:
+                    cls._add_attachment(spec, attachment)
         cls._add_goal_site(spec, simulator.goal)
         return spec.compile()
+
+    _SURFACE_BUILDERS: dict[str, Callable[[mujoco.MjSpec, dict[str, Any]], None]] = {}
+    _ATTACHMENT_BUILDERS: dict[str, Callable[[mujoco.MjSpec], None]] = {}
+
+    @classmethod
+    def register_surface_builder(
+        cls, surface_type: str, builder: Callable[[mujoco.MjSpec, dict[str, Any]], None]
+    ) -> None:
+        """Register a MuJoCo surface geometry builder for ``mesh_spec['type'] == surface_type``."""
+        cls._SURFACE_BUILDERS[surface_type] = builder
+
+    @classmethod
+    def register_attachment_builder(cls, attachment_key: str, builder: Callable[[mujoco.MjSpec], None]) -> None:
+        """Register a MuJoCo end-effector attachment builder for ``TaskConstraint.mujoco_attachment``."""
+        cls._ATTACHMENT_BUILDERS[attachment_key] = builder
+
+    @classmethod
+    def _add_attachment(cls, spec: mujoco.MjSpec, attachment_key: str) -> None:
+        builder = cls._ATTACHMENT_BUILDERS.get(attachment_key)
+        if builder is None:
+            raise ValueError(f"Unsupported MuJoCo attachment '{attachment_key}'.")
+        builder(spec)
 
     @classmethod
     def _attach_franka_hand(cls, spec: mujoco.MjSpec) -> None:
@@ -244,21 +263,16 @@ class FrankaMujocoBuilder:
             )
 
     @classmethod
-    def _add_surface(cls, spec: mujoco.MjSpec, surface: SurfaceModel) -> None:
+    def _add_surface(cls, spec: mujoco.MjSpec, surface: TaskConstraint) -> None:
         mesh_spec = surface.build_mesh_spec()
         stype = mesh_spec["type"]
-        if stype == "plane":
-            cls._add_plane_surface(spec, mesh_spec)
-        elif stype == "sphere":
-            cls._add_sphere_surface(spec, mesh_spec)
-        elif stype == "sink":
-            assert isinstance(surface, SinkSurface)
-            cls._add_sink_surface(spec, surface, mesh_spec)
-        else:
+        builder = cls._SURFACE_BUILDERS.get(stype)
+        if builder is None:
             raise ValueError(f"Unsupported surface type '{stype}' for MuJoCo scene construction.")
+        builder(spec, mesh_spec)
 
     @staticmethod
-    def _add_plane_surface(spec: mujoco.MjSpec, mesh_spec: dict[str, Any]) -> None:
+    def build_plane_surface(spec: mujoco.MjSpec, mesh_spec: dict[str, Any]) -> None:
         center = np.asarray(mesh_spec["center"], dtype=float)
         normal = np.asarray(mesh_spec["normal"], dtype=float)
         u = np.asarray(mesh_spec["u"], dtype=float)
@@ -279,7 +293,7 @@ class FrankaMujocoBuilder:
         )
 
     @staticmethod
-    def _add_sphere_surface(spec: mujoco.MjSpec, mesh_spec: dict[str, Any]) -> None:
+    def build_sphere_surface(spec: mujoco.MjSpec, mesh_spec: dict[str, Any]) -> None:
         center = np.asarray(mesh_spec["center"], dtype=float)
         radius = float(mesh_spec["radius"])
         spec.worldbody.add_geom(
@@ -293,7 +307,9 @@ class FrankaMujocoBuilder:
         )
 
     @staticmethod
-    def _add_sink_surface(spec: mujoco.MjSpec, surface: SinkSurface, mesh_spec: dict[str, Any]) -> None:
+    def build_sink_surface(spec: mujoco.MjSpec, mesh_spec: dict[str, Any]) -> None:
+        surface_point_and_normal = mesh_spec["surface_point_and_normal"]
+        wall_thickness = float(mesh_spec["wall_thickness"])
         # Visual bowl mesh (contype=0 so MuJoCo never convex-hulls the concave basin).
         thetas_v = np.linspace(0.0, 0.5 * np.pi, SINK_VISUAL_LAT)
         phis_v = np.linspace(0.0, 2.0 * np.pi, SINK_VISUAL_LON, endpoint=False)
@@ -301,7 +317,7 @@ class FrankaMujocoBuilder:
         dirs_v = np.stack(
             [np.sin(tt_v) * np.cos(pp_v), np.sin(tt_v) * np.sin(pp_v), -np.cos(tt_v)], axis=-1
         ).reshape(-1, 3)
-        verts, _ = surface.surface_point_and_normal(dirs_v)
+        verts, _ = surface_point_and_normal(dirs_v)
         faces: list[int] = []
         for i in range(SINK_VISUAL_LAT - 1):
             for j in range(SINK_VISUAL_LON):
@@ -331,7 +347,7 @@ class FrankaMujocoBuilder:
                 p0, p1 = float(phis[j]), float(phis[j + 1])
                 pm = 0.5 * (p0 + p1)
                 mid_dir = np.array([np.sin(tm) * np.cos(pm), np.sin(tm) * np.sin(pm), -np.cos(tm)], dtype=float)
-                p_mid, n_mid = surface.surface_point_and_normal(mid_dir)
+                p_mid, n_mid = surface_point_and_normal(mid_dir)
                 corner_dirs = np.array(
                     [
                         [np.sin(t0) * np.cos(p0), np.sin(t0) * np.sin(p0), -np.cos(t0)],
@@ -341,14 +357,14 @@ class FrankaMujocoBuilder:
                     ],
                     dtype=float,
                 )
-                corners, _ = surface.surface_point_and_normal(corner_dirs)
+                corners, _ = surface_point_and_normal(corner_dirs)
                 du_raw = np.array([np.cos(tm) * np.cos(pm), np.cos(tm) * np.sin(pm), np.sin(tm)], dtype=float)
                 u_dir = _normalize(du_raw - float(np.dot(du_raw, n_mid)) * n_mid, np.array([1.0, 0.0, 0.0]))
                 v_dir = _normalize(np.cross(n_mid, u_dir), np.array([0.0, 1.0, 0.0]))
                 offsets = corners - p_mid[None, :]
                 half_u = max(SINK_TILE_OVERLAP * float(np.abs(offsets @ u_dir).max()), 1e-3)
                 half_v = max(SINK_TILE_OVERLAP * float(np.abs(offsets @ v_dir).max()), 1e-3)
-                half_z = 0.5 * SINK_WALL_THICKNESS
+                half_z = 0.5 * wall_thickness
                 box_pos = p_mid - half_z * n_mid
                 quat = _rotation_to_wxyz_quat(np.column_stack([u_dir, v_dir, n_mid]))
                 spec.worldbody.add_geom(
@@ -372,9 +388,9 @@ class FrankaMujocoBuilder:
             size=[
                 SINK_FLOOR_RADIUS_FRACTION * float(radii[0]),
                 SINK_FLOOR_RADIUS_FRACTION * float(radii[1]),
-                0.5 * SINK_WALL_THICKNESS,
+                0.5 * wall_thickness,
             ],
-            pos=[float(center[0]), float(center[1]), float(center[2] - radii[2] - 0.5 * SINK_WALL_THICKNESS)],
+            pos=[float(center[0]), float(center[1]), float(center[2] - radii[2] - 0.5 * wall_thickness)],
             group=ROBOT_COLLISION_GROUP,
             contype=1,
             conaffinity=1,
@@ -382,7 +398,7 @@ class FrankaMujocoBuilder:
         )
 
     @staticmethod
-    def _add_upright_tray_and_cup(spec: mujoco.MjSpec) -> None:
+    def build_upright_tray_and_cup(spec: mujoco.MjSpec) -> None:
         hand = spec.body("fr3_hand")
         hand.add_geom(
             name=TRAY_GEOM_NAME,
@@ -425,3 +441,9 @@ class FrankaMujocoBuilder:
         site = spec.worldbody.add_site(name=GOAL_SITE_NAME, pos=goal_pos)
         site.size = [0.012, 0.012, 0.012]
         site.rgba = [0.15, 0.90, 0.25, 0.85]
+
+
+FrankaMujocoBuilder.register_surface_builder("plane", FrankaMujocoBuilder.build_plane_surface)
+FrankaMujocoBuilder.register_surface_builder("sphere", FrankaMujocoBuilder.build_sphere_surface)
+FrankaMujocoBuilder.register_surface_builder("sink", FrankaMujocoBuilder.build_sink_surface)
+FrankaMujocoBuilder.register_attachment_builder("upright_cup", FrankaMujocoBuilder.build_upright_tray_and_cup)

@@ -20,6 +20,7 @@ from systems.franka.franka_system import FrankaSystem
 
 CORE_PACKAGES = ("systems", "planning", "learning")
 ALL_SOURCE_DIRS = ("systems", "planning", "learning", "scripts")
+MAX_SOURCE_FILE_LINES = 500
 ALLOWED_PRIVATE_ATTR_EXPRESSIONS = {
     ("systems/franka/franka_model.py", "substitution_args._eval_find"),
 }
@@ -162,6 +163,14 @@ class ArchitectureContractsTests(unittest.TestCase):
                 self.assertNotIn("policy_factory", node.module)
             elif isinstance(node, ast.Import):
                 self.assertFalse(any("policy_factory" in alias.name for alias in node.names))
+
+    def test_no_source_file_exceeds_500_lines(self) -> None:
+        violations: list[str] = []
+        for path in _iter_python_files(self.root, ALL_SOURCE_DIRS):
+            line_count = len(path.read_text().splitlines())
+            if line_count > MAX_SOURCE_FILE_LINES:
+                violations.append(f"{path.relative_to(self.root).as_posix()}: {line_count} lines (> {MAX_SOURCE_FILE_LINES})")
+        self.assertEqual(violations, [], "\n".join(violations))
 
 
 class FrankaCollisionContactContractTests(unittest.TestCase):

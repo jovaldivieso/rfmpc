@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from planning.projector.acados_kinematic_graph import SLACK_TOLERANCE, AcadosKinematicGraph
+from planning.projector.refinement_criterion import RefinementCriterion
 from planning.projector.surface_constraints import (
     TILT_CONSTRAINT_SCALE,
     linearize_surface_body_constraints,
@@ -54,11 +55,14 @@ class SurfaceAcadosKinematicGraph(AcadosKinematicGraph):
         horizon: int,
         cost: TrackingCost,
         with_obstacles: bool = True,
+        refinement_criterion: RefinementCriterion | None = None,
     ) -> None:
         if simulator.surface is None:
             raise ValueError("SurfaceAcadosKinematicGraph requires a system with an attached 'surface' model.")
         self._q_lin: np.ndarray | None = None
-        super().__init__(simulator, horizon, cost, with_obstacles=with_obstacles)
+        super().__init__(
+            simulator, horizon, cost, with_obstacles=with_obstacles, refinement_criterion=refinement_criterion
+        )
 
     def _extra_row_layout(self, with_obstacles: bool) -> tuple[int, np.ndarray]:
         if not with_obstacles:

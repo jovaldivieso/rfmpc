@@ -6,8 +6,7 @@ from typing import Any
 
 import torch
 
-from learning.manifolds.euclidean_metric import EuclideanMetric
-from learning.manifolds.linearized_box_projector import project_on_linearization_euclidean
+from learning.manifolds.linearized_box_projector import project_on_linearization
 from learning.manifolds.manifold_restorer import (
     BoundsFn,
     ConstraintEvalFn,
@@ -22,13 +21,12 @@ from learning.manifolds.manifold_restorer import (
     ManifoldRestorer,
 )
 from learning.manifolds.manifold_tangent_projector import ManifoldTangentProjector
-from learning.manifolds.metric_closest_point_projector import MetricClosestPointProjector
 from learning.manifolds.riemannian_lbfgs_memory import RiemannianLbfgsMemory
-from learning.manifolds.trajectory_metric import TrajectoryMetric
+from learning.manifolds.trajectory_metric import IDENTITY_METRIC_FACTOR, MetricFactor, TrajectoryMetric
 
 
 class ClosestPointProjector:
-    """Closest-point projection ``pi^G(x) = argmin ||y - x||_G  s.t.  h(y) = 0, lower <= y <= upper`` (Chen & Lipman, Eq. 27)."""
+    """Euclidean closest-point projection ``pi(x) = argmin ||y - x||  s.t.  h(y) = 0, lower <= y <= upper`` (Chen & Lipman, Eq. 27)."""
 
     def __init__(
         self,
@@ -36,32 +34,15 @@ class ClosestPointProjector:
         tangent_projector: ManifoldTangentProjector,
         bounds_fn: BoundsFn,
         constraint_dim: int,
-        metric: TrajectoryMetric | None = None,
-        restorer: ManifoldRestorer | None = None,
-        metric_projector: MetricClosestPointProjector | None = None,
+        metric: TrajectoryMetric,
+        restorer: ManifoldRestorer,
     ) -> None:
         self._constraint_and_jacobian = constraint_and_jacobian
         self._tangent_projector = tangent_projector
         self._bounds = bounds_fn
         self.constraint_dim = int(constraint_dim)
-        self._metric: TrajectoryMetric = EuclideanMetric() if metric is None else metric
-        self.restorer = (
-            restorer
-            if restorer is not None
-            else ManifoldRestorer(constraint_and_jacobian, self.constraint_dim, metric=self._metric)
-        )
-        self.metric_projector = (
-            metric_projector
-            if metric_projector is not None
-            else MetricClosestPointProjector(
-                constraint_and_jacobian,
-                tangent_projector,
-                bounds_fn,
-                self.constraint_dim,
-                self._metric,
-                self.restorer,
-            )
-        )
+        self._metric = metric
+        self.restorer = restorer
 
     def cache_metadata(self) -> dict[str, Any]:
         return {
@@ -81,8 +62,7 @@ class ClosestPointProjector:
         held: torch.Tensor | None = None,
         max_iters: int = PROJECTION_ITERS,
         *,
-        fixed_g_mat: torch.Tensor | None = None,
-        fixed_g_chol: torch.Tensor | None = None,
+        fixed_factor: MetricFactor | None = None,
         initial_eval: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Delegate Gauss-Newton feasibility restoration to ``self.restorer``."""
@@ -94,24 +74,20 @@ class ClosestPointProjector:
             tol=tol,
             held=held,
             max_iters=max_iters,
-            fixed_g_mat=fixed_g_mat,
-            fixed_g_chol=fixed_g_chol,
+            fixed_factor=fixed_factor,
             initial_eval=initial_eval,
         )
 
     def project_closest_point(
         self, x: torch.Tensor, scale: torch.Tensor, tol: float = PROJECTION_TOL
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Closest point ``pi^G(x) = argmin ||y - x||_G  s.t.  h(y) = 0, lower <= y <= upper`` per configuration (or
-        coupled trajectory chunk), in normalized metric ``G`` (Chen & Lipman, 2023, Eq. 27), and the normalized
-        constraint Jacobian there; float64 inputs of shape ``(..., n)``.
+        """Closest point ``pi(x) = argmin ||y - x||  s.t.  h(y) = 0, lower <= y <= upper`` per configuration
+        (Chen & Lipman, 2023, Eq. 27), and the normalized constraint Jacobian there; float64 inputs ``(..., n)``.
 
-        Algorithm: feasible ``G``-restoration onto ``M`` followed by active-set Riemannian BFGS/L-BFGS in the
-        free-joint tangent space. Each iterate computes ``g = P^G_free(y - x)`` (updating active bounds via KKT
-        multipliers), falls back to linearization when a free step crosses a joint limit, and backtracks with
-        strict-descent Armijo restoration until ``tol``, ``PROJECTION_DESCENT_EPS``, or ``PROJECTION_ITERS``."""
-        if not self._metric.is_euclidean:
-            return self.metric_projector.project_closest_point(x, scale, tol)
+        Algorithm: feasible restoration onto ``M`` followed by active-set Riemannian BFGS in the free-joint tangent
+        space. Each iterate computes ``g = P_free(y - x)`` (updating active bounds via KKT multipliers), falls back
+        to linearization when a free step crosses a joint limit, and backtracks with strict-descent Armijo
+        restoration until ``tol``, ``PROJECTION_DESCENT_EPS``, or ``PROJECTION_ITERS``."""
         orig_shape = x.shape
         n = orig_shape[-1]
         restore_tol = max(tol * PROJECTION_RESTORE_TOL_RATIO, PROJECTION_RESTORE_TOL_FLOOR)
@@ -195,15 +171,15 @@ class ClosestPointProjector:
                 cr_local = crosses.nonzero(as_tuple=False).squeeze(-1)
                 cr_idx = idx[cr_local]
                 target_c = torch.einsum("...mn,...n->...m", j_a[cr_local], y_a[cr_local]) - h_a[cr_local]
-                y_lin, lo_c, hi_c = project_on_linearization_euclidean(
+                y_lin, lo_c, hi_c = project_on_linearization(
                     x_a[cr_local],
                     j_a[cr_local],
                     target_c,
+                    IDENTITY_METRIC_FACTOR,
                     lo,
                     hi,
                     at_lower[cr_idx],
                     at_upper[cr_idx],
-                    self.constraint_dim,
                 )
                 at_lower[cr_idx], at_upper[cr_idx] = lo_c, hi_c
                 qp_step = y_lin - y_a[cr_local]

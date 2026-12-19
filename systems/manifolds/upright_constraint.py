@@ -104,11 +104,6 @@ class UprightConstraint(TaskConstraint):
         return 2
 
     @property
-    def tcp_axis(self) -> str:
-        """Name of the constrained TCP frame axis (``'x'``, ``'y'``, or ``'z'``)."""
-        return self._tcp_axis
-
-    @property
     def tcp_axis_index(self) -> int:
         return self._tcp_axis_index
 
@@ -119,11 +114,6 @@ class UprightConstraint(TaskConstraint):
     @property
     def max_tilt_angle(self) -> float:
         return self._max_tilt_angle
-
-    @property
-    def axis(self) -> np.ndarray:
-        """Target world unit vector aligned with the selected TCP frame axis."""
-        return self._axis.copy()
 
     @classmethod
     def config_keys(cls) -> set[str]:
@@ -264,6 +254,12 @@ class UprightConstraint(TaskConstraint):
             return position, np.column_stack([self._axis, y_tcp, z_tcp])
         x_tcp = np.cross(self._axis, z_tcp)
         return position, np.column_stack([x_tcp, self._axis, z_tcp])
+
+    @property
+    def mujoco_attachment(self) -> str | None:
+        if self._tcp_axis_index == 0 and self._axis[2] > 0.5:
+            return "upright_cup"
+        return None
 
     def build_mesh_spec(self) -> dict[str, Any]:
         return {"type": "upright", "tcp_axis": self._tcp_axis, "axis": self._axis.copy()}

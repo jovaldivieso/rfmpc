@@ -13,11 +13,6 @@ class PolicyVariant:
     use_safety_filter: bool
     use_surface_projector: bool = False
     use_obstacle_manifold: bool = False
-    use_dynamics_only_projector: bool = False
-
-    def __post_init__(self) -> None:
-        if self.use_surface_projector and self.use_dynamics_only_projector:
-            raise ValueError("'use_surface_projector' and 'use_dynamics_only_projector' cannot both be True.")
 
 
 POLICY_VARIANTS: dict[str, PolicyVariant] = {
@@ -28,7 +23,6 @@ POLICY_VARIANTS: dict[str, PolicyVariant] = {
         use_manifold=True,
         use_safety_filter=True,
         use_obstacle_manifold=True,
-        use_dynamics_only_projector=True,
     ),
 }
 

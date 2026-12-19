@@ -12,6 +12,7 @@ start sampling; a concrete system supplies its goal space, its bounding spheres,
 from __future__ import annotations
 
 from abc import abstractmethod
+from dataclasses import dataclass
 from typing import Any, Mapping
 
 import numpy as np
@@ -23,7 +24,15 @@ from systems.manifolds.task_constraint import TaskConstraint
 from systems.system_simulator import SystemSimulator
 
 SAMPLING_ATTEMPTS = 256
-JACOBIAN_DAMPING = 1e-3  # of the damped pseudo-inverse of the task Jacobian (``compute_goal_step``)
+
+
+@dataclass(frozen=True)
+class SerialChainSpec:
+    """Rigid-body serial-chain model metadata exposed by articulated systems."""
+
+    model: Any
+    tcp_id: int
+    sphere_specs: tuple[tuple[int, np.ndarray, float], ...]
 
 
 class TripleIntegratorBase(SystemSimulator):
@@ -120,6 +129,11 @@ class TripleIntegratorBase(SystemSimulator):
         return self._path_upper
 
     @property
+    def serial_chain_spec(self) -> SerialChainSpec | None:
+        """Serial-chain Pinocchio model and bounding spheres, or ``None`` for non-articulated systems."""
+        return None
+
+    @property
     def position_scale(self) -> np.ndarray:
         """Half the range of every coordinate's path box: the scale the positions of a policy's chunk are normalized by."""
         return (self._path_upper - self._path_lower) / 2.0
@@ -207,24 +221,6 @@ class TripleIntegratorBase(SystemSimulator):
         return [self.goal_configuration(goal, q_reference)]
 
     @abstractmethod
-    def compute_goal_task_error(self, q: np.ndarray, goal: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
-        """What moves the configuration ``q`` toward ``goal``: the task-space error ``e`` (m,) (the position error, then
-        the orientation error where there is one), the Jacobian ``J`` (m, n) of the error with ``e(q + dq) = e(q) - J dq``
-        to first order, and the distance of the configuration to the goal position."""
-
-    def compute_goal_task_errors_along(
-        self, q_trajectory: np.ndarray, goal: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Batched ``compute_goal_task_error`` along ``q_trajectory (H, n)``: ``(errors (H, m), jacobians (H, m, n), distances (H,))``."""
-        q_arr = np.asarray(q_trajectory, dtype=float)
-        if len(q_arr) == 0:
-            raise ValueError("'q_trajectory' must contain at least one configuration.")
-        errors, jacobians, distances = (
-            np.array(values) for values in zip(*(self.compute_goal_task_error(q, goal) for q in q_arr))
-        )
-        return errors, jacobians, distances
-
-    @abstractmethod
     def tcp_position(self, q: np.ndarray) -> np.ndarray:
         """The 3-D position the viewers draw for the configuration ``q``."""
 
@@ -275,16 +271,6 @@ class TripleIntegratorBase(SystemSimulator):
         """In the goal set: the position within ``pos_tol`` of the goal position and the orientation within ``rot_tol`` of the
         goal orientation (``goal_ratio`` below 1), whatever the configuration and the velocity."""
         return self.goal_ratio(state) < 1.0
-
-    @staticmethod
-    def compute_goal_step(errors: np.ndarray, jacobians: np.ndarray) -> np.ndarray:
-        """The damped Gauss-Newton step dq = (J^T J + a I)^-1 J^T e of the task errors ``e`` (..., m) with the Jacobians
-        ``J`` (..., m, n) of ``compute_goal_task_error``: the move of the joints that closes the pose error to first order,
-        with no part in the nullspace of the pose."""
-        jacobians = np.asarray(jacobians, dtype=float)
-        transposed = np.swapaxes(jacobians, -1, -2)
-        damped = transposed @ jacobians + JACOBIAN_DAMPING * np.eye(jacobians.shape[-1])
-        return np.linalg.solve(damped, transposed @ np.asarray(errors, dtype=float)[..., None])[..., 0]
 
     def is_done(self, state: np.ndarray) -> bool:
         """At the goal pose (``at_goal_pose``) and at rest (every velocity within ``vel_tol``)."""

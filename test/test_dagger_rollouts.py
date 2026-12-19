@@ -18,7 +18,7 @@ from learning.data_utils import build_dataset_features
 from learning.dagger.collection import collect_dagger_rollouts
 from learning.dagger.episode_starts import _setup_episode_start
 from learning.dagger.evaluation import evaluate_policy_rollouts
-from learning.dagger.policy_action import apply_execution_noise, build_policy_actions, make_policy_action_fn
+from learning.dagger.policy_action import apply_execution_noise, build_policy_action_chunk, make_policy_action_chunk_fn
 from learning.dagger.rollout_evaluator import rollout_policy_with_action_fn
 from learning.dagger.rollout_pool import RolloutWorkerSpec
 from learning.flow.flow_policy import FlowPolicy
@@ -1048,39 +1048,39 @@ class _StubPolicy:
         return self.output
 
 
-class BuildPolicyActionsTests(unittest.TestCase):
-    """build_policy_actions queries the policy once, on a batch of one built from simulator.policy_observation, and hands
-    back the first ``execution_horizon`` rows of the predicted action chunk.
+class BuildPolicyActionChunkTests(unittest.TestCase):
+    """build_policy_action_chunk queries the policy once, on a batch of one built from simulator.policy_observation, and hands
+    back the full predicted action chunk ``(horizon, nu)``.
     """
 
     HISTORY = np.array([0.1, 0.3, 0.5])
 
-    def test_returns_the_first_execution_horizon_actions_of_the_chunk(self) -> None:
+    def test_returns_the_full_action_chunk(self) -> None:
         simulator = _FakeSimulator(collision_threshold=10.0, goal_threshold=1.0)
         chunk = torch.tensor([[[0.5, 0.25], [3.0, 4.0], [5.0, 6.0]]])  # (batch, horizon, nu)
 
-        actions = build_policy_actions(
+        actions = build_policy_action_chunk(
             simulator, _StubPolicy(chunk, execution_horizon=2), np.array([0.5]), self.HISTORY, torch.device("cpu")
         )
 
-        self.assertEqual(actions.shape, (2, 2))
-        np.testing.assert_allclose(actions, [[0.5, 0.25], [3.0, 4.0]])
+        self.assertEqual(actions.shape, (3, 2))
+        np.testing.assert_allclose(actions, [[0.5, 0.25], [3.0, 4.0], [5.0, 6.0]])
 
-    def test_an_execution_horizon_of_one_returns_a_single_row(self) -> None:
+    def test_an_execution_horizon_of_one_returns_the_full_chunk(self) -> None:
         simulator = _FakeSimulator(collision_threshold=10.0, goal_threshold=1.0)
 
-        actions = build_policy_actions(
+        actions = build_policy_action_chunk(
             simulator, _StubPolicy(torch.ones(1, 3, 2)), np.array([0.5]), self.HISTORY, torch.device("cpu")
         )
 
-        self.assertEqual(actions.shape, (1, 2))
+        self.assertEqual(actions.shape, (3, 2))
 
     def test_policy_input_is_a_batch_of_one_with_exactly_the_three_observation_keys(self) -> None:
         simulator = _FakeSimulator(collision_threshold=10.0, goal_threshold=1.0)
         simulator.set_goal(np.array([0.25]))
         policy = _StubPolicy(torch.zeros(1, 3, 2))
 
-        build_policy_actions(simulator, policy, np.array([0.5]), self.HISTORY, torch.device("cpu"))
+        build_policy_action_chunk(simulator, policy, np.array([0.5]), self.HISTORY, torch.device("cpu"))
 
         assert policy.received is not None
         self.assertEqual(
@@ -1102,7 +1102,7 @@ class BuildPolicyActionsTests(unittest.TestCase):
         for output in (torch.zeros(2), torch.zeros(1, 2), torch.zeros(1, 2, 3, 4), torch.zeros(1, 0, 2)):
             with self.subTest(shape=tuple(output.shape)):
                 with self.assertRaises(ValueError):
-                    build_policy_actions(
+                    build_policy_action_chunk(
                         simulator, _StubPolicy(output), np.array([0.5]), self.HISTORY, torch.device("cpu")
                     )
 
@@ -1110,17 +1110,17 @@ class BuildPolicyActionsTests(unittest.TestCase):
         simulator = _FakeSimulator(collision_threshold=10.0, goal_threshold=1.0)
 
         with self.assertRaises(ValueError):
-            build_policy_actions(
+            build_policy_action_chunk(
                 simulator, _StubPolicy(torch.zeros(1, 2, 2), execution_horizon=3), np.array([0.5]), self.HISTORY, torch.device("cpu")
             )
 
-    def test_the_policy_action_function_is_the_same_query_on_the_cpu(self) -> None:
+    def test_the_policy_action_chunk_function_is_the_same_query_on_the_cpu(self) -> None:
         simulator = _FakeSimulator(collision_threshold=10.0, goal_threshold=1.0)
         chunk = torch.tensor([[[0.5], [1.5], [2.5]]])
 
-        actions = make_policy_action_fn(simulator, _StubPolicy(chunk, execution_horizon=2))(np.array([0.5]), self.HISTORY)
+        actions = make_policy_action_chunk_fn(simulator, _StubPolicy(chunk, execution_horizon=2))(np.array([0.5]), self.HISTORY)
 
-        np.testing.assert_allclose(actions, [[0.5], [1.5]])
+        np.testing.assert_allclose(actions, [[0.5], [1.5], [2.5]])
 
 
 class DefaultFrameBuilderTests(unittest.TestCase):
@@ -1262,7 +1262,7 @@ class RolloutsWithTheArmTests(unittest.TestCase):
             # the expert's step tracks the first row of its plan
             np.testing.assert_allclose(plan[0], writer.frames[step + 1]["observation.state"][:n], atol=0.05)
 
-    def test_evaluate_policy_rollouts_queries_the_policy_through_build_policy_actions(self) -> None:
+    def test_evaluate_policy_rollouts_queries_the_policy_through_build_policy_action_chunk(self) -> None:
         simulator = self.simulator
         policy = PolicyFactory.create(
             PolicySpec(
@@ -1284,7 +1284,7 @@ class RolloutsWithTheArmTests(unittest.TestCase):
 
         def action_fn(observation: np.ndarray, history: np.ndarray) -> np.ndarray:
             histories.append(history)
-            action = build_policy_actions(simulator, policy, observation, history, torch.device("cpu"))
+            action = build_policy_action_chunk(simulator, policy, observation, history, torch.device("cpu"))[: policy.execution_horizon]
             actions.append(action)
             return action
 
@@ -1381,7 +1381,7 @@ class RolloutsWithTheArmTests(unittest.TestCase):
         )
         policy = PolicyFactory.create(policy_spec, self.simulator, self.config)
         policy.network.eval()
-        action_fn = make_policy_action_fn(self.simulator, policy)
+        action_fn = make_policy_action_chunk_fn(self.simulator, policy)
         worker_spec = RolloutWorkerSpec(
             config=self.config,
             policy_spec=policy_spec,
@@ -1468,7 +1468,7 @@ class RolloutsWithTheArmTests(unittest.TestCase):
         self.simulator.set_goal(self.goal)
 
         def _fake_step_action(obs: np.ndarray, hist: np.ndarray) -> np.ndarray:
-            return build_policy_actions(self.simulator, policy, obs, hist, torch.device("cpu"))
+            return build_policy_action_chunk(self.simulator, policy, obs, hist, torch.device("cpu"))
 
         guess_before_query: list[bool] = []
         after_expert_count = 0
@@ -1515,6 +1515,234 @@ class RolloutsWithTheArmTests(unittest.TestCase):
         self.assertGreater(consecutive_policy_count, 0)
         self.assertEqual(metrics.policy_solve_fallbacks, 0)
         self.assertTrue(any(guess_before_query))
+
+
+class MujocoEvaluationPlantTests(unittest.TestCase):
+    """DAgger Franka evaluation runs in 1 kHz MuJoCo, ignoring virtual collides and failing on contact/cup_drop."""
+
+    def _franka_sim(self, **overrides):
+        from planning.config import validate_system_config
+
+        cfg = {**pinned_config(), **overrides}
+        return FrankaSystem(validate_system_config(cfg))
+
+    def test_mujoco_eval_ignores_virtual_collides_when_physical_contact_is_zero(self) -> None:
+        sim = self._franka_sim()
+        state0 = rest_state(sim)
+        zero_chunk = np.zeros((4, sim.nu), dtype=float)
+        with mock.patch.object(sim, "collides", return_value=True):
+            metrics = evaluate_policy_rollouts(
+                simulator=sim,
+                num_episodes=1,
+                num_steps=2,
+                seed_start=0,
+                action_fn=lambda obs, hist: zero_chunk,
+                history_length=HISTORY_LENGTH,
+                initial_states=[state0.tolist()],
+                goal_states=[pose_goal(sim, state0[: sim.n] + 0.25).tolist()],
+                execution_horizon=1,
+            )
+        assert metrics is not None and metrics.physics is not None
+        self.assertEqual(metrics.collision_failures, 0)
+        self.assertEqual(metrics.physics.physical_collision_episodes, 0)
+        self.assertEqual(metrics.timeout_failures, 1)
+
+    def test_mujoco_eval_terminates_on_physical_obstacle_contact(self) -> None:
+        base_sim = self._franka_sim()
+        state0 = rest_state(base_sim)
+        tcp = base_sim.tcp_position(state0[: base_sim.n]).tolist()
+        obs_sim = self._franka_sim(obstacles=[{"position": tcp, "radius": 0.15}])
+        zero_chunk = np.zeros((4, obs_sim.nu), dtype=float)
+        metrics = evaluate_policy_rollouts(
+            simulator=obs_sim,
+            num_episodes=1,
+            num_steps=3,
+            seed_start=0,
+            action_fn=lambda obs, hist: zero_chunk,
+            history_length=HISTORY_LENGTH,
+            initial_states=[state0.tolist()],
+            goal_states=[pose_goal(obs_sim, state0[: obs_sim.n] + 0.25).tolist()],
+            execution_horizon=1,
+        )
+        assert metrics is not None and metrics.physics is not None
+        self.assertEqual(metrics.collision_failures, 1)
+        self.assertEqual(metrics.physics.physical_collision_episodes, 1)
+        self.assertEqual(metrics.success_rate, 0.0)
+
+    def test_mujoco_eval_records_cup_drop_failure_even_at_goal(self) -> None:
+        from systems.mujoco.mujoco_pd_simulator import PhysicsStepTelemetry
+        from learning.dagger.evaluation_plant import MujocoEvaluationPlant
+        from learning.dagger.rollout_evaluator import rollout_policy_with_action_fn
+
+        sim = self._franka_sim()
+        state0 = rest_state(sim)
+        goal = pose_goal(sim, state0[: sim.n])
+        sim.reset(state0)
+        sim.set_goal(goal)
+        fake_mj = mock.Mock()
+        fake_mj.has_cup = True
+        fake_mj.reset.return_value = state0.copy()
+        fake_mj.step_control_period.return_value = (
+            state0.copy(),
+            PhysicsStepTelemetry(
+                rms_joint_tracking_error_rad=0.001,
+                max_joint_tracking_error_rad=0.002,
+                peak_torque_utilization=0.3,
+                peak_torque_rate_utilization=0.5,
+                obstacle_contact_substeps=0,
+                surface_contact_substeps=0,
+                max_obstacle_force_n=0.0,
+                max_surface_force_n=0.0,
+                has_cup=True,
+                max_cup_tilt_deg=45.0,
+                max_cup_slip_m=0.08,
+                cup_dropped=True,
+            ),
+        )
+        plant = MujocoEvaluationPlant(sim, physics_sim=fake_mj)
+        outcome = rollout_policy_with_action_fn(
+            sim,
+            state0 + np.concatenate([np.full(sim.n, 0.5), np.zeros(2 * sim.n)]),
+            num_steps=3,
+            action_fn=lambda obs, hist: np.zeros((2, sim.nu), dtype=float),
+            history_length=HISTORY_LENGTH,
+            plant=plant,
+            execution_horizon=1,
+        )
+        self.assertEqual(outcome, (False, 1, "cup_drop"))
+        phys = plant.episode_physics()
+        self.assertTrue(phys.has_cup and phys.cup_dropped)
+
+    def test_mujoco_eval_parallel_workers_populate_physics_matching_serial(self) -> None:
+        cfg = pinned_config()
+        sim = FrankaSystem(cfg)
+        state0 = rest_state(sim)
+        goal = pose_goal(sim, state0[: sim.n] + 0.15)
+        policy_spec = PolicySpec(
+            policy_type="flow",
+            position_dim=sim.n,
+            cond_dim=sim.environment_dim + HISTORY_LENGTH * sim.n,
+            history_length=HISTORY_LENGTH,
+            execution_horizon=EXECUTION_HORIZON,
+            prediction_horizon=4,
+            position_scale=tuple(sim.position_scale.tolist()),
+            policy_params={"unet_dim": 8, "unet_dim_mults": (1, 2), "num_inference_steps": 2},
+        )
+        policy = PolicyFactory.create(policy_spec, sim, cfg)
+        policy.network.eval()
+        state_dict = {k: v.detach().cpu().numpy() for k, v in policy.network.state_dict().items()}
+        worker_spec = RolloutWorkerSpec(
+            config=cfg, policy_spec=policy_spec, policy_state_dict=state_dict, need_expert=False
+        )
+        results = []
+        for num_workers in (1, 2):
+            with contextlib.redirect_stdout(io.StringIO()):
+                results.append(
+                    evaluate_policy_rollouts(
+                        simulator=sim,
+                        num_episodes=2,
+                        num_steps=2,
+                        seed_start=0,
+                        history_length=HISTORY_LENGTH,
+                        initial_states=[state0.tolist(), state0.tolist()],
+                        goal_states=[goal.tolist(), goal.tolist()],
+                        num_workers=num_workers,
+                        worker_spec=worker_spec,
+                        execution_horizon=EXECUTION_HORIZON,
+                        policy=policy,
+                    )
+                )
+        m1, m2 = results
+        assert m1 is not None and m2 is not None and m1.physics is not None and m2.physics is not None
+        self.assertEqual(m1.success_rate, m2.success_rate)
+        self.assertEqual(m1.collision_failures, m2.collision_failures)
+        self.assertEqual(m1.cup_drop_failures, m2.cup_drop_failures)
+        self.assertEqual(m1.physics.physical_collision_episodes, m2.physics.physical_collision_episodes)
+        self.assertAlmostEqual(
+            m1.physics.mean_rms_tracking_error_rad, m2.physics.mean_rms_tracking_error_rad, places=5
+        )
+
+    def test_single_process_evaluate_policy_rollouts_forwards_planned_state(self) -> None:
+        from learning.dagger.evaluation_plant import MujocoEvaluationPlant
+        from systems.mujoco.mujoco_pd_simulator import PhysicsStepTelemetry
+
+        sim = self._franka_sim()
+        state0 = rest_state(sim)
+        goal = pose_goal(sim, state0[: sim.n] + 0.15)
+        action_chunk = np.zeros((4, sim.nu), dtype=float)
+        action_chunk[0, 0] = 0.5
+        measured1 = state0.copy()
+        measured1[0] += 0.005  # within PLANNED_STATE_RESEED_TOL (0.02 rad), differs from planned state
+        fake_mj = mock.Mock()
+        fake_mj.has_cup = False
+        fake_mj.reset.return_value = state0.copy()
+        fake_mj.step_control_period.return_value = (
+            measured1.copy(),
+            PhysicsStepTelemetry(0.0, 0.0, 0.0, 0.0, 0, 0, 0.0, 0.0),
+        )
+        plant = MujocoEvaluationPlant(sim, physics_sim=fake_mj)
+
+        seen_states: list[np.ndarray] = []
+
+        class RecordingPolicy:
+            execution_horizon = 1
+
+            def reset(self) -> None:
+                pass
+
+            def select_action(self, obs_batch: dict[str, torch.Tensor]) -> torch.Tensor:
+                seen_states.append(obs_batch["observation.state"][0].detach().cpu().numpy().copy())
+                return torch.from_numpy(action_chunk).float().unsqueeze(0)
+
+        evaluate_policy_rollouts(
+            simulator=sim,
+            num_episodes=1,
+            num_steps=2,
+            seed_start=0,
+            history_length=HISTORY_LENGTH,
+            initial_states=[state0.tolist()],
+            goal_states=[goal.tolist()],
+            num_workers=1,
+            plant=plant,
+            policy=RecordingPolicy(),
+        )
+        expected_planned1 = sim.step(state0, action_chunk[0])
+        self.assertEqual(len(seen_states), 2)
+        np.testing.assert_allclose(seen_states[0], state0, atol=1e-6)
+        np.testing.assert_allclose(seen_states[1], expected_planned1, atol=1e-6)
+        self.assertGreater(float(np.max(np.abs(seen_states[1] - measured1))), 1e-3)
+
+    def test_mujoco_eval_plant_advances_planned_state_and_reseeds_on_large_tracking_error(self) -> None:
+        from learning.dagger.evaluation_plant import PLANNED_STATE_RESEED_TOL, MujocoEvaluationPlant
+        from systems.mujoco.mujoco_pd_simulator import PhysicsStepTelemetry
+
+        sim = self._franka_sim()
+        state0 = rest_state(sim)
+        action_chunk = np.zeros((4, sim.nu), dtype=float)
+        action_chunk[0, 0] = 0.5
+
+        plant = MujocoEvaluationPlant(sim)
+        measured0 = plant.reset(state0)
+        np.testing.assert_allclose(plant.current_planner_state(), measured0)
+        expected_planned = sim.step(measured0, action_chunk[0])
+        measured1, failure = plant.step(measured0, action_chunk)
+        self.assertIsNone(failure)
+        np.testing.assert_allclose(plant.current_planner_state(), expected_planned, atol=1e-10)
+        self.assertGreater(float(np.max(np.abs(measured1[: sim.n] - expected_planned[: sim.n]))), 0.0)
+
+        drifted = expected_planned.copy()
+        drifted[0] += PLANNED_STATE_RESEED_TOL + 0.01
+        fake_mj = mock.Mock()
+        fake_mj.has_cup = False
+        fake_mj.reset.return_value = state0.copy()
+        fake_mj.step_control_period.return_value = (
+            drifted,
+            PhysicsStepTelemetry(0.0, 0.0, 0.0, 0.0, 0, 0, 0.0, 0.0),
+        )
+        reseed_plant = MujocoEvaluationPlant(sim, physics_sim=fake_mj)
+        reseed_plant.reset(state0)
+        next_meas, _ = reseed_plant.step(state0, action_chunk)
+        np.testing.assert_allclose(reseed_plant.current_planner_state(), next_meas)
 
 
 if __name__ == "__main__":

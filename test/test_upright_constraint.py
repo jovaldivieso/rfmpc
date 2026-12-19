@@ -20,8 +20,8 @@ from planning.planner_factory import PlannerFactory
 from planning.planners.constrained_ompl_path_generator import ConstrainedOmplPathGenerator
 from planning.planners.expert_config import ExpertConfig
 from planning.planners.kinetic_geodesic_smoother import KineticGeodesicSmoother
-from planning.projector.dynamics_trajectory_projector import DynamicsTrajectoryProjector
 from planning.projector.projection_config import ProjectionConfig
+from planning.projector.trajectory_projector import TrajectoryProjector
 from planning.projector.surface_constraints import (
     TILT_CONSTRAINT_SCALE,
     linearize_surface_body_constraints,
@@ -85,7 +85,7 @@ class UprightConstraintMathTests(unittest.TestCase):
         for tcp_axis, axis_idx in (("x", 0), ("y", 1), ("z", 2)):
             for axis in ([0.0, 0.0, -1.0], [0.0, 0.0, 1.0], [1.0, 1.0, -2.0]):
                 constraint = UprightConstraint(tcp_axis=tcp_axis, axis=axis, max_tilt_angle=0.2)
-                unit_axis = constraint.axis
+                unit_axis = constraint.build_mesh_spec()["axis"]
                 for _ in range(6):
                     q = rng.uniform(self.sim.kinematics.lower, self.sim.kinematics.upper)
                     pos, rot, j_pos, j_ax = self.sim.tcp_kinematics_along(q[None], axis_index=axis_idx)
@@ -143,7 +143,7 @@ class UprightConstraintMathTests(unittest.TestCase):
                 self.assertTrue(np.all(pos <= np.array([box["x"][1], box["y"][1], box["z"][1]])))
                 np.testing.assert_allclose(rot.T @ rot, np.eye(3), atol=1e-12)
                 self.assertAlmostEqual(float(np.linalg.det(rot)), 1.0, places=10)
-                np.testing.assert_allclose(rot[:, axis_idx], constraint.axis, atol=1e-12)
+                np.testing.assert_allclose(rot[:, axis_idx], constraint.build_mesh_spec()["axis"], atol=1e-12)
                 positions.append(pos)
                 rotations.append(rot)
 
@@ -226,7 +226,8 @@ class UprightManifoldProjectorPlannerTests(unittest.TestCase):
         knots = manifold.compute_geodesic_knots(x_start, x_end, scale)
         slopes = manifold.precompute_geodesic_slopes(knots, scale)
         s = torch.tensor([0.5], dtype=torch.float64)
-        x_mid, u_mid, _ = manifold.evaluate_geodesic(knots, s, scale, knot_slopes=slopes)
+        target_mid = manifold.evaluate_geodesic_target(knots, s, scale, knot_slopes=slopes)
+        x_mid, u_mid = target_mid.x_t, target_mid.target_velocity
         self.assertEqual(x_mid.shape, (1, self.horizon, self.sim.n))
         self.assertEqual(u_mid.shape, (1, self.horizon, self.sim.n))
         h_mid, _ = manifold.compute_constraint_and_jacobian(x_mid * scale)
@@ -238,8 +239,8 @@ class UprightManifoldProjectorPlannerTests(unittest.TestCase):
         q_ref = np.tile(state[: self.sim.n], (self.horizon, 1))
 
         surf_proj = SurfaceTrajectoryProjector(self.sim, proj_cfg, horizon=self.horizon)
-        dyn_proj = DynamicsTrajectoryProjector(self.sim, proj_cfg, horizon=self.horizon)
-        for projector in (surf_proj, dyn_proj):
+        obs_proj = TrajectoryProjector(self.sim, proj_cfg, horizon=self.horizon)
+        for projector in (surf_proj, obs_proj):
             projector.reset()
             projector.begin_tick()
             out = projector.project(state, q_ref)

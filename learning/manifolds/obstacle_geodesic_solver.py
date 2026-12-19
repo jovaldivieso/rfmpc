@@ -12,20 +12,19 @@ import torch
 from learning.manifolds.discrete_geodesic_solver import (
     COUPLED_GEODESIC_BATCH, EVAL_RESTORE_ITERS, EVAL_RESTORE_TOL_F32, GEODESIC_ARMIJO,
     GEODESIC_CHORD_FLOOR, GEODESIC_ENERGY_EPS, GEODESIC_FEASIBILITY_FACTOR,
-    GEODESIC_LINE_SEARCH_HALVINGS, GEODESIC_TOL, PATH_PROJECTION_TOL, SLOPE_PRECOMPUTE_CHUNK,
+    GEODESIC_LINE_SEARCH_HALVINGS, GEODESIC_TOL, PATH_PROJECTION_TOL,
+    pack_geodesic_target, precompute_chunked_slopes,
 )
-from learning.manifolds.embedded_manifold import RETRACTION_TOL
+from learning.manifolds.embedded_manifold import GeodesicTargetBatch, RETRACTION_TOL
 from learning.manifolds.geodesic_interpolator import GeodesicInterpolator
-from learning.manifolds.geodesic_lbfgs_direction import (
-    GeodesicLbfgsBuffer, GeodesicLbfgsDirection, compute_curve_energy, compute_curve_metric_and_grad, compute_work_metric,
-)
+from learning.manifolds.geodesic_lbfgs_direction import GeodesicLbfgsBuffer, GeodesicLbfgsDirection
 from learning.manifolds.manifold_tangent_projector import (
     MANIFOLD_DAMPING, PROJECTION_BOUND_EPS, assemble_block_jacobian, compute_box_step_limit, to_cpu_float64,
 )
 from learning.manifolds.obstacle_clearance_model import CLEARANCE_SCREEN_MARGIN, ObstacleClearanceModel
 from learning.manifolds.obstacle_sqp_projector import OBSTACLE_CLEARANCE_TOL, OBSTACLE_RESTORE_ITERS, ObstacleSqpProjector
 from learning.manifolds.surface_constraint_manifold import SurfaceConstraintManifold
-from learning.manifolds.trajectory_metric import factorize_spd_cholesky
+from learning.manifolds.trajectory_metric import MetricFactor
 
 OBSTACLE_GEODESIC_ITERS = 20  # maximum outer GN-L-BFGS iterations for obstacle-constrained geodesic refinement
 OBSTACLE_GEODESIC_FEAS_TOL = 1e-5  # maximum surface equality residual accepted along geodesic trial steps
@@ -57,7 +56,6 @@ class ObstacleGeodesicSolver:
         clearance_model: ObstacleClearanceModel,
         sqp_projector: ObstacleSqpProjector,
         project_tangent_cone_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
-        build_tangent_projector_fn: Callable[[torch.Tensor, torch.Tensor], Callable[[torch.Tensor], torch.Tensor]],
         interpolator: GeodesicInterpolator | None = None,
         refine_obstacle_cone_fn: Callable[..., torch.Tensor] | None = None,
     ) -> None:
@@ -65,7 +63,6 @@ class ObstacleGeodesicSolver:
         self.clearance_model = clearance_model
         self.sqp_projector = sqp_projector
         self._project_tangent_cone = project_tangent_cone_fn
-        self._build_tangent_projector = build_tangent_projector_fn
         self._refine_obstacle_cone = refine_obstacle_cone_fn
         self.interpolator: GeodesicInterpolator = (
             base_manifold.geodesic_solver.interpolator if interpolator is None else interpolator
@@ -89,11 +86,10 @@ class ObstacleGeodesicSolver:
         tol: float = PATH_PROJECTION_TOL,
         max_iters: int | None = None,
         held: torch.Tensor | None = None,
-        fixed_g_mat: torch.Tensor | None = None,
-        fixed_g_chol: torch.Tensor | None = None,
+        fixed_factor: MetricFactor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, np.ndarray]:
         """Retract onto ``M_obs``, invoking SQP only on rows whose surface-projected points violate clearances."""
-        restore_kwargs: dict[str, Any] = {"tol": tol, "held": held, "fixed_g_mat": fixed_g_mat, "fixed_g_chol": fixed_g_chol}
+        restore_kwargs: dict[str, Any] = {"tol": tol, "held": held, "fixed_factor": fixed_factor}
         if max_iters is not None:
             restore_kwargs["max_iters"] = max_iters
         y_base, h_base, j_base = self.base_manifold.closest_point_projector.restore(
@@ -143,7 +139,7 @@ class ObstacleGeodesicSolver:
         feas_a = (h_a.view(b_v, -1).abs().amax(dim=1) < OBSTACLE_GEODESIC_FEAS_TOL) & torch.from_numpy(
             g_a.reshape(b_v, -1).min(axis=1) >= -OBSTACLE_CLEARANCE_TOL
         )
-        e_a = compute_curve_energy(cand_a, self.base_manifold.metric, scale_64, segments)
+        e_a = self.base_manifold.metric.compute_curve_energy(cand_a, scale_64)
 
         s_grid = torch.linspace(0.0, 1.0, segments + 1, dtype=torch.float64).view(1, segments + 1, *([1] * len(tail_shape)))
         cand_b = torch.clamp((1.0 - s_grid) * x0.unsqueeze(1) + s_grid * x1.unsqueeze(1), lo, hi)
@@ -152,7 +148,7 @@ class ObstacleGeodesicSolver:
         feas_b = (h_b.view(b_v, -1).abs().amax(dim=1) < OBSTACLE_GEODESIC_FEAS_TOL) & torch.from_numpy(
             g_b.reshape(b_v, -1).min(axis=1) >= -OBSTACLE_CLEARANCE_TOL
         )
-        e_b = compute_curve_energy(cand_b, self.base_manifold.metric, scale_64, segments)
+        e_b = self.base_manifold.metric.compute_curve_energy(cand_b, scale_64)
 
         choose_b = (feas_b & ~feas_a) | (feas_b & feas_a & (e_b < e_a))
         chosen = torch.where(choose_b.view(b_v, *([1] * (knots_base.ndim - 1))), cand_b, cand_a)
@@ -166,8 +162,7 @@ class ObstacleGeodesicSolver:
         held_box: torch.Tensor,
         obs_active: np.ndarray,
         a_clr_np: np.ndarray,
-        g_nodes: torch.Tensor | None,
-        g_chol: torch.Tensor | None,
+        node_factor: MetricFactor,
         eye_m: torch.Tensor,
         scale_np: np.ndarray,
         coupled: bool,
@@ -175,7 +170,7 @@ class ObstacleGeodesicSolver:
     ) -> torch.Tensor:
         """Linear ``G``-orthogonal projection onto free surface tangent intersected with held box and obstacle walls."""
         out = self.base_manifold.tangent_projector.project_free_tangent(
-            j_eff, held_box, vec_d, eye_m, g_mat=g_nodes, g_chol=g_chol
+            j_eff, held_box, vec_d, eye_m, metric_factor=node_factor
         )[0]
         if not bool(obs_active.any()):
             return out
@@ -186,12 +181,14 @@ class ObstacleGeodesicSolver:
         obs_per_knot = obs_active.reshape(na, interior_k, horizon, p_clr) if coupled else obs_active.reshape(na, interior_k, p_clr)
         has_obs_knot = obs_per_knot.any(axis=(-2, -1)) if coupled else obs_per_knot.any(axis=-1)
         free_mask = (~held_box).numpy()
-        g_nodes_np = None if g_nodes is None else g_nodes.numpy()
+        active_coords = np.argwhere(has_obs_knot)
+        flat_indices = active_coords[:, 0] * interior_k + active_coords[:, 1]
+        knot_metrics = node_factor.slice_matrix_numpy(flat_indices, na * interior_k)
         vec_np = vec_d.numpy()
         j_np = j_eff.numpy()
         out_np = out.numpy()
 
-        for b_i, k_i in np.argwhere(has_obs_knot):
+        for pos_idx, (b_i, k_i) in enumerate(active_coords):
             free = free_mask[b_i, k_i]
             if not bool(free.any()):
                 out_np[b_i, k_i] = 0.0
@@ -208,11 +205,12 @@ class ObstacleGeodesicSolver:
             rows_list.append(c_obs[:, free])
             a_free = np.vstack(rows_list)
             v_free = vec_np[b_i, k_i, free]
-            if g_nodes_np is None:
+            g_knot = knot_metrics[pos_idx]
+            if g_knot is None:
                 lam = np.linalg.solve(a_free @ a_free.T + MANIFOLD_DAMPING * np.eye(len(a_free), dtype=np.float64), a_free @ v_free)
                 sol_free = v_free - a_free.T @ lam
             else:
-                g_sub = g_nodes_np[b_i, k_i][np.ix_(free, free)]
+                g_sub = g_knot[np.ix_(free, free)]
                 ginv_at = np.linalg.solve(g_sub, a_free.T)
                 lam = np.linalg.solve(a_free @ ginv_at + MANIFOLD_DAMPING * np.eye(len(a_free), dtype=np.float64), a_free @ v_free)
                 sol_free = v_free - ginv_at @ lam
@@ -228,8 +226,7 @@ class ObstacleGeodesicSolver:
         if segments <= 1:
             return knots_raw
         orig_shape, n, metric = x_0.shape, x_0.shape[-1], self.base_manifold.metric
-        is_euc, is_const = metric.is_euclidean, metric.is_constant
-        coupled = (not is_euc) and metric.is_temporally_coupled and x_0.ndim >= 3 and orig_shape[-2] > 1
+        coupled = metric.is_temporally_coupled and x_0.ndim >= 3 and orig_shape[-2] > 1
         horizon = orig_shape[-2] if coupled else 1
         d_dim, m_eff = horizon * n, horizon * self.base_manifold.constraint_dim
         tail_shape = (horizon, n) if coupled else (n,)
@@ -265,13 +262,7 @@ class ObstacleGeodesicSolver:
         b_v, interior_k = len(sub), segments - 1
         x0_sub, x1_sub, q_int = sub[:, 0].clone(), sub[:, -1].clone(), sub[:, 1:segments].clone()
         _, j_h = self.base_manifold.compute_constraint_and_jacobian(q_int * scale_64)
-        j_int, e_cur = j_h * scale_64, compute_curve_energy(sub, metric, scale_64, segments)
-
-        g_const: torch.Tensor | None = None
-        chol_const: torch.Tensor | None = None
-        if not is_euc and is_const:
-            g_const = compute_work_metric(x0_sub[:1], metric, scale_64, coupled)
-            chol_const = factorize_spd_cholesky(g_const)
+        j_int, e_cur = j_h * scale_64, metric.compute_curve_energy(sub, scale_64)
 
         p_clr = self.clearance_model.compute_clearances(np.zeros((1, n), dtype=np.float64)).shape[1]
         eye_m = torch.eye(m_eff, dtype=torch.float64)
@@ -286,8 +277,8 @@ class ObstacleGeodesicSolver:
             na = len(idx)
             x0_a, x1_a, q_a, j_a = x0_sub[idx], x1_sub[idx], q_int[idx], j_int[idx]
             full = torch.cat([x0_a.unsqueeze(1), q_a, x1_a.unsqueeze(1)], dim=1)
-            grad_cov, g_inv_grad, g_mid, g_nodes, g_chol = compute_curve_metric_and_grad(
-                full, x0_a, q_a, x1_a, metric, scale_64, g_const, chol_const, coupled=coupled, segments=segments,
+            grad_cov, g_inv_grad, mid_factor, node_factor = metric.evaluate_curve_metric_and_grad(
+                full, x0_a, q_a, x1_a, scale_64, coupled=coupled, segments=segments,
             )
             j_eff, q_d = (assemble_block_jacobian(j_a) if coupled else j_a), q_a.reshape(na, interior_k, d_dim)
             g_tan = -self._project_tangent_cone(q_a, (-g_inv_grad).view_as(q_a), scale_64).reshape(na, interior_k, d_dim)
@@ -300,9 +291,7 @@ class ObstacleGeodesicSolver:
                     break
                 idx, x0_a, x1_a, q_a, q_d = idx[keep], x0_a[keep], x1_a[keep], q_a[keep], q_d[keep]
                 na, grad_cov, g_tan, j_a, j_eff = len(idx), grad_cov[keep], g_tan[keep], j_a[keep], j_eff[keep]
-                if not is_euc:
-                    assert g_mid is not None and g_nodes is not None and g_chol is not None
-                    g_mid, g_nodes, g_chol = g_mid[keep], g_nodes[keep], g_chol[keep]
+                mid_factor, node_factor = mid_factor.select(keep), node_factor.select(keep)
 
             on_bound = (q_d <= lo_d + PROJECTION_BOUND_EPS) | (q_d >= hi_d - PROJECTION_BOUND_EPS)
             held_box = on_bound & (g_tan.abs() <= PROJECTION_BOUND_EPS)
@@ -321,21 +310,20 @@ class ObstacleGeodesicSolver:
                     vec_d, j_eff if subset is None else j_eff[subset],
                     held_box if subset is None else held_box[subset],
                     obs_active if kp is None else obs_active[kp], a_clr if kp is None else a_clr[kp],
-                    None if g_nodes is None else (g_nodes if subset is None else g_nodes[subset]),
-                    None if g_chol is None else (g_chol if subset is None else g_chol[subset]),
+                    node_factor if subset is None else node_factor.select(subset),
                     eye_m, scale_np, coupled, horizon,
                 )
 
             step_dir = GeodesicLbfgsDirection.update_and_step(
-                lbfgs_buf, idx, q_d, g_tan, grad_cov, face_sig, proj_tan, g_nodes, g_chol, g_mid, g_const,
-                is_euc=is_euc, is_const=is_const, segments=segments, out_shape=q_a.shape,
+                lbfgs_buf, idx, q_d, g_tan, grad_cov, face_sig, proj_tan, node_factor, mid_factor,
+                segments=segments, out_shape=q_a.shape,
             )
             step_phys = step_dir.numpy() * scale_np
             step_norms = np.linalg.norm(step_phys, axis=-1, keepdims=True)
             step_dir = torch.from_numpy(step_dir.numpy() * np.minimum(1.0, SCP_TRUST_REGION_RAD / np.maximum(step_norms, 1e-12)))
             pend_idx, pend_x0, pend_x1, pend_q, pend_grad = idx, x0_a, x1_a, q_a, grad_cov.view_as(q_a)
             pend_step, pend_anc, pend_g_clr, pend_a_clr, pend_obs_active = step_dir, q_a.numpy(), g_clr, a_clr, obs_active
-            pend_g_nodes, pend_g_chol, alpha_p = g_nodes, g_chol, torch.ones(na, dtype=torch.float64)
+            pend_node_factor, alpha_p = node_factor, torch.ones(na, dtype=torch.float64)
 
             def restore_surface(*args: Any, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
                 return self.base_manifold.closest_point_projector.restore(*args, tol=PATH_PROJECTION_TOL, **kwargs)
@@ -358,7 +346,7 @@ class ObstacleGeodesicSolver:
                     )
                 q_trial = torch.clamp(pend_q + alpha_k * pend_step, lo, hi)
                 q_cand_r, h_cand_r, j_cand_r = self.sqp_projector.project_local_polytope(
-                    q_trial, hit_bound, pend_g_nodes, pend_g_chol, pend_anc, pend_g_clr, pend_a_clr, scale_64, lo, hi,
+                    q_trial, hit_bound, pend_node_factor, pend_anc, pend_g_clr, pend_a_clr, scale_64, lo, hi,
                     coupled=coupled, horizon=horizon, d_dim=d_dim, m_eff=m_eff, margin=SCP_POLYTOPE_MARGIN, restore_fn=restore_surface,
                 )
                 g_cand_np = self.clearance_model.compute_clearances(
@@ -367,7 +355,7 @@ class ObstacleGeodesicSolver:
                 q_cand = q_cand_r.view(npend, interior_k, *tail_shape)
                 h_cand = h_cand_r.view(npend, interior_k, *tail_shape[:-1], h_cand_r.shape[-1])
                 j_cand = j_cand_r.view(npend, interior_k, *tail_shape[:-1], j_cand_r.shape[-2], n)
-                e_cand = compute_curve_energy(torch.cat([pend_x0.unsqueeze(1), q_cand, pend_x1.unsqueeze(1)], dim=1), metric, scale_64, segments)
+                e_cand = metric.compute_curve_energy(torch.cat([pend_x0.unsqueeze(1), q_cand, pend_x1.unsqueeze(1)], dim=1), scale_64)
                 eq_ok = h_cand.abs().amax(dim=tuple(range(1, h_cand.ndim))) < (PATH_PROJECTION_TOL * GEODESIC_FEASIBILITY_FACTOR)
                 clr_ok = torch.from_numpy(g_cand_np.reshape(npend, -1).min(axis=1) >= -OBSTACLE_CLEARANCE_TOL)
                 lin_dec = (-pend_grad * (q_cand - pend_q)).sum(dim=tuple(range(1, pend_q.ndim))).clamp(min=0.0)
@@ -383,8 +371,7 @@ class ObstacleGeodesicSolver:
                 pend_x0, pend_x1, pend_q, pend_grad, pend_step = pend_x0[keep_p], pend_x1[keep_p], pend_q[keep_p], pend_grad[keep_p], pend_step[keep_p]
                 kp_np = keep_p.numpy()
                 pend_anc, pend_g_clr, pend_a_clr, pend_obs_active = pend_anc[kp_np], pend_g_clr[kp_np], pend_a_clr[kp_np], pend_obs_active[kp_np]
-                if pend_g_nodes is not None and pend_g_chol is not None:
-                    pend_g_nodes, pend_g_chol = pend_g_nodes[keep_p], pend_g_chol[keep_p]
+                pend_node_factor = pend_node_factor.select(keep_p)
                 alpha_p = 0.5 * alpha_p[keep_p]
             if len(pend_idx) > 0:
                 alive[pend_idx] = False
@@ -402,34 +389,24 @@ class ObstacleGeodesicSolver:
         def project_slopes(q_pts: torch.Tensor, v_pts: torch.Tensor) -> torch.Tensor:
             if self._refine_obstacle_cone is None:
                 return self._project_tangent_cone(q_pts, v_pts, scale_w)
-            v_b, _, g_mat, g_chol = base_solver.project_cone_with_metric(q_pts, v_pts, scale_w, lo_w, hi_w)
-            return self._refine_obstacle_cone(q_pts, v_b, v_pts, scale_w, g_mat=g_mat, g_chol=g_chol)
+            v_b, _, metric_factor = base_solver.project_cone_with_factors(q_pts, v_pts, scale_w, lo_w, hi_w)
+            return self._refine_obstacle_cone(q_pts, v_b, v_pts, scale_w, metric_factor=metric_factor)
 
         return project_slopes
 
     def precompute_geodesic_slopes(self, knots: torch.Tensor, position_scale: torch.Tensor) -> torch.Tensor | None:
         """Precompute ``knots.shape`` tangent-cone slopes on ``M_obs`` in bounded chunks (``None`` if unused)."""
         with torch.no_grad():
-            if len(knots) == 0:
-                return self.interpolator.compute_all_knot_slopes(knots)
             work_device = torch.device("cpu") if knots.device.type == "mps" else knots.device
             scale_w = position_scale.to(device=work_device, dtype=knots.dtype)
             lo_phys, hi_phys = self.base_manifold.bounds_tensors(knots.dtype, work_device)
             proj_slopes = self._slope_projector(scale_w, lo_phys / scale_w, hi_phys / scale_w)
-            chunks: list[torch.Tensor] = []
-            for start in range(0, len(knots), SLOPE_PRECOMPUTE_CHUNK):
-                s_sub = self.interpolator.compute_all_knot_slopes(
-                    knots[start : start + SLOPE_PRECOMPUTE_CHUNK].to(device=work_device), proj_slopes
-                )
-                if s_sub is None:
-                    return None
-                chunks.append(s_sub.to(device=knots.device))
-            return torch.cat(chunks, dim=0)
+            return precompute_chunked_slopes(knots, self.interpolator, proj_slopes, work_device)
 
-    def evaluate_geodesic_with_metric(
+    def evaluate_geodesic_target(
         self, knots: torch.Tensor, t: torch.Tensor, position_scale: torch.Tensor, *, knot_slopes: torch.Tensor | None = None
-    ) -> tuple[torch.Tensor, torch.Tensor, Callable[[torch.Tensor], torch.Tensor], torch.Tensor | None]:
-        """Evaluate ``knots (B, K+1, ...)`` on ``M_obs`` at ``t (B,)``, reusing ``J``, ``g``, ``G``, and Cholesky."""
+    ) -> GeodesicTargetBatch:
+        """Pure-tensor evaluation of ``knots (B, K+1, ...)`` on ``M_obs`` at ``t (B,)`` (picklable for workers)."""
         out_device = t.device
         work_device = torch.device("cpu") if out_device.type == "mps" else out_device
         t_w = t.to(device=work_device, dtype=knots.dtype)
@@ -448,18 +425,19 @@ class ObstacleGeodesicSolver:
             torch.clamp(x_interp, lo_w, hi_w), scale_w, lo_w, hi_w, tol=tol_base, max_iters=EVAL_RESTORE_ITERS
         )
         scale_64 = to_cpu_float64(position_scale)
-        scale_np = scale_64.numpy()
-        n = x_t.shape[-1]
+        scale_np, n = scale_64.numpy(), x_t.shape[-1]
         x_t_64_2d = to_cpu_float64(x_t).reshape(-1, n)
-        g_screen = self.clearance_model.compute_clearances(x_t_64_2d.numpy() * scale_np, screen_margin=CLEARANCE_SCREEN_MARGIN)
+        g_screen = self.clearance_model.compute_clearances(
+            x_t_64_2d.numpy() * scale_np, screen_margin=CLEARANCE_SCREEN_MARGIN
+        )
         if g_screen.shape[1] > 0:
             viol_cfgs = np.flatnonzero(g_screen.min(axis=1) < -OBSTACLE_CLEARANCE_TOL)
             if len(viol_cfgs) > 0:
                 sqp_tol = RETRACTION_TOL if knots.dtype == torch.float64 else EVAL_RESTORE_TOL_F32
                 sqp_iters = OBSTACLE_RESTORE_ITERS if knots.dtype == torch.float64 else OBSTACLE_EVAL_RESTORE_ITERS
                 y_sqp = self.sqp_projector.solve_over_items(
-                    to_cpu_float64(x_interp).reshape(-1, n)[viol_cfgs], scale_64, x_t_64_2d[viol_cfgs],
-                    with_target=False, tol=sqp_tol, max_iters=sqp_iters,
+                    to_cpu_float64(x_interp).reshape(-1, n)[viol_cfgs], scale_64,
+                    x_t_64_2d[viol_cfgs], with_target=False, tol=sqp_tol, max_iters=sqp_iters,
                 )
                 x_t, j_tilde = x_t.clone(), j_tilde.clone()
                 x_t.reshape(-1, n)[viol_cfgs] = y_sqp.to(dtype=x_t.dtype, device=x_t.device)
@@ -468,22 +446,12 @@ class ObstacleGeodesicSolver:
                 g_screen = g_screen.copy()
                 g_screen[viol_cfgs] = self.clearance_model.compute_clearances(y_sqp.numpy() * scale_np, screen_margin=CLEARANCE_SCREEN_MARGIN)
 
-        v_base, proj_work, g_mat, g_chol = base_solver.project_cone_with_metric(x_t, v_raw, scale_w, lo_w, hi_w, j_tilde=j_tilde)
+        v_base, left_op, metric_factor = base_solver.project_cone_with_factors(x_t, v_raw, scale_w, lo_w, hi_w, j_tilde=j_tilde)
         u_t = (
             self._project_tangent_cone(x_t, v_raw, scale_w)
             if self._refine_obstacle_cone is None
-            else self._refine_obstacle_cone(x_t, v_base, v_raw, scale_w, g_screen=g_screen, j_tilde=j_tilde, g_mat=g_mat, g_chol=g_chol)
+            else self._refine_obstacle_cone(
+                x_t, v_base, v_raw, scale_w, g_screen=g_screen, j_tilde=j_tilde, metric_factor=metric_factor
+            )
         )
-        proj_out = (
-            self.base_manifold.tangent_projector.build_projector(j_tilde.to(device=out_device))
-            if self.base_manifold.metric.is_euclidean and out_device != work_device
-            else proj_work
-        )
-        return x_t.to(device=out_device), u_t.to(device=out_device), proj_out, (None if g_mat is None else g_mat.to(device=out_device))
-
-    def evaluate_geodesic(
-        self, knots: torch.Tensor, t: torch.Tensor, position_scale: torch.Tensor, *, knot_slopes: torch.Tensor | None = None
-    ) -> tuple[torch.Tensor, torch.Tensor, Callable[[torch.Tensor], torch.Tensor]]:
-        """Evaluate discrete geodesic ``knots (B, K + 1, ...)`` on ``M_obs`` at ``t (B,)`` in ``[0, 1]``."""
-        x_t, u_t, proj, _ = self.evaluate_geodesic_with_metric(knots, t, position_scale, knot_slopes=knot_slopes)
-        return x_t, u_t, proj
+        return pack_geodesic_target(x_t, u_t, j_tilde, left_op, metric_factor, self.base_manifold.metric, out_device)

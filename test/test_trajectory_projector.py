@@ -362,7 +362,10 @@ class ProjectionTests(unittest.TestCase):
 
         self.assertEqual(guess.shape, (HORIZON, self.simulator.n))
         np.testing.assert_allclose(guess[:-1], projection.positions[1:])
-        np.testing.assert_allclose(guess[-1], projection.positions[-1])  # the last row is held
+        expected_tail = projector._rollout_states(projector._prev_X_sol[:, -1], np.zeros((self.simulator.nu, 1)))[
+            : self.simulator.n, 1:
+        ].T
+        np.testing.assert_allclose(guess[-1:], expected_tail)
         projector.reset()
         self.assertIsNone(projector.next_chunk_guess())
 
@@ -376,7 +379,10 @@ class ProjectionTests(unittest.TestCase):
 
         self.assertEqual(guess.shape, (HORIZON, self.simulator.n))
         np.testing.assert_allclose(guess[: HORIZON - tick_steps], projection.positions[tick_steps:])
-        np.testing.assert_allclose(guess[HORIZON - tick_steps :], np.tile(projection.positions[-1], (tick_steps, 1)))
+        expected_tail = projector._rollout_states(
+            projector._prev_X_sol[:, -1], np.zeros((self.simulator.nu, tick_steps))
+        )[: self.simulator.n, 1:].T
+        np.testing.assert_allclose(guess[HORIZON - tick_steps :], expected_tail)
 
     def test_the_tick_steps_are_between_one_and_the_horizon(self) -> None:
         for tick_steps in (0, -1, HORIZON + 1):
@@ -396,11 +402,11 @@ class ProjectionTests(unittest.TestCase):
         projector._graph.set_initial = lambda states, actions: guesses.append((states, actions)) or real_set_initial(states, actions)
 
         projector.begin_tick()
-        projector.project(state, reference)
+        next_state = previous_states[:, tick_steps]
+        projector.project(next_state, reference)
 
         states, actions = guesses[0]
-        np.testing.assert_allclose(states[:, : HORIZON + 1 - tick_steps], previous_states[:, tick_steps:])
-        np.testing.assert_allclose(states[:, HORIZON + 1 - tick_steps :], np.tile(previous_states[:, -1:], (1, tick_steps)))
+        np.testing.assert_allclose(states[:, : HORIZON + 1 - tick_steps], previous_states[:, tick_steps:], atol=1e-6)
         np.testing.assert_allclose(actions[:, : HORIZON - tick_steps], previous_actions[:, tick_steps:])
         np.testing.assert_array_equal(actions[:, HORIZON - tick_steps :], np.zeros((self.simulator.nu, tick_steps)))
 
@@ -505,6 +511,304 @@ class ObstacleProjectionTests(unittest.TestCase):
 
         with self.assertRaises(PlannerSolveError):
             self.projector.project(self.state, self.reference)
+
+
+class Theorem2RecursiveFeasibilityTests(unittest.TestCase):
+    """Property tests for Theorem-2 step-2 collision-row linearization along the feasible candidate."""
+
+    @staticmethod
+    def _min_buffered_clearance(sim, q_traj: np.ndarray, buffer: float) -> float:
+        centers, radii = sim.collision.centers_along(q_traj)
+        worst = np.inf
+        for obs_pos, obs_rad in sim.collision.obstacles:
+            dists = np.linalg.norm(centers - np.asarray(obs_pos)[None, None, :], axis=-1) - radii[None, :] - float(obs_rad) - buffer
+            worst = min(worst, float(dists.min()))
+        return worst
+
+    def test_linearized_rows_are_exact_zero_slack_at_expansion_point(self) -> None:
+        from systems.collision.sphere_collision_model import COLLISION_BUFFER
+        from systems.dynamics.point_mass_system import PointMassSystem
+
+        pm_sim = PointMassSystem({"dim": 2, "dt": 0.1, "obstacles": [{"position": [0.25, 0.0], "radius": 0.05}]})
+        rng = np.random.default_rng(7)
+        for _ in range(10):
+            q0 = np.array([0.0, 0.0])
+            step = rng.normal(0.0, 0.04, size=(HORIZON, 2))
+            q_bar = q0[None] + np.cumsum(step, axis=0)
+            if self._min_buffered_clearance(pm_sim, np.vstack([q0[None], q_bar]), COLLISION_BUFFER) < 0.0:
+                continue
+            _, a_mat, b_vec = pm_sim.collision.linearized_sets(q0, q_bar)
+            margins = np.einsum("kpn,kn->kp", a_mat, q_bar) - b_vec
+            self.assertGreaterEqual(float(margins.min()), -1e-10)
+
+        free = FrankaSystem(pinned_config())
+        q_start = rest_state(free)[: free.n]
+        obs_pos = free.tcp_position(q_start) + np.array([0.14, 0.05, 0.0])
+        sim = FrankaSystem(pinned_config(obstacles=[{"position": obs_pos.tolist(), "radius": 0.05}]))
+        checked = 0
+        for _ in range(25):
+            q_bar = q_start[None] + np.cumsum(rng.normal(0.0, 0.015, size=(HORIZON, sim.n)), axis=0)
+            q_bar = np.clip(
+                q_bar, sim.state_lower_bounds[: sim.n] + 1e-3, sim.state_upper_bounds[: sim.n] - 1e-3
+            )
+            if self._min_buffered_clearance(sim, np.vstack([q_start[None], q_bar]), COLLISION_BUFFER) < 0.0:
+                continue
+            checked += 1
+            _, a_mat, b_vec = sim.collision.linearized_sets(q_start, q_bar)
+            margins = np.einsum("kpn,kn->kp", a_mat, q_bar) - b_vec
+            self.assertGreaterEqual(float(margins.min()), -1e-10)
+        self.assertGreater(checked, 0)
+
+    def test_linearized_collision_jacobian_matches_finite_differences(self) -> None:
+        from systems.dynamics.point_mass_system import PointMassSystem
+
+        pm_sim = PointMassSystem({"dim": 2, "dt": 0.1, "obstacles": [{"position": [0.4, 0.1], "radius": 0.08}]})
+        free = FrankaSystem(pinned_config())
+        q_start = rest_state(free)[: free.n]
+        obs_pos = free.tcp_position(q_start) + np.array([0.18, 0.06, -0.04])
+        franka_sim = FrankaSystem(pinned_config(obstacles=[{"position": obs_pos.tolist(), "radius": 0.05}]))
+
+        eps = 1e-6
+        for sim, q0 in ((pm_sim, np.zeros(2)), (franka_sim, q_start)):
+            q_bar = np.tile(q0, (3, 1))
+            sets, a_mat, _ = sim.collision.linearized_sets(q0, q_bar)
+            normals, _ = sets
+            k = 1
+            num_spheres, set_size, _ = normals[k].shape
+            fd = np.zeros_like(a_mat[k])
+            for j in range(sim.n):
+                dq = np.zeros(sim.n)
+                dq[j] = eps
+                c_plus, _ = sim.collision.centers_along((q_bar[k] + dq)[None])
+                c_minus, _ = sim.collision.centers_along((q_bar[k] - dq)[None])
+                dc = (c_plus[0] - c_minus[0]) / (2.0 * eps)  # (S, d)
+                fd[:, j] = np.einsum("ski,si->sk", normals[k], dc).reshape(num_spheres * set_size)
+            np.testing.assert_allclose(a_mat[k], fd, atol=1e-5, rtol=1e-5)
+
+    def test_shifted_candidate_is_feasible_under_adversarial_jumping_reference(self) -> None:
+        from planning.projector.linearization_strategy import FeasibleCandidateLinearization
+        from systems.collision.sphere_collision_model import COLLISION_BUFFER
+
+        free = FrankaSystem(pinned_config())
+        state0 = rest_state(free)
+        ref = _moving_reference(free, state0)
+        q_adv = np.tile(
+            np.clip(ref[-1] + 0.35, free.state_lower_bounds[: free.n], free.state_upper_bounds[: free.n]),
+            (HORIZON, 1),
+        )
+
+        # 1. Exact zero-slack candidate feasibility when plan0 clears the 5 mm COLLISION_BUFFER and ends near rest.
+        obs_clear = (free.tcp_position(ref[-1]) + np.array([0.0, 0.08, 0.0])).tolist()
+        cfg = pinned_config(terminal_velocity_weight=500.0, obstacles=[{"position": obs_clear, "radius": 0.05}])
+        sim = FrankaSystem(cfg)
+        projector = TrajectoryProjector(
+            sim,
+            ProjectionConfig.from_mapping(cfg),
+            horizon=HORIZON,
+            linearization_strategy=FeasibleCandidateLinearization(),
+        )
+        plan0 = projector.project(state0, ref)
+        self.assertFalse(plan0.is_fallback)
+        state1 = sim.step(state0, plan0.actions[0])
+        u_cand = np.hstack([plan0.actions.T[:, 1:], np.zeros((sim.nu, 1))])
+        x_cand = projector._rollout_states(state1, u_cand)
+        q_cand = x_cand[: sim.n, 1:].T
+
+        a_d, b_d, c_d = sim.discrete_dynamics_matrices()
+        for k in range(HORIZON):
+            np.testing.assert_allclose(x_cand[:, k + 1], a_d @ x_cand[:, k] + b_d @ u_cand[:, k] + c_d, atol=1e-10)
+        self.assertTrue(np.all(x_cand[:, 1:] >= np.asarray(sim.state_lower_bounds)[:, None] - 1e-6))
+        self.assertTrue(np.all(x_cand[:, 1:] <= np.asarray(sim.state_upper_bounds)[:, None] + 1e-6))
+        self.assertTrue(np.all(np.abs(u_cand) <= np.asarray(sim.max_action)[:, None] + 1e-10))
+        self.assertGreaterEqual(
+            self._min_buffered_clearance(sim, np.vstack([state1[: sim.n][None], q_cand]), COLLISION_BUFFER),
+            0.0,
+        )
+        _, a_mat, b_vec = sim.collision.linearized_sets(state1[: sim.n], q_cand)
+        margins = np.einsum("kpn,kn->kp", a_mat, q_cand) - b_vec
+        self.assertGreaterEqual(float(margins.min()), -1e-6)
+
+        projector.begin_tick()
+        plan1 = projector.project(state1, q_adv)
+        self.assertFalse(plan1.is_fallback)
+        self.assertTrue(sim.collision.trajectory_is_collision_free(plan1.positions))
+
+        # 2. Head-on obstacle: pass-2 buffered refinement keeps plan0 within SLACK_TOLERANCE of the 5 mm buffer.
+        from planning.projector.acados_kinematic_graph import SLACK_TOLERANCE
+        from planning.projector.refinement_criterion import BufferedObstacleCriterion
+
+        obs_head_on = free.tcp_position(ref[-1]).tolist()
+        head_cfg = pinned_config(terminal_velocity_weight=500.0, obstacles=[{"position": obs_head_on, "radius": 0.05}])
+        head_sim = FrankaSystem(head_cfg)
+        head_proj = TrajectoryProjector(
+            head_sim,
+            ProjectionConfig.from_mapping(head_cfg),
+            horizon=HORIZON,
+            linearization_strategy=FeasibleCandidateLinearization(),
+            refinement_criterion=BufferedObstacleCriterion(),
+        )
+        head_plan0 = head_proj.project(state0, ref)
+        head_state1 = head_sim.step(state0, head_plan0.actions[0])
+        head_u_cand = np.hstack([head_plan0.actions.T[:, 1:], np.zeros((head_sim.nu, 1))])
+        head_q_cand = np.vstack(
+            [
+                head_proj._prev_X_sol[: head_sim.n, 2:].T,
+                head_proj._rollout_states(head_proj._prev_X_sol[:, -1], np.zeros((head_sim.nu, 1)))[: head_sim.n, 1:].T,
+            ]
+        )
+        _, head_a, head_b = head_sim.collision.linearized_sets(head_state1[: head_sim.n], head_q_cand)
+        head_margins = np.einsum("kpn,kn->kp", head_a, head_q_cand) - head_b
+        self.assertGreaterEqual(float(head_margins.min()), -SLACK_TOLERANCE - 1e-4)
+        self.assertEqual(head_u_cand.shape, (head_sim.nu, HORIZON))
+        head_proj.begin_tick()
+        head_plan1 = head_proj.project(head_state1, q_adv)
+        self.assertFalse(head_plan1.is_fallback)
+        self.assertTrue(head_sim.collision.trajectory_is_collision_free(head_plan1.positions))
+
+        # 3. Soft terminal rest (w_term=10) under the same adversarial jump remains collision-free.
+        soft_cfg = pinned_config(terminal_velocity_weight=10.0, obstacles=[{"position": obs_head_on, "radius": 0.05}])
+        soft_sim = FrankaSystem(soft_cfg)
+        soft_proj = TrajectoryProjector(
+            soft_sim,
+            ProjectionConfig.from_mapping(soft_cfg),
+            horizon=HORIZON,
+            linearization_strategy=FeasibleCandidateLinearization(),
+        )
+        soft_plan0 = soft_proj.project(state0, ref)
+        soft_state1 = soft_sim.step(state0, soft_plan0.actions[0])
+        soft_proj.begin_tick()
+        soft_plan1 = soft_proj.project(soft_state1, q_adv)
+        self.assertTrue(soft_sim.collision.trajectory_is_collision_free(soft_plan1.positions))
+
+    def test_reference_linearization_skips_buffered_refinement_and_next_chunk_matches_candidate(self) -> None:
+        from planning.projector.linearization_strategy import FeasibleCandidateLinearization
+        from planning.projector.refinement_criterion import BufferedObstacleCriterion, LinearizedSlackOnlyCriterion
+
+        free = FrankaSystem(pinned_config())
+        state0 = rest_state(free)
+        ref = _moving_reference(free, state0)
+        obs_pos = free.tcp_position(ref[-1]).tolist()
+        cfg = pinned_config(terminal_velocity_weight=10.0, obstacles=[{"position": obs_pos, "radius": 0.05}])
+        sim = FrankaSystem(cfg)
+        slack_only = LinearizedSlackOnlyCriterion()
+        buffered = BufferedObstacleCriterion()
+
+        # Expert (LinearizedSlackOnlyCriterion) skips buffered obstacle violation checks (zero extra FK pass/label change).
+        proj = TrajectoryProjector(
+            sim,
+            ProjectionConfig.from_mapping(cfg),
+            horizon=HORIZON,
+            linearization_strategy=FeasibleCandidateLinearization(),
+            refinement_criterion=buffered,
+        )
+        plan0 = proj.project(state0, ref)
+        self.assertEqual(slack_only.compute_violation(sim, ref), 0.0)
+        self.assertGreater(buffered.compute_violation(sim, ref), 0.0)
+
+        # next_chunk_guess matches the dynamically rolled-out shifted candidate positions identically.
+        state1 = sim.step(state0, plan0.actions[0])
+        u_cand = np.hstack([plan0.actions.T[:, 1:], np.zeros((sim.nu, 1))])
+        x_cand = proj._rollout_states(state1, u_cand)
+        np.testing.assert_allclose(proj.next_chunk_guess(), x_cand[: sim.n, 1:].T, atol=1e-6)
+
+    def test_surface_projector_candidate_stays_feasible_and_factory_wires_strategies(self) -> None:
+        from learning.dagger.utils import sample_initial_state
+        from learning.policy_factory import PolicyFactory
+        from learning.policy_spec import PolicySpec
+        from planning.config import load_and_validate_system_config
+        from planning.planner_factory import PlannerFactory
+        from planning.projector.acados_kinematic_graph import SLACK_TOLERANCE
+        from planning.projector.linearization_strategy import FeasibleCandidateLinearization, ReferenceLinearization
+        from planning.projector.refinement_criterion import BufferedObstacleCriterion, LinearizedSlackOnlyCriterion
+        from planning.projector.surface_constraints import TILT_CONSTRAINT_SCALE
+        from planning.projector.surface_trajectory_projector import SurfaceTrajectoryProjector
+
+        cfg = load_and_validate_system_config(
+            os.path.join(PROJECT_ROOT, "scripts", "config", "franka_upright_transport_config.yaml")
+        )
+        sim = FrankaSystem(cfg)
+        state0 = sample_initial_state(sim, 0)
+        surf_proj = SurfaceTrajectoryProjector(
+            sim,
+            ProjectionConfig.from_mapping(cfg),
+            horizon=16,
+            linearization_strategy=FeasibleCandidateLinearization(),
+        )
+        q_hold = np.tile(state0[: sim.n], (16, 1))
+        plan0 = surf_proj.project(state0, q_hold)
+        state1 = sim.step(state0, plan0.actions[0])
+        u_cand = np.hstack([plan0.actions.T[:, 1:], np.zeros((sim.nu, 1))])
+        q_cand = surf_proj._rollout_states(state1, u_cand)[: sim.n, 1:].T
+        self.assertFalse(
+            sim.surface_violated(q_cand, extra_pos_tol=SLACK_TOLERANCE, extra_tilt_tol=SLACK_TOLERANCE / TILT_CONSTRAINT_SCALE)
+        )
+        q_adv = q_cand + 0.3
+        surf_proj.begin_tick()
+        plan1 = surf_proj.project(state1, q_adv)
+        self.assertTrue(sim.collision.trajectory_is_collision_free(plan1.positions))
+
+        expert = PlannerFactory.create(cfg["expert"], sim, cfg)
+        self.assertIsInstance(expert._tracker.linearization_strategy, ReferenceLinearization)
+        self.assertIsInstance(expert._tracker.refinement_criterion, LinearizedSlackOnlyCriterion)
+
+        for ptype in ("surfacesafeflow", "obstaclemaniflow"):
+            policy = PolicyFactory.create(
+                PolicySpec(
+                    policy_type=ptype,
+                    position_dim=sim.n,
+                    cond_dim=sim.environment_dim + 3 * sim.n,
+                    history_length=3,
+                    execution_horizon=1,
+                    prediction_horizon=16,
+                    position_scale=tuple(sim.position_scale.tolist()),
+                    policy_params={"unet_dim": 8, "unet_dim_mults": (1, 2), "num_inference_steps": 2},
+                ),
+                sim,
+                cfg,
+            )
+            self.assertIsInstance(policy.projector.linearization_strategy, FeasibleCandidateLinearization)
+            self.assertIsInstance(policy.projector.refinement_criterion, BufferedObstacleCriterion)
+
+    def test_feasible_candidate_linearization_clamps_only_penetrating_tail_knots(self) -> None:
+        from planning.projector.linearization_strategy import FeasibleCandidateLinearization, ReferenceLinearization
+
+        horizon, pos_dim = 6, 2
+        q_ref = np.full((horizon, pos_dim), 9.0, dtype=float)
+        positions = np.arange(horizon + 1, dtype=float)[:, None] * np.array([[1.0, 2.0]])
+        candidate_states = np.zeros((3 * pos_dim, horizon + 1), dtype=float)
+        candidate_states[:pos_dim, :] = positions.T
+
+        feasible_strategy = FeasibleCandidateLinearization()
+        ref_strategy = ReferenceLinearization()
+
+        # Collision-free tail stays unchanged.
+        q_free = feasible_strategy.select_linearization_trajectory(
+            q_ref, candidate_states, pos_dim, is_feasible=lambda tail: True, tail_steps=2
+        )
+        np.testing.assert_array_equal(q_free, positions[1:])
+
+        # Penetrating tail is clamped to the last safe terminal knot (index 3 -> position 4).
+        seen_tails: list[np.ndarray] = []
+
+        def check_tail(tail: np.ndarray) -> bool:
+            seen_tails.append(tail.copy())
+            return False
+
+        q_clamped = feasible_strategy.select_linearization_trajectory(
+            q_ref, candidate_states, pos_dim, is_feasible=check_tail, tail_steps=2
+        )
+        self.assertEqual(len(seen_tails), 1)
+        np.testing.assert_array_equal(seen_tails[0], positions[5:])
+        expected = positions[1:].copy()
+        expected[4:] = expected[3]
+        np.testing.assert_array_equal(q_clamped, expected)
+
+        # ReferenceLinearization ignores is_feasible completely (no extra FK check on the expert).
+        q_ref_out = ref_strategy.select_linearization_trajectory(
+            q_ref, candidate_states, pos_dim, is_feasible=check_tail, tail_steps=2
+        )
+        self.assertEqual(len(seen_tails), 1)
+        np.testing.assert_array_equal(q_ref_out, q_ref)
 
 
 if __name__ == "__main__":

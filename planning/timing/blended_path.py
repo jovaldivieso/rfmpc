@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from abc import ABC, abstractmethod
 
 import numpy as np
 
@@ -18,7 +19,23 @@ BLEND_GRID_REACH_MULTIPLIER = 3.0  # weighting multiplier for curved blend spans
 BLEND_GRID_MIN_LENGTH_FRACTION = 0.05  # minimum fraction of total path length assigned to each blend half-span
 
 
-class CubicBlendSegment:
+class PathSegment(ABC):
+    """Abstract arc-length-parameterized piece of a ``BlendedPath``."""
+
+    length: float
+
+    @abstractmethod
+    def evaluate_at(self, s: float, side: str = "right") -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Evaluate ``(q(s), dq/ds, d²q/ds², d³q/ds³)`` at local arc coordinate ``s in [0, length]``."""
+
+    @abstractmethod
+    def build_grid_spans(
+        self, s0: float, s1: float, *, is_first: bool, is_last: bool, total_length: float
+    ) -> list[GridSpan]:
+        """Return discretization grid spans covering ``[s0, s1]``."""
+
+
+class CubicBlendSegment(PathSegment):
     """Symmetric 2-span uniform cubic B-spline blend of parameter length ``2 * reach`` around ``corner``.
 
     Ensures exact C² continuity across line-blend joins (``q''(0) = q''(2*reach) = 0``), finite piecewise-constant
@@ -65,8 +82,19 @@ class CubicBlendSegment:
         q3 = -self._diff / (d**2)
         return q, q1, q2, q3
 
+    def build_grid_spans(
+        self, s0: float, s1: float, *, is_first: bool, is_last: bool, total_length: float
+    ) -> list[GridSpan]:
+        del is_first, is_last
+        d = self.reach
+        weight = max(BLEND_GRID_REACH_MULTIPLIER * d, BLEND_GRID_MIN_LENGTH_FRACTION * total_length)
+        return [
+            GridSpan(s0, s0 + d, weight, min_intervals=2),
+            GridSpan(s0 + d, s1, weight, min_intervals=2),
+        ]
 
-class LineSegment:
+
+class LineSegment(PathSegment):
     """Straight joint-space segment parameterized by Euclidean arc length (unit speed)."""
 
     def __init__(self, start: np.ndarray, end: np.ndarray) -> None:
@@ -78,6 +106,13 @@ class LineSegment:
     def evaluate_at(self, s: float, side: str = "right") -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         del side
         return self._start + s * self._direction, self._direction, self._zero, self._zero
+
+    def build_grid_spans(
+        self, s0: float, s1: float, *, is_first: bool, is_last: bool, total_length: float
+    ) -> list[GridSpan]:
+        del total_length
+        cluster = ("start" if is_first else "") + ("end" if is_last else "")
+        return [GridSpan(s0, s1, s1 - s0, cluster_mode=cluster, min_intervals=1)]
 
 
 def _rdp_prune(points: np.ndarray, tolerance: float) -> np.ndarray:
@@ -154,7 +189,7 @@ class BlendedPath:
         self._start_list = self._starts[:-1].tolist()
 
     @staticmethod
-    def _build(points: np.ndarray, max_deviation: float) -> list[LineSegment | CubicBlendSegment]:
+    def _build(points: np.ndarray, max_deviation: float) -> list[PathSegment]:
         """Partition polyline ``points`` into alternating ``LineSegment`` and ``CubicBlendSegment`` pieces.
 
         Formula (corner deviation of symmetric 2-span cubic B-spline): at the blend midpoint ``s = d`` (``u = 1``),
@@ -162,7 +197,7 @@ class BlendedPath:
         Choosing ``reach = min(len_b / 2, len_a / 2, 3 * max_deviation / sin(angle / 2))`` guarantees non-overlapping
         blends and exact deviation ``<= max_deviation``.
         """
-        segments: list[LineSegment | CubicBlendSegment] = []
+        segments: list[PathSegment] = []
         line_start = points[0]
         for index in range(1, len(points) - 1):
             before, after = points[index] - points[index - 1], points[index + 1] - points[index]
@@ -183,7 +218,7 @@ class BlendedPath:
             segments.append(LineSegment(line_start, points[-1]))
         return segments
 
-    def _locate(self, s: float, side: str = "right") -> tuple[LineSegment | CubicBlendSegment, float]:
+    def _locate(self, s: float, side: str = "right") -> tuple[PathSegment, float]:
         s_clamped = float(np.clip(s, 0.0, self.length))
         search_side = "left" if (side == "left" and s_clamped > 0.0) else "right"
         index = min(max(int(np.searchsorted(self._starts[:-1], s_clamped, side=search_side)) - 1, 0), len(self._segments) - 1)
@@ -205,16 +240,15 @@ class BlendedPath:
     def build_discretization_grid(self, num_intervals: int) -> np.ndarray:
         """Spatial grid placing exact nodes at segment boundaries and blend midpoints with endpoint cosine clustering."""
         spans: list[GridSpan] = []
+        last_idx = len(self._segments) - 1
         for idx, segment in enumerate(self._segments):
-            s0 = float(self._starts[idx])
-            if isinstance(segment, LineSegment):
-                s1 = float(self._starts[idx + 1])
-                cluster = ("start" if idx == 0 else "") + ("end" if idx == len(self._segments) - 1 else "")
-                spans.append(GridSpan(s0, s1, s1 - s0, cluster_mode=cluster, min_intervals=1))
-            else:
-                s_end = float(self._starts[idx + 1])
-                d = segment.reach
-                weight = max(BLEND_GRID_REACH_MULTIPLIER * d, BLEND_GRID_MIN_LENGTH_FRACTION * self.length)
-                spans.append(GridSpan(s0, s0 + d, weight, min_intervals=2))
-                spans.append(GridSpan(s0 + d, s_end, weight, min_intervals=2))
+            spans.extend(
+                segment.build_grid_spans(
+                    float(self._starts[idx]),
+                    float(self._starts[idx + 1]),
+                    is_first=(idx == 0),
+                    is_last=(idx == last_idx),
+                    total_length=self.length,
+                )
+            )
         return allocate_clustered_grid(spans, num_intervals, self.length)

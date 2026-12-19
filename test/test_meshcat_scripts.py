@@ -21,7 +21,7 @@ from systems.franka.franka_system import Q_READY, FrankaSystem
 from learning.policy_factory import PolicyFactory
 from learning.policy_spec import PolicySpec
 from planning.planner_factory import PlannerFactory
-from scripts.evaluate_policy import load_policy
+from learning.checkpoint_loader import load_policy
 from scripts.meshcat_dataset import episode_summary, load_episodes, plan_positions, read_frames
 from scripts.meshcat_utils import (
     TUBE_SIDES,

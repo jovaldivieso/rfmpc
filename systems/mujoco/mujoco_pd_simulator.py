@@ -206,10 +206,6 @@ class MujocoPdSimulator:
         n = self.sim.n
         return np.concatenate([self.data.qpos[:n].copy(), self.data.qvel[:n].copy(), self._est_acc.copy()])
 
-    def tcp_pose(self) -> tuple[np.ndarray, np.ndarray]:
-        """Current world-frame ``(position (3,), rotation (3, 3))`` of the MuJoCo ``fr3_hand_tcp`` site."""
-        return self.data.site_xpos[self.tcp_site_id].copy(), self.data.site_xmat[self.tcp_site_id].reshape(3, 3).copy()
-
     def mass_matrix(self) -> np.ndarray:
         """Dense ``(n, n)`` joint-space inertia matrix (including armature) at the current MuJoCo state."""
         n = self.sim.n

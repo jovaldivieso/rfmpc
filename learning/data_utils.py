@@ -1,14 +1,12 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import numpy as np
 import torch
+from torch.utils.data import BatchSampler, RandomSampler
 
 from systems.system_simulator import SystemSimulator
-
-StructuredObservation = dict[str, torch.Tensor]
 
 OBSERVATION_KEYS = ("observation.environment_state", "observation.state", "observation.history")
 
@@ -36,63 +34,10 @@ def format_dataset_frame(simulator: SystemSimulator, obs: np.ndarray, history: n
     return {**simulator.policy_observation(obs, history), "action": positions_array.reshape(-1).astype(np.float32)}
 
 
-def _tensor_field(sample: Mapping[str, Any], name: str) -> torch.Tensor:
-    value = sample.get(name)
-    if value is None:
-        raise ValueError(f"Dataset sample must contain '{name}'.")
-    return torch.as_tensor(value, dtype=torch.float32).reshape(-1)
-
-
-def format_sample_for_policy(
-    sample: Mapping[str, Any],
-    prediction_horizon: int,
-) -> tuple[StructuredObservation, torch.Tensor]:
-    """Convert one native LeRobot frame into policy tensors.
-
-    The ``action`` of a frame is the expert's planned joint positions from that state, ``prediction_horizon`` rows
-    of one configuration each, flattened row by row; it becomes the (prediction_horizon, n_joints) target.
-    """
-    if prediction_horizon <= 0:
-        raise ValueError("'prediction_horizon' must be positive.")
-
-    observation: StructuredObservation = {key: _tensor_field(sample, key) for key in OBSERVATION_KEYS}
-    plan = _tensor_field(sample, "action")
-    if plan.numel() % prediction_horizon != 0:
-        raise ValueError(
-            f"A plan of {plan.numel()} values cannot be split into prediction_horizon={prediction_horizon} rows."
-        )
-    return observation, plan.reshape(prediction_horizon, -1)
-
-
-def collate_batch_for_policy(
-    batch: Sequence[Mapping[str, Any]],
-    prediction_horizon: int,
-    collate_extras: Callable[[np.ndarray], dict[str, torch.Tensor]] | None = None,
-) -> tuple[StructuredObservation, torch.Tensor, dict[str, torch.Tensor] | None]:
-    """Collate native LeRobot frames into batched policy observations, target plans ``(B, H, n)``, and optional
-    policy-specific ``extras`` computed from the batch frame indices."""
-    if not batch:
-        raise ValueError("Cannot collate an empty dataset batch.")
-
-    formatted = [format_sample_for_policy(sample, prediction_horizon) for sample in batch]
-    observations, plans = zip(*formatted)
-    batched_observations = {
-        name: torch.stack([observation[name] for observation in observations]) for name in observations[0]
-    }
-    plans = torch.stack(plans)
-    if collate_extras is None:
-        return batched_observations, plans, None
-    indices = torch.stack([_tensor_field(sample, "index") for sample in batch]).long().flatten().numpy()
-    return batched_observations, plans, collate_extras(indices)
-
-
-def create_collate_fn(
-    prediction_horizon: int,
-    collate_extras: Callable[[np.ndarray], dict[str, torch.Tensor]] | None = None,
-):
-    """Collate function for ``torch.utils.data.DataLoader`` over a ``LeRobotDataset``."""
-
-    def collate_fn(batch: Sequence[Mapping[str, Any]]):
-        return collate_batch_for_policy(batch, prediction_horizon, collate_extras)
-
-    return collate_fn
+def make_random_batch_sampler(num_items: int, batch_size: int, seed: int) -> BatchSampler:
+    """Deterministic shuffled ``BatchSampler`` shared by in-memory and worker-overlapped training loaders."""
+    return BatchSampler(
+        RandomSampler(range(int(num_items)), generator=torch.Generator().manual_seed(int(seed))),
+        batch_size=int(batch_size),
+        drop_last=False,
+    )

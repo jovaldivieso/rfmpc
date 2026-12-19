@@ -16,6 +16,11 @@ import numpy as np
 import pandas as pd
 import torch
 
+from systems.rollout.position_history import PositionHistory
+from systems.system_simulator import SystemSimulator
+
+from .episode_starts import EpisodeStarts
+
 REFERENCE_EPISODES = 200  # episodes of the dataset whose first observation the queries are compared with
 MIN_STANDARD_DEVIATION = 1e-3
 CHUNK = 64  # queries per distance matrix
@@ -59,6 +64,23 @@ class DatasetCoverage:
             axis=1,
         )
         return cls(observations, frames["episode_index"].to_numpy())
+
+    @staticmethod
+    def start_queries(
+        simulator: SystemSimulator,
+        starts: EpisodeStarts,
+        seeds: list[int],
+        history_length: int,
+    ) -> np.ndarray:
+        """Build the ``(len(seeds), cond_dim)`` observation matrix for the given evaluation starts."""
+        rows: list[np.ndarray] = []
+        for index, seed in enumerate(seeds):
+            initial_state = starts.begin(simulator, index, seed)
+            history = PositionHistory(simulator.n, history_length)
+            history.reset(initial_state)
+            observed = simulator.policy_observation(simulator.observe(initial_state), history.flat)
+            rows.append(np.concatenate([observed["observation.environment_state"], observed["observation.history"]]))
+        return np.array(rows)
 
     def measure(self, queries: np.ndarray) -> CoverageMetrics:
         """The coverage of the observations ``queries`` (one per row)."""

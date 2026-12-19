@@ -33,9 +33,10 @@ class TaskManifoldConstraint(ob.Constraint):
         super().__init__(simulator.n, simulator.surface.constraint_dim)
         self._sim = simulator
         self._surface = simulator.surface
-        self._pin_model: pin.Model | None = getattr(simulator, "model", None)
-        self._pin_data: pin.Data | None = self._pin_model.createData() if self._pin_model is not None else None
-        self._tcp_id: int | None = getattr(simulator, "tcp_id", None)
+        chain_spec = simulator.serial_chain_spec
+        self._pin_model: pin.Model | None = None if chain_spec is None else chain_spec.model
+        self._pin_data: pin.Data | None = None if self._pin_model is None else self._pin_model.createData()
+        self._tcp_id: int | None = None if chain_spec is None else chain_spec.tcp_id
 
     def function(self, x: np.ndarray, out: np.ndarray) -> None:
         """Evaluate ``out[:] = h(q)`` on ``TaskConstraint`` for OMPL Newton projection."""
@@ -93,14 +94,13 @@ class ConstrainedOmplPathGenerator(OmplPathGenerator):
         self._constraint = TaskManifoldConstraint(simulator)
         self._smoother = KineticGeodesicSmoother(simulator) if smoother is None else smoother
 
-        kinematics = getattr(simulator, "kinematics", None)
-        sphere_specs = None if kinematics is None else getattr(kinematics, "sphere_specs", None)
-        self._pin_model: pin.Model | None = getattr(simulator, "model", None)
+        chain_spec = simulator.serial_chain_spec
+        self._pin_model: pin.Model | None = None if chain_spec is None else chain_spec.model
         self._pin_data: pin.Data | None = self._pin_model.createData() if self._pin_model is not None else None
-        if self._pin_model is not None and sphere_specs:
-            self._sphere_parents = [int(joint) for joint, _, _ in sphere_specs]
-            self._sphere_locals = np.stack([np.asarray(center, dtype=float) for _, center, _ in sphere_specs])
-            self._sphere_radii = np.array([float(radius) for _, _, radius in sphere_specs], dtype=float)
+        if chain_spec is not None and self._pin_model is not None and chain_spec.sphere_specs:
+            self._sphere_parents = [int(joint) for joint, _, _ in chain_spec.sphere_specs]
+            self._sphere_locals = np.stack([np.asarray(center, dtype=float) for _, center, _ in chain_spec.sphere_specs])
+            self._sphere_radii = np.array([float(radius) for _, _, radius in chain_spec.sphere_specs], dtype=float)
         else:
             self._sphere_parents = []
             self._sphere_locals = np.zeros((0, 3), dtype=float)

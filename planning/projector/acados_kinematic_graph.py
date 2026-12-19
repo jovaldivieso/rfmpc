@@ -15,6 +15,7 @@ import casadi as ca
 import numpy as np
 
 from planning.projector.graph_solution import GraphSolution
+from planning.projector.refinement_criterion import LinearizedSlackOnlyCriterion, RefinementCriterion
 from planning.projector.surface_constraints import linearize_surface_body_constraints
 from planning.projector.tracking_cost import TrackingCost
 from systems.dynamics.triple_integrator_base import TripleIntegratorBase
@@ -140,11 +141,15 @@ class AcadosKinematicGraph:
         horizon: int,
         cost: TrackingCost,
         with_obstacles: bool = True,
+        refinement_criterion: RefinementCriterion | None = None,
     ) -> None:
         acados_infty, _, _, _, _ = ensure_acados_loaded()
         self.sim = simulator
         self.N = int(horizon)
         self.n_joints = n = simulator.n
+        self._refinement_criterion: RefinementCriterion = (
+            LinearizedSlackOnlyCriterion() if refinement_criterion is None else refinement_criterion
+        )
         nx, nu, N = self.sim.nx, self.sim.nu, self.N
 
         obs_spheres = self.sim.collision.num_spheres if with_obstacles else 0
@@ -262,11 +267,8 @@ class AcadosKinematicGraph:
         if P > 0:
             constraints.C, constraints.D = np.zeros((P, nx)), np.zeros((P, nu))
             constraints.lg, constraints.ug = -acados_infty * np.ones(P), acados_infty * np.ones(P)
-            constraints.C_e, constraints.lg_e, constraints.ug_e = (
-                np.zeros((P, nx)),
-                -acados_infty * np.ones(P),
-                acados_infty * np.ones(P),
-            )
+            constraints.C_e = np.zeros((P, nx))
+            constraints.lg_e, constraints.ug_e = -acados_infty * np.ones(P), acados_infty * np.ones(P)
             constraints.idxs_rev = np.concatenate([-np.ones(nu + nb, dtype=int), self._row_slack_map])
             constraints.idxs_rev_e = np.concatenate([-np.ones(nb, dtype=int), self._row_slack_map])
             constraints.ls, constraints.us, constraints.ls_e, constraints.us_e = (np.zeros(S) for _ in range(4))
@@ -350,9 +352,7 @@ class AcadosKinematicGraph:
             lb_parts.append(lb_extra)
             ub_parts.append(ub_extra)
         self._set_linearization(
-            np.concatenate(A_parts, axis=1),
-            np.concatenate(lb_parts, axis=1),
-            np.concatenate(ub_parts, axis=1),
+            np.concatenate(A_parts, axis=1), np.concatenate(lb_parts, axis=1), np.concatenate(ub_parts, axis=1)
         )
 
     def _linearize_sets(self, q_ref: np.ndarray) -> None:
@@ -368,9 +368,7 @@ class AcadosKinematicGraph:
             lb_parts.append(lb_extra)
             ub_parts.append(ub_extra)
         self._set_linearization(
-            np.concatenate(A_parts, axis=1),
-            np.concatenate(lb_parts, axis=1),
-            np.concatenate(ub_parts, axis=1),
+            np.concatenate(A_parts, axis=1), np.concatenate(lb_parts, axis=1), np.concatenate(ub_parts, axis=1)
         )
 
     def _set_linearization(self, A: np.ndarray, lb: np.ndarray, ub: np.ndarray | None = None) -> None:
@@ -464,19 +462,21 @@ class AcadosKinematicGraph:
     def _validate_refined_solution(self, states: np.ndarray, slack_tolerance: float) -> None:
         del states, slack_tolerance
 
+    def _nonlinear_obstacle_slack(self, states: np.ndarray) -> float:
+        if self._num_obs_halfspaces == 0:
+            return 0.0
+        return self._refinement_criterion.compute_violation(self.sim, states[: self.n_joints, 1:].T)
+
     def _refine_if_rejected(
-        self,
-        states: np.ndarray,
-        actions: np.ndarray,
-        max_slack: float,
-        slack_tolerance: float = SLACK_TOLERANCE,
+        self, states: np.ndarray, actions: np.ndarray, max_slack: float, slack_tolerance: float = SLACK_TOLERANCE
     ) -> tuple[np.ndarray, np.ndarray, float, bool]:
         """Relinearize and resolve up to ``_sqp_max_passes()`` times if the initial solve fails feasibility checks."""
         best_flags = self._evaluate_candidate(states, slack_tolerance)
-        if self.num_halfspaces == 0 or not (any(best_flags) or max_slack > slack_tolerance):
+        eff_slack = max(max_slack, self._nonlinear_obstacle_slack(states))
+        if self.num_halfspaces == 0 or not (any(best_flags) or eff_slack > slack_tolerance):
             return states, actions, max_slack, best_flags[0]
         best = (states, actions, max_slack, best_flags)
-        best_merit = self._candidate_merit(best_flags, max_slack)
+        best_merit = self._candidate_merit(best_flags, eff_slack)
         cur_states, cur_actions = states, actions
         q_lin = self._initial_linearization_trajectory(cur_states)
         for _ in range(self._sqp_max_passes()):
@@ -491,10 +491,10 @@ class AcadosKinematicGraph:
                 break
             cur_states, cur_actions = cand_states, cand_actions
             cand_flags = self._evaluate_candidate(cand_states, slack_tolerance)
-            cand_merit = self._candidate_merit(cand_flags, cand_slack)
+            cand_eff_slack = max(cand_slack, self._nonlinear_obstacle_slack(cand_states))
+            cand_merit = self._candidate_merit(cand_flags, cand_eff_slack)
             if cand_merit < best_merit:
-                best = (cand_states, cand_actions, cand_slack, cand_flags)
-                best_merit = cand_merit
-            if not (any(cand_flags) or cand_slack > slack_tolerance):
+                best, best_merit = (cand_states, cand_actions, cand_slack, cand_flags), cand_merit
+            if not (any(cand_flags) or cand_eff_slack > slack_tolerance):
                 break
         return best[0], best[1], best[2], best[3][0]

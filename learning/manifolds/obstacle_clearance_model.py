@@ -41,11 +41,11 @@ class ObstacleClearanceModel:
         self._init_vectorized_sphere_kinematics()
 
     def _init_vectorized_sphere_kinematics(self) -> None:
-        kinematics = getattr(self.sim, "kinematics", None)
-        sphere_specs = None if kinematics is None else getattr(kinematics, "sphere_specs", None)
-        if not sphere_specs or not hasattr(self.sim, "model") or not hasattr(self.sim, "tcp_id"):
+        chain_spec = self.sim.serial_chain_spec
+        if chain_spec is None or not chain_spec.sphere_specs:
             return
-        chain_kin = TorchSerialChainKinematics(self.sim.model, self.sim.tcp_id)
+        sphere_specs = chain_spec.sphere_specs
+        chain_kin = TorchSerialChainKinematics(chain_spec.model, chain_spec.tcp_id)
         if not chain_kin.is_identity_idx_q:
             return
         parent_indices = [int(joint) - 1 for joint, _, _ in sphere_specs]

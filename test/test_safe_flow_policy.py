@@ -15,7 +15,7 @@ sys.path.insert(0, PROJECT_ROOT)
 
 from planning.config import validate_system_config
 from systems.franka.franka_system import Q_READY, FrankaSystem
-from learning.dagger.policy_action import build_policy_actions
+from learning.dagger.policy_action import build_policy_action_chunk
 from learning.flow.flow_policy import FlowPolicy
 from learning.policy_factory import PolicyFactory
 from learning.policy_spec import PolicySpec
@@ -237,7 +237,7 @@ class PolicySolveFailureRecoveryTests(unittest.TestCase):
                 simulator=simulator,
                 initial_state=initial_state,
                 num_steps=40,
-                action_fn=lambda observation, history: build_policy_actions(simulator, policy, observation, history, torch.device("cpu")),
+                action_fn=lambda observation, history: build_policy_action_chunk(simulator, policy, observation, history, torch.device("cpu"))[: policy.execution_horizon],
                 history_length=HISTORY,
                 reset_fn=policy.reset,
             )
@@ -256,7 +256,7 @@ class PolicySolveFailureRecoveryTests(unittest.TestCase):
         policy = _build_safe_flow_policy(simulator)
         with mock.patch.object(policy.projector, "begin_tick", wraps=policy.projector.begin_tick) as begin_tick:
             for _ in range(2):
-                build_policy_actions(
+                build_policy_action_chunk(
                     simulator, policy, simulator.observe(_rest_state(simulator)), np.tile(Q_READY, HISTORY), torch.device("cpu")
                 )
 
@@ -270,14 +270,14 @@ class ExecutedActionsTests(unittest.TestCase):
         state = _rest_state(simulator)
         calls = SelectActionProjectionTests._recording_projector(policy)
 
-        actions = build_policy_actions(simulator, policy, simulator.observe(state), np.tile(state[: simulator.n], HISTORY), torch.device("cpu"))
+        actions = build_policy_action_chunk(simulator, policy, simulator.observe(state), np.tile(state[: simulator.n], HISTORY), torch.device("cpu"))[: policy.execution_horizon]
 
         self.assertEqual(actions.shape, (EXECUTION, simulator.nu))
         np.testing.assert_allclose(actions, calls[-1][2].actions[:EXECUTION], atol=1e-4)
 
 
 class SelectActionBatchSizeGuardTests(unittest.TestCase):
-    """select_action serves the one row of the one system its projector belongs to (build_policy_actions, the only real
+    """select_action serves the one row of the one system its projector belongs to (build_policy_action_chunk, the only real
     caller, always builds exactly one). A batch of any other size must be rejected explicitly rather than silently
     leaving every row past the first unprojected (too large a batch) or crashing with an opaque IndexError (too small).
     """

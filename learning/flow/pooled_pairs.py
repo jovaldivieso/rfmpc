@@ -7,8 +7,8 @@ from typing import Any
 import numpy as np
 import torch
 
+from learning.flow.safe_path_strategy import EuclideanChordPathStrategy, RiemannianGeodesicPathStrategy, SafePathStrategy
 from learning.flow.safe_source import SafeSource, resolve_safe_source_scales, select_projector_class
-from learning.manifolds.euclidean_manifold import EuclideanManifold
 from learning.manifolds.geodesic_interpolator import DEFAULT_GEODESIC_INTERPOLATION
 from learning.manifolds.manifold_factory import build_manifold_for_system
 from learning.manifolds.trajectory_metric import DEFAULT_SOBOLEV_ALPHA
@@ -28,28 +28,26 @@ def _init_pair_worker(
     sobolev_alpha: float = DEFAULT_SOBOLEV_ALPHA,
     use_surface_projector: bool = False,
     use_obstacle_manifold: bool = False,
-    use_dynamics_only_projector: bool = False,
     geodesic_interpolation: str = DEFAULT_GEODESIC_INTERPOLATION,
 ) -> None:
     global _worker_source
     torch.set_num_threads(1)
     simulator = SystemFactory.create(config["system"], config)
-    projector_cls = select_projector_class(
-        use_surface_projector=use_surface_projector,
-        use_dynamics_only_projector=use_dynamics_only_projector,
-    )
+    projector_cls = select_projector_class(use_surface_projector=use_surface_projector)
     projector = projector_cls(simulator, ProjectionConfig.from_mapping(config), horizon=horizon)
     action_scale, retry_scale = resolve_safe_source_scales(simulator)
-    manifold = (
-        build_manifold_for_system(
-            simulator,
-            trajectory_metric=trajectory_metric,
-            sobolev_alpha=sobolev_alpha,
-            include_obstacles=use_obstacle_manifold,
-            geodesic_interpolation=geodesic_interpolation,
+    path_strategy: SafePathStrategy = (
+        RiemannianGeodesicPathStrategy(
+            build_manifold_for_system(
+                simulator,
+                trajectory_metric=trajectory_metric,
+                sobolev_alpha=sobolev_alpha,
+                include_obstacles=use_obstacle_manifold,
+                geodesic_interpolation=geodesic_interpolation,
+            )
         )
         if use_manifold
-        else EuclideanManifold()
+        else EuclideanChordPathStrategy()
     )
     _worker_source = SafeSource(
         simulator,
@@ -59,7 +57,7 @@ def _init_pair_worker(
         reuse_safe_targets=reuse_safe_targets,
         source_action_scale=action_scale,
         source_retry_scale=retry_scale,
-        manifold=manifold,
+        path_strategy=path_strategy,
     )
 
 
@@ -89,7 +87,6 @@ class PooledPairs:
         sobolev_alpha: float = DEFAULT_SOBOLEV_ALPHA,
         use_surface_projector: bool = False,
         use_obstacle_manifold: bool = False,
-        use_dynamics_only_projector: bool = False,
         geodesic_interpolation: str = DEFAULT_GEODESIC_INTERPOLATION,
     ) -> None:
         self._initargs = (
@@ -102,7 +99,6 @@ class PooledPairs:
             float(sobolev_alpha),
             bool(use_surface_projector),
             bool(use_obstacle_manifold),
-            bool(use_dynamics_only_projector),
             str(geodesic_interpolation),
         )
         self._workers = int(workers)

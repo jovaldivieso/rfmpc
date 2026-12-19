@@ -22,13 +22,16 @@ import ast
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 import mujoco
 import mujoco.viewer
 import numpy as np
 import torch
 
+from learning.action_policy import ActionPolicy
 from learning.dagger.episode_surface_stats import EpisodeSurfaceStats, compute_trajectory_surface_stats
+from learning.dagger.evaluation_plant import MujocoEvaluationPlant
 from learning.dagger.utils import sample_initial_state
 from learning.policy_factory import PolicyFactory
 from planning.config import load_and_validate_system_config, validate_system_config
@@ -50,7 +53,7 @@ from systems.rollout.rollout_termination_tracker import RolloutTerminationTracke
 from systems.rollout.seed_utils import default_action_noise_seed_for_config, torch_inference_seed_for_rollout
 from systems.system_factory import SystemFactory
 
-from .evaluate_policy import checkpoint_policy_type, load_policy
+from learning.checkpoint_loader import checkpoint_policy_type, load_policy
 
 PLAYBACK_SUBSTEP_STRIDE = 10  # 1 kHz / 10 = 100 Hz smooth MuJoCo viewer playback frames
 EPISODE_PAUSE_SECONDS = 0.8
@@ -76,10 +79,85 @@ class MujocoRolloutResult:
     first_kin_collision: str = ""
 
 
+class RolloutController(Protocol):
+    """Unified interface for running policies and expert planners in ``run_mujoco_rollout``."""
+
+    execution_horizon: int
+    history_length: int
+    uses_planned_state: bool
+
+    def reset(self) -> None:
+        ...
+
+    def select_action_chunk(
+        self,
+        dyn: FrankaSystem,
+        observation: np.ndarray,
+        history_flat: np.ndarray,
+        planned_state: np.ndarray | None,
+        device: torch.device,
+    ) -> np.ndarray:
+        ...
+
+
+class PlannerRolloutAdapter:
+    """Adapts a ``Planner`` to ``RolloutController`` for closed-loop MuJoCo evaluation."""
+
+    execution_horizon = 1
+    history_length = 1
+    uses_planned_state = False
+
+    def __init__(self, planner: Planner) -> None:
+        self._planner = planner
+
+    def reset(self) -> None:
+        self._planner.reset()
+
+    def select_action_chunk(
+        self,
+        dyn: FrankaSystem,
+        observation: np.ndarray,
+        history_flat: np.ndarray,
+        planned_state: np.ndarray | None,
+        device: torch.device,
+    ) -> np.ndarray:
+        del dyn, history_flat, planned_state, device
+        return np.asarray(self._planner.plan(observation).actions, dtype=float)
+
+
+class PolicyRolloutAdapter:
+    """Adapts an ``ActionPolicy`` to ``RolloutController`` for closed-loop MuJoCo evaluation."""
+
+    uses_planned_state = True
+
+    def __init__(self, policy: ActionPolicy) -> None:
+        self._policy = policy
+        self.execution_horizon = int(policy.execution_horizon)
+        self.history_length = int(policy.history_length)
+
+    def reset(self) -> None:
+        self._policy.reset()
+
+    def select_action_chunk(
+        self,
+        dyn: FrankaSystem,
+        observation: np.ndarray,
+        history_flat: np.ndarray,
+        planned_state: np.ndarray | None,
+        device: torch.device,
+    ) -> np.ndarray:
+        policy_obs = dyn.policy_observation(observation, history_flat)
+        if planned_state is not None:
+            policy_obs["observation.state"] = planned_state.astype(np.float32)
+        policy_input = {name: torch.as_tensor(value)[None].to(device) for name, value in policy_obs.items()}
+        with torch.inference_mode():
+            return self._policy.select_action(policy_input)[0].detach().cpu().numpy().astype(float)
+
+
 def run_mujoco_rollout(
     dyn: FrankaSystem,
     mj_sim: MujocoPdSimulator,
-    policy,
+    controller: RolloutController,
     initial_state: np.ndarray,
     seed: int,
     num_steps: int,
@@ -90,18 +168,24 @@ def run_mujoco_rollout(
     continue_on_collision: bool = False,
 ) -> MujocoRolloutResult:
     """Execute one closed-loop rollout in MuJoCo (1 kHz PD tracking or kinematic replay)."""
-    state = dyn.reset(initial_state)
-    state = mj_sim.reset(state, goal=dyn.goal) if not kinematic_replay else state
-    if kinematic_replay:
-        mj_sim.set_kinematic_state(state)
-
-    is_planner = isinstance(policy, Planner)
-    exec_horizon = 1 if is_planner else policy.execution_horizon
-    hist_len = 1 if is_planner else policy.history_length
+    plant = (
+        MujocoEvaluationPlant(dyn, physics_sim=mj_sim)
+        if (not kinematic_replay and controller.uses_planned_state)
+        else None
+    )
+    if plant is not None:
+        state = plant.reset(initial_state)
+    else:
+        state = dyn.reset(initial_state)
+        state = mj_sim.reset(state, goal=dyn.goal) if not kinematic_replay else state
+        if kinematic_replay:
+            mj_sim.set_kinematic_state(state)
+    exec_horizon = controller.execution_horizon
+    hist_len = controller.history_length
 
     torch.manual_seed(torch_inference_seed_for_rollout(action_noise_seed, seed_spec=seed))
     termination = RolloutTerminationTracker(dyn)
-    policy.reset()
+    controller.reset()
     history = PositionHistory(dyn.n, hist_len)
     history.reset(state)
 
@@ -132,15 +216,10 @@ def run_mujoco_rollout(
         observation = dyn.observe(state)
         if block_step == 0:
             try:
-                if is_planner:
-                    block_chunk = np.asarray(policy.plan(observation).actions, dtype=float)
-                else:
-                    policy_input = {
-                        name: torch.as_tensor(value)[None].to(device)
-                        for name, value in dyn.policy_observation(observation, history.flat).items()
-                    }
-                    with torch.inference_mode():
-                        block_chunk = policy.select_action(policy_input)[0].detach().cpu().numpy().astype(float)
+                planned_state = None if plant is None else plant.current_planner_state()
+                block_chunk = controller.select_action_chunk(
+                    dyn, observation, history.flat, planned_state, device
+                )
             except PlannerSolveError as error:
                 outcome, detail = "solve_failure", str(error)[:80]
                 break
@@ -150,9 +229,11 @@ def run_mujoco_rollout(
         if kinematic_replay:
             state = dyn.step(state, block_chunk[block_step])
             playback_frames.append(np.asarray(state[: dyn.n], dtype=float).copy())
+        elif plant is not None:
+            state, telemetry = plant.step_with_telemetry(state, block_chunk[block_step:], on_substep=record_substep)
+            telemetry_log.append(telemetry)
         else:
-            remaining_chunk = block_chunk[block_step:]
-            state, telemetry = mj_sim.step_control_period(remaining_chunk, on_substep=record_substep)
+            state, telemetry = mj_sim.step_control_period(block_chunk[block_step:], on_substep=record_substep)
             telemetry_log.append(telemetry)
 
         block_step = (block_step + 1) % exec_horizon
@@ -269,17 +350,20 @@ def main() -> None:
     device = torch.device(args.device)
     if device.type == "cpu":
         torch.set_num_threads(1)
+    controller: RolloutController
     if args.expert:
-        controller = PlannerFactory.create(config["expert"], dyn, config)
+        controller = PlannerRolloutAdapter(PlannerFactory.create(config["expert"], dyn, config))
     else:
         policy_type = args.policy_type or checkpoint_policy_type(args.model_dir)
-        controller = load_policy(
-            policy_type,
-            args.model_dir,
-            dyn,
-            config,
-            device,
-            policy_config=args.policy_config,
+        controller = PolicyRolloutAdapter(
+            load_policy(
+                policy_type,
+                args.model_dir,
+                dyn,
+                config,
+                device,
+                policy_config=args.policy_config,
+            )
         )
     ctrl_cfg = PdControllerConfig(use_inverse_dynamics_ff=not args.no_feedforward)
     mj_sim = MujocoPdSimulator(

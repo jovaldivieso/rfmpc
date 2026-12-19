@@ -22,7 +22,7 @@ from planning.planner import Planner
 from planning.planner_solve_error import PlannerSolveError
 from planning.planners.expert_config import ExpertConfig
 from planning.planners.ompl_path_generator import OmplPathGenerator, initialize_ompl
-from test.planner_fixtures import PINNED_EXPERT_SETTINGS, pinned_config, pose_goal, rest_state
+from test.planner_fixtures import PINNED_EXPERT_SETTINGS, goal_jacobian, pinned_config, pose_goal, rest_state
 
 N = 7
 TABLE_CONFIG_PATH = os.path.join(PROJECT_ROOT, "scripts", "config", "franka_table_config.yaml")
@@ -105,7 +105,7 @@ class OmplPathGeneratorTests(unittest.TestCase):
         q0 = rest_state(simulator)[:N]
         goal = pose_goal(simulator, q0)
         simulator.set_goal(goal)
-        jacobian = simulator.compute_goal_task_error(q0, goal)[1]
+        jacobian = goal_jacobian(simulator, q0, goal)
         q_shifted = q0 + 0.25 * np.linalg.svd(jacobian)[2][-1] - 0.05 * np.linalg.pinv(jacobian)[:, 0]
         state = np.concatenate([q_shifted, np.zeros(2 * N)])
         q_local = simulator.local_goal_configuration(goal, q_shifted)

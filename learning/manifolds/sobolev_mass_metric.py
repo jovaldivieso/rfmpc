@@ -96,6 +96,27 @@ class SobolevMassMetric(TrajectoryMetric):
         m_all = self._node_metric.compute_metric_matrix(q_all, position_scale)
         return m_all[..., :horizon, :, :], m_all[..., horizon:, :, :]
 
+    def pack_metric_for_loss(self, g_mat: torch.Tensor, horizon: int, position_dim: int) -> torch.Tensor:
+        """Pack symmetric block-tridiagonal ``(B, H*n, H*n)`` into ``(B, 2*H - 1, n, n)`` diagonal+off blocks."""
+        if horizon <= 1 or g_mat.shape[-1] != horizon * position_dim:
+            return g_mat
+        g_blk = g_mat.view(*g_mat.shape[:-2], horizon, position_dim, horizon, position_dim).transpose(-3, -2)
+        idx_h, idx_m = self._step_indices(horizon, g_mat.device)
+        diag = g_blk[..., idx_h, idx_h, :, :]
+        off = g_blk[..., idx_m, idx_m + 1, :, :]
+        return torch.cat([diag, off], dim=-3).contiguous()
+
+    def compute_squared_norm_with_matrix(self, g_mat: torch.Tensor, v_norm: torch.Tensor) -> torch.Tensor:
+        if v_norm.ndim >= 2 and g_mat.ndim == v_norm.ndim + 1 and g_mat.shape[-3] == 2 * v_norm.shape[-2] - 1:
+            horizon = v_norm.shape[-2]
+            g_work = g_mat.to(device=v_norm.device, dtype=v_norm.dtype)
+            diag = g_work[..., :horizon, :, :]
+            off = g_work[..., horizon:, :, :]
+            e_diag = torch.einsum("...hi,...hij,...hj->...", v_norm, diag, v_norm)
+            e_off = torch.einsum("...hi,...hij,...hj->...", v_norm[..., :-1, :], off, v_norm[..., 1:, :])
+            return e_diag + 2.0 * e_off
+        return super().compute_squared_norm_with_matrix(g_mat, v_norm)
+
     def compute_metric_matrix(self, q_norm: torch.Tensor, position_scale: torch.Tensor) -> torch.Tensor:
         if q_norm.ndim < 2:
             return self._node_metric.compute_metric_matrix(q_norm, position_scale)

@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import torch
 
-from learning.manifolds.linearized_box_projector import project_on_linearization_metric
+from learning.manifolds.closest_point_projector import ClosestPointProjector
+from learning.manifolds.linearized_box_projector import project_on_linearization
 from learning.manifolds.manifold_restorer import (
-    BoundsFn,
-    ConstraintEvalFn,
     PROJECTION_ARMIJO,
     PROJECTION_BOUND_EPS,
     PROJECTION_DESCENT_EPS,
@@ -15,49 +14,27 @@ from learning.manifolds.manifold_restorer import (
     PROJECTION_ITERS,
     PROJECTION_RESTORE_TOL_FLOOR,
     PROJECTION_RESTORE_TOL_RATIO,
-    ManifoldRestorer,
+    PROJECTION_TOL,
 )
 from learning.manifolds.manifold_tangent_projector import (
     MANIFOLD_DAMPING,
-    ManifoldTangentProjector,
     assemble_block_jacobian,
     solve_damped_gram,
 )
 from learning.manifolds.riemannian_lbfgs_memory import RiemannianLbfgsMemory
-from learning.manifolds.trajectory_metric import TrajectoryMetric, factorize_spd_cholesky, solve_with_cholesky
+from learning.manifolds.trajectory_metric import factorize_spd_cholesky
 
 COUPLED_PROJECTION_BATCH = 16  # micro-batch size for temporally coupled projections (avoids L2/RAM thrashing)
 
 
-class MetricClosestPointProjector:
+class MetricClosestPointProjector(ClosestPointProjector):
     """Closest-point projection ``pi^G(x) = argmin ||y - x||_G  s.t.  h(y) = 0, lower <= y <= upper`` for general ``G``."""
-
-    def __init__(
-        self,
-        constraint_and_jacobian: ConstraintEvalFn,
-        tangent_projector: ManifoldTangentProjector,
-        bounds_fn: BoundsFn,
-        constraint_dim: int,
-        metric: TrajectoryMetric,
-        restorer: ManifoldRestorer,
-    ) -> None:
-        self._constraint_and_jacobian = constraint_and_jacobian
-        self._tangent_projector = tangent_projector
-        self._bounds = bounds_fn
-        self.constraint_dim = int(constraint_dim)
-        self._metric = metric
-        self._restorer = restorer
 
     def _uses_coupled_chunks(self, tensor: torch.Tensor) -> bool:
         return self._metric.is_temporally_coupled and tensor.ndim >= 3 and tensor.shape[-2] > 1
 
-    def _compute_work_metric(self, q_work: torch.Tensor, scale: torch.Tensor, coupled: bool) -> torch.Tensor:
-        if not coupled and self._metric.is_temporally_coupled:
-            return self._metric.compute_metric_matrix(q_work.unsqueeze(-2), scale)
-        return self._metric.compute_metric_matrix(q_work, scale)
-
     def project_closest_point(
-        self, x: torch.Tensor, scale: torch.Tensor, tol: float
+        self, x: torch.Tensor, scale: torch.Tensor, tol: float = PROJECTION_TOL
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project ``x`` onto ``M`` in non-Euclidean / temporally coupled metric ``G`` using two-loop L-BFGS."""
         orig_shape = x.shape
@@ -103,18 +80,13 @@ class MetricClosestPointProjector:
         m_rows = len(x_solve)
         x_flat = x_solve.reshape(m_rows, d_dim)
 
-        if self._metric.is_constant:
-            g_x = self._compute_work_metric(x_solve[:1], scale, coupled).expand(m_rows, d_dim, d_dim)
-            g_x_chol = factorize_spd_cholesky(g_x[:1]).expand(m_rows, d_dim, d_dim)
-        else:
-            g_x = self._compute_work_metric(x_solve, scale, coupled)
-            g_x_chol = factorize_spd_cholesky(g_x)
+        g_factor = self._metric.evaluate_work_factor(x_solve, scale, coupled=coupled)
 
         x_clamped = torch.clamp(x_solve, lo, hi)
         h0_solve = h0[need_idx] if need_idx is not None else h0
         j0_solve = j0_phys[need_idx] if need_idx is not None else j0_phys
         initial_eval = None if bool((x_clamped != x_solve).any()) else (h0_solve, j0_solve * scale)
-        y_init, h_init, j_init_t = self._restorer.restore(
+        y_init, h_init, j_init_t = self.restore(
             x_clamped,
             scale,
             lo,
@@ -122,8 +94,7 @@ class MetricClosestPointProjector:
             tol=restore_tol,
             held=None,
             max_iters=PROJECTION_ITERS,
-            fixed_g_mat=g_x,
-            fixed_g_chol=g_x_chol,
+            fixed_factor=g_factor,
             initial_eval=initial_eval,
         )
         y_flat = y_init.reshape(m_rows, d_dim)
@@ -133,7 +104,7 @@ class MetricClosestPointProjector:
 
         lbfgs = RiemannianLbfgsMemory(m_rows, d_dim, x.dtype, x.device)
         dx0 = y_flat - x_flat
-        distance = (dx0 * torch.matmul(g_x, dx0.unsqueeze(-1)).squeeze(-1)).sum(dim=-1)
+        distance = (dx0 * g_factor.apply(dx0)).sum(dim=-1)
         at_lower = torch.zeros_like(x_flat, dtype=torch.bool)
         at_upper = torch.zeros_like(x_flat, dtype=torch.bool)
         alive = torch.ones(m_rows, dtype=torch.bool, device=x.device)
@@ -143,8 +114,8 @@ class MetricClosestPointProjector:
             if not bool(alive.any()):
                 break
             idx = alive.nonzero(as_tuple=False).squeeze(-1)
-            x_a, y_a, h_a, j_a, g_xa = x_flat[idx], y_flat[idx], h_flat[idx], j_flat[idx], g_x[idx]
-            g_x_chol_a = g_x_chol[idx]
+            x_a, y_a, h_a, j_a = x_flat[idx], y_flat[idx], h_flat[idx], j_flat[idx]
+            factor_a = g_factor.select(idx)
             lo_a, hi_a = at_lower[idx], at_upper[idx]
             held_a = lo_a | hi_a
 
@@ -154,7 +125,7 @@ class MetricClosestPointProjector:
             gram_chol_all: torch.Tensor | None = None
             j_blk_a = j_tilde_cur[idx] if coupled else None
             if use_unheld_cache:
-                ginv_jt_all = solve_with_cholesky(g_x_chol_a, j_a.transpose(-1, -2))
+                ginv_jt_all = factor_a.solve_matrix(j_a.transpose(-1, -2))
                 if coupled:
                     assert j_blk_a is not None
                     gram_all = (
@@ -188,9 +159,9 @@ class MetricClosestPointProjector:
             else:
                 project_unheld = None
                 g_a, lam_a = self._tangent_projector.project_free_tangent(
-                    j_a, held_a, y_a - x_a, eye_m, g_mat=g_xa, g_chol=g_x_chol_a
+                    j_a, held_a, y_a - x_a, eye_m, metric_factor=factor_a
                 )
-                grad_f = torch.matmul(g_xa, (y_a - x_a).unsqueeze(-1)).squeeze(-1)
+                grad_f = factor_a.apply(y_a - x_a)
                 normal_a = torch.einsum("...mn,...m->...n", j_a, lam_a)
                 mult = grad_f - normal_a
                 release = (lo_a & (mult < 0)) | (hi_a & (mult > 0))
@@ -201,7 +172,7 @@ class MetricClosestPointProjector:
                     held_a = lo_a | hi_a
                     lbfgs.reset_indices(idx[changed])
                     g_a, _ = self._tangent_projector.project_free_tangent(
-                        j_a, held_a, y_a - x_a, eye_m, g_mat=g_xa, g_chol=g_x_chol_a
+                        j_a, held_a, y_a - x_a, eye_m, metric_factor=factor_a
                     )
 
             push_lo = (~held_a) & (y_a <= lo_d + PROJECTION_BOUND_EPS) & (g_a > 0)
@@ -214,7 +185,7 @@ class MetricClosestPointProjector:
                 use_unheld_cache = False
                 lbfgs.reset_indices(idx[changed])
                 g_a, _ = self._tangent_projector.project_free_tangent(
-                    j_a, held_a, y_a - x_a, eye_m, g_mat=g_xa, g_chol=g_x_chol_a
+                    j_a, held_a, y_a - x_a, eye_m, metric_factor=factor_a
                 )
 
             lbfgs.update_curvature(
@@ -223,19 +194,18 @@ class MetricClosestPointProjector:
                 g_a,
                 j_a,
                 held_a,
-                g_x,
-                g_x_chol,
+                g_factor,
                 eye_m,
                 self._tangent_projector,
                 project_unheld if use_unheld_cache else None,
             )
-            raw_step = lbfgs.compute_raw_step(idx, g_a, g_xa, g_x_chol_a)
+            raw_step = lbfgs.compute_raw_step(idx, g_a, factor_a)
             if use_unheld_cache:
                 assert project_unheld is not None
                 step_a, _ = project_unheld(raw_step, None)
             else:
                 step_a, _ = self._tangent_projector.project_free_tangent(
-                    j_a, held_a, raw_step, eye_m, g_mat=g_xa, g_chol=g_x_chol_a
+                    j_a, held_a, raw_step, eye_m, metric_factor=factor_a
                 )
             opt_err = g_a.abs().amax(dim=-1)
 
@@ -245,8 +215,8 @@ class MetricClosestPointProjector:
                 cr_local = crosses.nonzero(as_tuple=False).squeeze(-1)
                 cr_idx = idx[cr_local]
                 target_c = torch.einsum("...mn,...n->...m", j_a[cr_local], y_a[cr_local]) - h_a[cr_local]
-                y_lin, lo_c, hi_c = project_on_linearization_metric(
-                    x_a[cr_local], j_a[cr_local], target_c, g_xa[cr_local], lo_d, hi_d, at_lower[cr_idx], at_upper[cr_idx]
+                y_lin, lo_c, hi_c = project_on_linearization(
+                    x_a[cr_local], j_a[cr_local], target_c, g_factor.select(cr_idx), lo_d, hi_d, at_lower[cr_idx], at_upper[cr_idx]
                 )
                 at_lower[cr_idx], at_upper[cr_idx] = lo_c, hi_c
                 qp_step = y_lin - y_a[cr_local]
@@ -254,7 +224,7 @@ class MetricClosestPointProjector:
                 opt_err[cr_local] = qp_step.abs().amax(dim=-1)
                 lbfgs.reset_indices(cr_idx)
 
-            g_dx = torch.matmul(g_xa, (y_a - x_a).unsqueeze(-1)).squeeze(-1)
+            g_dx = factor_a.apply(y_a - x_a)
             dir_deriv = 2.0 * (g_dx * step_a).sum(dim=-1)
             needs_step = (opt_err >= tol) & (dir_deriv < -PROJECTION_DESCENT_EPS * distance[idx].clamp(min=1.0))
             alive[idx[~needs_step]] = False
@@ -267,8 +237,9 @@ class MetricClosestPointProjector:
             alpha_p = torch.ones(len(pend_idx), dtype=x.dtype, device=x.device)
             for _ in range(PROJECTION_HALVINGS):
                 held_p = at_lower[pend_idx] | at_upper[pend_idx]
+                factor_p = g_factor.select(pend_idx)
                 trial_in = y_flat[pend_idx] + alpha_p.unsqueeze(-1) * step_p
-                trial_w, trial_hw, trial_jw = self._restorer.restore(
+                trial_w, trial_hw, trial_jw = self.restore(
                     trial_in.view(-1, horizon, n) if coupled else trial_in,
                     scale,
                     lo,
@@ -276,14 +247,13 @@ class MetricClosestPointProjector:
                     tol=restore_tol,
                     held=held_p.view(-1, horizon, n) if coupled else held_p,
                     max_iters=PROJECTION_ITERS,
-                    fixed_g_mat=g_x[pend_idx],
-                    fixed_g_chol=g_x_chol[pend_idx],
+                    fixed_factor=factor_p,
                 )
                 trial = trial_w.reshape(len(pend_idx), d_dim)
                 trial_h = trial_hw.reshape(len(pend_idx), m_eff)
                 trial_j = assemble_block_jacobian(trial_jw) if coupled else trial_jw
                 dx_t = trial - x_flat[pend_idx]
-                trial_dist = (dx_t * torch.matmul(g_x[pend_idx], dx_t.unsqueeze(-1)).squeeze(-1)).sum(dim=-1)
+                trial_dist = (dx_t * factor_p.apply(dx_t)).sum(dim=-1)
                 feasible = trial_h.abs().amax(dim=-1) < tol
                 accept = feasible & (trial_dist < distance[pend_idx] - alpha_p * decrease_p)
                 if bool(accept.any()):

@@ -176,6 +176,11 @@ class TaskConstraint(ABC):
     def sample_pose(self, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
         """Sample a feasible TCP pose ``(position (3,), rotation (3, 3))`` satisfying the constraint."""
 
+    @property
+    def mujoco_attachment(self) -> str | None:
+        """Optional MuJoCo end-effector attachment builder key (``None`` when no prop is attached)."""
+        return None
+
     def build_mesh_spec(self) -> dict[str, Any]:
         """Viewer-agnostic specification for rendering."""
         return {"type": "none"}

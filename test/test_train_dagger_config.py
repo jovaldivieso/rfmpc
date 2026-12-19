@@ -32,7 +32,6 @@ from learning.flow.pooled_pairs import PooledPairs
 from learning.flow.safe_source import PATH_SEGMENTS
 from learning.flow.unet_config import UnetConfig
 from learning.action_policy import PreparedTrainingData
-from learning.manifolds.euclidean_manifold import EuclideanManifold
 from learning.flow.flow_policy import FlowPolicy
 from learning.policy_factory import PolicyFactory
 from learning.policy_spec import PolicySpec
@@ -204,10 +203,33 @@ class DaggerEvalMetricsSummaryTests(unittest.TestCase):
                     "config": {"successes": 1, "total": 2, "rate": 50.0},
                     "random": {"successes": 1, "total": 2, "rate": 50.0},
                 },
-                "eval_failure_breakdown": {"timeout": 1, "solve_failure": 0, "collision": 1},
+                "eval_failure_breakdown": {"timeout": 1, "solve_failure": 0, "collision": 1, "cup_drop": 0},
                 "eval_mean_inference_ms": 12.5,
             },
         )
+
+    def test_to_dict_serializes_eval_physics_and_cup_metrics(self) -> None:
+        from learning.dagger.evaluation_plant import PhysicsEvalMetrics
+
+        physics = PhysicsEvalMetrics(
+            mean_rms_tracking_error_rad=0.001,
+            max_tracking_error_rad=0.004,
+            peak_torque_utilization=0.52,
+            physical_collision_episodes=1,
+            has_cup=True,
+            cup_intact_episodes=3,
+            cup_dropped_episodes=1,
+            mean_max_cup_slip_mm=2.5,
+            worst_cup_slip_mm=65.0,
+            mean_max_cup_tilt_deg=3.0,
+            worst_cup_tilt_deg=42.0,
+        )
+        d = self._metrics(cup_drop_failures=1, physics=physics).to_dict()
+        self.assertEqual(d["eval_failure_breakdown"]["cup_drop"], 1)
+        self.assertEqual(d["eval_physics"]["physical_collision_episodes"], 1)
+        self.assertEqual(d["eval_physics"]["cup_intact_episodes"], 3)
+        self.assertEqual(d["eval_physics"]["cup_dropped_episodes"], 1)
+        self.assertAlmostEqual(d["eval_physics"]["worst_cup_tilt_deg"], 42.0)
 
     def test_a_source_with_no_episodes_has_no_rate(self) -> None:
         by_source = self._metrics(config_successes=0, config_num_episodes=0).to_dict()["eval_success_by_source"]
@@ -218,7 +240,9 @@ class DaggerEvalMetricsSummaryTests(unittest.TestCase):
 
         self.assertEqual(set(empty), set(self._metrics().to_dict()))
         self.assertIsNone(empty["eval_success_rate"])
-        self.assertEqual(empty["eval_failure_breakdown"], {"timeout": 0, "solve_failure": 0, "collision": 0})
+        self.assertEqual(
+            empty["eval_failure_breakdown"], {"timeout": 0, "solve_failure": 0, "collision": 0, "cup_drop": 0}
+        )
         self.assertEqual(empty["eval_success_by_source"]["random"], {"successes": 0, "total": 0, "rate": None})
 
     def test_metrics_serialization_config_validation_and_atomic_persistence(self) -> None:
@@ -751,7 +775,7 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
     def test_the_training_of_a_round_adds_its_wall_time(self) -> None:
         trainer = self._setup_trainer("flow")
 
-        with mock.patch("learning.dagger.dataset_repository.LeRobotDataset"), mock.patch("learning.dagger.dataset_repository.DataLoader"), \
+        with mock.patch("learning.dagger.dataset_repository.LeRobotDataset", return_value=_IndexedDataset(2, self.PREDICTION_HORIZON)), \
                 mock.patch("learning.dagger.dagger_trainer.resolve_round_steps", return_value=(1, 1.0)), \
                 mock.patch.object(trainer, "train_policy_steps", return_value=0.5), \
                 mock.patch("learning.dagger.dagger_trainer.time.perf_counter", side_effect=[3.0, 8.5]), \
@@ -766,13 +790,13 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
         seen: list[int] = []
 
         def run_steps(loader: object, steps: int) -> float:
-            seen.extend(int(index) for batch in loader for index in batch)
+            del steps
+            seen.extend(int(idx) for obs, _, _ in loader for idx in obs["observation.environment_state"][:, 0].tolist())
             return 0.5
 
-        with mock.patch("learning.dagger.dataset_repository.LeRobotDataset", return_value=_IndexedDataset(len(finite))), \
+        with mock.patch("learning.dagger.dataset_repository.LeRobotDataset", return_value=_IndexedDataset(len(finite), self.PREDICTION_HORIZON)), \
                 mock.patch("learning.dagger.dagger_trainer.resolve_round_steps", return_value=(1, 1.0)) as resolve, \
                 mock.patch.object(trainer.policy, "prepare_training_data", return_value=prepared), \
-                mock.patch("learning.dagger.dataset_repository.create_collate_fn", return_value=lambda batch: [sample["index"] for sample in batch]), \
                 mock.patch.object(trainer, "train_policy_steps", side_effect=run_steps), \
                 contextlib.redirect_stdout(io.StringIO()) as output:
             trainer.train_on_aggregate("retrain", 3, 1.0)
@@ -790,24 +814,36 @@ class DaggerTrainerSetupAndCheckpointTests(unittest.TestCase):
 
     def test_a_safeflow_round_collates_its_batches_with_the_safe_pairs(self) -> None:
         trainer = self._setup_trainer("surfacesafeflow")
-        collate_extras = lambda indices: {}
+        seen_indices: list[np.ndarray] = []
+
+        def collate_extras(indices: np.ndarray) -> dict[str, torch.Tensor]:
+            seen_indices.append(indices.copy())
+            return {"paths": torch.zeros((len(indices), 1))}
+
         prepared = PreparedTrainingData(usable_mask=np.array([True, True]), collate_extras=collate_extras)
 
-        with mock.patch("learning.dagger.dataset_repository.LeRobotDataset", return_value=_IndexedDataset(2)), \
+        with mock.patch("learning.dagger.dataset_repository.LeRobotDataset", return_value=_IndexedDataset(2, self.PREDICTION_HORIZON)), \
                 mock.patch("learning.dagger.dagger_trainer.resolve_round_steps", return_value=(1, 1.0)), \
                 mock.patch.object(trainer.policy, "prepare_training_data", return_value=prepared), \
-                mock.patch.object(trainer, "train_policy_steps", return_value=0.5), \
-                mock.patch("learning.dagger.dataset_repository.create_collate_fn") as collate, \
+                mock.patch.object(trainer, "train_policy_steps", side_effect=lambda loader, steps: float(next(iter(loader))[2]["paths"].sum())), \
                 contextlib.redirect_stdout(io.StringIO()):
             trainer.train_on_aggregate("retrain", 3, 1.0)
 
-        collate.assert_called_once_with(self.PREDICTION_HORIZON, collate_extras)
+        self.assertEqual(len(seen_indices), 1)
+        self.assertEqual(sorted(seen_indices[0].tolist()), [0, 1])
 
     def test_a_safeflow_round_without_any_frame_with_a_path_is_rejected(self) -> None:
         trainer = self._setup_trainer("surfacesafeflow")
 
         with self.assertRaisesRegex(RuntimeError, "No valid frame of the dataset"):
             self._train_safeflow_round(trainer, [False, False])
+
+    def test_dataset_repository_rejects_non_contiguous_index_column(self) -> None:
+        dataset = _IndexedDataset(3, self.PREDICTION_HORIZON, indices=np.array([0, 2, 1], dtype=np.int64))
+        repo = DatasetRepository("local/test", Path("unused"), self.PREDICTION_HORIZON, 7)
+
+        with self.assertRaisesRegex(ValueError, "Dataset row positions"):
+            repo.build_train_loader(dataset, batch_size=2, seed=0, policy_type="flow")
 
     def test_a_finished_round_reports_the_time_since_it_started(self) -> None:
         trainer = DaggerTrainer(_minimal_dagger_config())
@@ -934,16 +970,30 @@ class _FakeRows:
 
 
 class _IndexedDataset:
-    """Frames that are their own indices."""
+    """Frames carrying their own index in ``observation.environment_state[:, 0]`` via ``hf_dataset``."""
 
-    def __init__(self, frames: int) -> None:
+    def __init__(
+        self, frames: int, horizon: int = 16, action_dim: int = 7, *, indices: np.ndarray | None = None
+    ) -> None:
         self._frames = frames
+        self.hf_dataset = self
+        self._table = {
+            "observation.environment_state": np.arange(frames, dtype=np.float32)[:, None],
+            "observation.state": np.zeros((frames, 1), dtype=np.float32),
+            "observation.history": np.zeros((frames, 1), dtype=np.float32),
+            "action": np.zeros((frames, horizon * action_dim), dtype=np.float32),
+            "index": np.arange(frames, dtype=np.int64) if indices is None else np.asarray(indices, dtype=np.int64),
+        }
+
+    def with_format(self, fmt: str) -> _IndexedDataset:
+        del fmt
+        return self
+
+    def __getitem__(self, item: object) -> dict[str, np.ndarray]:
+        return {key: val[item] for key, val in self._table.items()}
 
     def __len__(self) -> int:
         return self._frames
-
-    def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
-        return {"index": torch.tensor([index])}
 
 
 class _FramePaths:
@@ -998,7 +1048,6 @@ class _FakePooledPairs(_FakeSafeSource):
         sobolev_alpha: float = 1.0,
         use_surface_projector: bool = False,
         use_obstacle_manifold: bool = False,
-        use_dynamics_only_projector: bool = False,
         geodesic_interpolation: str = "pchip_cone",
     ) -> None:
         super().__init__(horizon, 2)
@@ -1009,7 +1058,6 @@ class _FakePooledPairs(_FakeSafeSource):
         self.sobolev_alpha = sobolev_alpha
         self.use_surface_projector = use_surface_projector
         self.use_obstacle_manifold = use_obstacle_manifold
-        self.use_dynamics_only_projector = use_dynamics_only_projector
         self.geodesic_interpolation = geodesic_interpolation
         _FakePooledPairs.instances.append(self)
 
@@ -1040,7 +1088,6 @@ class FlowTrainingPreparerSafePairsTests(unittest.TestCase):
         preparer = FlowTrainingPreparer(
             simulator=sim,  # type: ignore[arg-type]
             planner_config={"system": "fake"},
-            manifold=EuclideanManifold(),
             prediction_horizon=self.HORIZON,
             position_scale=torch.ones(self.POSITION_DIM),
             use_safe_paths=use_safe_paths,
@@ -1250,6 +1297,50 @@ class FlowTrainingPreparerSafePairsTests(unittest.TestCase):
 
         with self.assertRaises(FileNotFoundError):
             resolve_dataset_mode("local/ds", existing / "missing_dataset", ckpt, 123)
+
+    def test_preload_hf_tensors_slices_before_copy_to_writable_float32(self) -> None:
+        obs_env = np.arange(12, dtype=np.float64).reshape(4, 3)
+        obs_state = np.arange(8, dtype=np.float64).reshape(4, 2)
+        obs_hist = np.arange(16, dtype=np.float64).reshape(4, 4)
+        actions = np.arange(4 * 2 * 3, dtype=np.float64).reshape(4, 6)
+        for arr in (obs_env, obs_state, obs_hist, actions):
+            arr.setflags(write=False)
+
+        class ReadOnlyDataset:
+            def __init__(self) -> None:
+                self.hf_dataset = self
+                self._table = {
+                    "observation.environment_state": obs_env,
+                    "observation.state": obs_state,
+                    "observation.history": obs_hist,
+                    "action": actions,
+                    "index": np.arange(4, dtype=np.int64),
+                }
+
+            def with_format(self, fmt: str) -> ReadOnlyDataset:
+                del fmt
+                return self
+
+            def __getitem__(self, item: object) -> dict[str, np.ndarray]:
+                return {key: val[item] for key, val in self._table.items()}
+
+            def __len__(self) -> int:
+                return 4
+
+        repo = DatasetRepository("local/test", Path("unused"), prediction_horizon=2, position_dim=3)
+        obs_tensors, action_tensors, usable = repo._preload_hf_tensors(ReadOnlyDataset(), np.array([1, 3], dtype=np.int64))
+        self.assertEqual(usable.tolist(), [1, 3])
+        self.assertEqual(obs_tensors["observation.environment_state"].dtype, torch.float32)
+        self.assertTrue(obs_tensors["observation.environment_state"].is_contiguous())
+        self.assertEqual(action_tensors.dtype, torch.float32)
+        self.assertTrue(action_tensors.is_contiguous())
+        self.assertEqual(tuple(action_tensors.shape), (2, 2, 3))
+        np.testing.assert_allclose(obs_tensors["observation.environment_state"].numpy(), obs_env[[1, 3]].astype(np.float32))
+        np.testing.assert_allclose(action_tensors.numpy(), actions[[1, 3]].reshape(2, 2, 3).astype(np.float32))
+        obs_tensors["observation.environment_state"][0, 0] = -1.0
+        action_tensors[0, 0, 0] = -2.0
+        self.assertEqual(float(obs_env[1, 0]), 3.0)
+        self.assertEqual(float(actions[1, 0]), 6.0)
 
     def test_open_writer_resumes_existing_dataset_even_when_start_with_aggregation_is_true(self) -> None:
         existing = Path(self.enterContext(tempfile.TemporaryDirectory()))

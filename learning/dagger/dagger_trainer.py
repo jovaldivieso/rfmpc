@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import copy
-import gc
 import time
+from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Mapping
+from typing import Any
 
-import numpy as np
 import torch
 from tqdm.auto import tqdm
 
@@ -16,32 +15,28 @@ from learning.dagger.exponential_moving_average import ExponentialMovingAverage
 from learning.policy_factory import PolicyFactory
 from learning.policy_spec import PolicySpec
 from planning.config import validate_system_config
-from planning.planner_factory import PlannerFactory
-from systems.rollout.position_history import PositionHistory
 from systems.rollout.seed_utils import default_action_noise_seed_for_config
 from systems.system_factory import SystemFactory
 from systems.system_simulator import SystemSimulator
 
-if TYPE_CHECKING:
-    from torch.utils.data import DataLoader
-
 from .checkpoint_store import CheckpointStore
-from .collection import collect_dagger_rollouts
+from .collection import run_aggregation_round
 from .dagger_config import DaggerConfig
 from .dagger_eval_metrics import DaggerEvalMetrics
 from .dataset_coverage import CoverageMetrics, DatasetCoverage
 from .dataset_repository import DatasetRepository
 from .episode_starts import EpisodeStarts
 from .evaluation import evaluate_policy_rollouts
-from .policy_action import build_policy_actions
 from .rollout_pool import RolloutWorkerSpec
 from .round_summary import RoundTiming, append_round_summary
 from .utils import (
     apply_config_overrides,
     evaluation_seed_specs,
     print_rollout_metrics,
+    print_training_banner,
     resolve_initial_state_seed,
     resolve_round_steps,
+    select_training_device,
     set_seed,
     with_seeded_initial_state_config,
 )
@@ -87,12 +82,7 @@ class DaggerTrainer:
             self.cfg.seed,
         )
         self.simulator = SystemFactory.create(self.seeded_config["system"], self.seeded_config)
-        if torch.cuda.is_available():
-            self.device = torch.device("cuda")
-        elif torch.backends.mps.is_available():
-            self.device = torch.device("mps")
-        else:
-            self.device = torch.device("cpu")
+        self.device = select_training_device()
 
         self.action_noise_seed = default_action_noise_seed_for_config(self.seeded_config)
         self.initial_state_seed = resolve_initial_state_seed(self.seeded_config, self.cfg.seed)
@@ -122,30 +112,9 @@ class DaggerTrainer:
             self._load_init_checkpoint(self.cfg.init_checkpoint)
 
         self.cfg.checkpoint_dir.mkdir(parents=True, exist_ok=True)
-
-        print(f"Starting DAgger training for {self.seeded_config['system']} ({self.cfg.policy_type})")
-        print(f"Device: {self.device} (rollouts on {ROLLOUT_DEVICE}); dataset_root={self.cfg.dataset_root}")
-        print(
-            "Schedule: "
-            f"rounds={self.cfg.dagger_iterations}, "
-            f"trajectories_per_round={self.cfg.trajectories_per_iteration}, "
-            f"steps_per_trajectory={self.cfg.steps_per_trajectory}, "
-            f"target_epochs={self.cfg.target_epochs_per_round}, "
-            f"expert_beta={self.cfg.expert_beta_per_iteration}"
+        print_training_banner(
+            self.seeded_config["system"], self.cfg, self.device, ROLLOUT_DEVICE, self.action_noise_seed
         )
-        print(
-            "Noise: "
-            f"aggregation_std={self.cfg.action_noise_std:.6f}, "
-            f"eval_std={self.cfg.eval_action_noise_std:.6f}, "
-            f"seed={self.action_noise_seed}"
-        )
-        if self.cfg.start_with_aggregation:
-            if self.cfg.dataset_root.exists():
-                print("Mode: continue DAgger collection on existing dataset (skipping initial offline pretraining)")
-            else:
-                print("Mode: fresh DAgger collection before any offline pretraining")
-        else:
-            print("Mode: resume from existing expert dataset")
 
     def _load_init_checkpoint(self, path: Path) -> None:
         """Load weights, EMA, and optimizer state from ``path`` after validating architecture metadata."""
@@ -166,7 +135,7 @@ class DaggerTrainer:
         )
         print(f"Initialized from {path} (iteration {iteration})")
 
-    def train_policy_steps(self, dataloader: DataLoader, num_steps: int) -> float:
+    def train_policy_steps(self, dataloader: Iterable[Any], num_steps: int) -> float:
         if self.policy is None or self.optimizer is None or self.device is None:
             raise RuntimeError("Trainer is not set up.")
         self.policy.network.train()
@@ -176,28 +145,31 @@ class DaggerTrainer:
             self.optimizer, T_max=2 * num_steps, eta_min=MIN_LEARNING_RATE
         )
         running_loss = 0.0
-        iterator = iter(dataloader)
-        with tqdm(range(1, num_steps + 1), desc="Train steps", leave=False, dynamic_ncols=True) as progress:
-            for step in progress:
-                try:
-                    batch = next(iterator)
-                except StopIteration:
-                    iterator = iter(dataloader)
-                    batch = next(iterator)
-                observations, targets, extras = batch
-                observations = {key: value.to(self.device) for key, value in observations.items()}
-                targets = targets.to(self.device)
-                self.optimizer.zero_grad()
-                loss = self.policy.compute_loss(observations, targets, extras)
-                loss.backward()
-                self.optimizer.step()
-                scheduler.step()
-                assert self.ema is not None
-                self.ema.update(self.policy.network)
+        iterator: Any = iter(dataloader)
+        try:
+            with tqdm(range(1, num_steps + 1), desc="Train steps", leave=False, dynamic_ncols=True) as progress:
+                for step in progress:
+                    try:
+                        batch = next(iterator)
+                    except StopIteration:
+                        iterator = iter(dataloader)
+                        batch = next(iterator)
+                    observations, targets, extras = batch
+                    observations = {key: value.to(self.device) for key, value in observations.items()}
+                    targets = targets.to(self.device)
+                    self.optimizer.zero_grad()
+                    loss = self.policy.compute_loss(observations, targets, extras)
+                    loss.backward()
+                    self.optimizer.step()
+                    scheduler.step()
+                    assert self.ema is not None
+                    self.ema.update(self.policy.network)
 
-                step_loss = float(loss.item())
-                running_loss += step_loss
-                progress.set_postfix(loss=f"{step_loss:.6f}", mean=f"{running_loss / float(step):.6f}")
+                    step_loss = float(loss.item())
+                    running_loss += step_loss
+                    progress.set_postfix(loss=f"{step_loss:.6f}", mean=f"{running_loss / float(step):.6f}")
+        finally:
+            iterator = None
         self.policy.network.eval()
         return running_loss / float(num_steps)
 
@@ -231,7 +203,10 @@ class DaggerTrainer:
         )
         print(f"Training on {num_training_frames} of {len(dataset)} aggregated frames")
         print(f"  optimizer_steps={steps} (~{approx:.2f} epochs at batch_size={self.cfg.batch_size})")
-        mean_loss = self.train_policy_steps(loader, steps)
+        try:
+            mean_loss = self.train_policy_steps(loader, steps)
+        finally:
+            loader.close()
         print(f"  mean_step_loss={mean_loss:.6f}")
         self.timing.add_training(time.perf_counter() - started)
         return mean_loss
@@ -302,24 +277,20 @@ class DaggerTrainer:
 
         self._sync_rollout_policy()
         policy = self.rollout_policy
-
-        def action_fn(obs: np.ndarray, history: np.ndarray) -> np.ndarray:
-            return build_policy_actions(simulator, policy, obs, history, ROLLOUT_DEVICE)
-
         metrics = evaluate_policy_rollouts(
             simulator,
             self.cfg.eval_episodes,
             self.cfg.eval_steps or self.cfg.steps_per_trajectory,
             self.cfg.eval_seed_start,
-            action_fn,
-            self.cfg.history_length,
-            reset_fn=policy.reset,
+            history_length=self.cfg.history_length,
             action_noise_std=self.cfg.eval_action_noise_std,
             action_noise_seed=self.action_noise_seed,
             initial_states=self.cfg.initial_states,
             goal_states=self.cfg.goal_states,
             num_workers=self.cfg.num_workers,
             worker_spec=self._worker_spec(eval_config, need_expert=False, need_policy=True),
+            execution_horizon=policy.execution_horizon,
+            policy=policy,
         )
         if metrics is not None:
             print_rollout_metrics(label, "eval", metrics)
@@ -338,9 +309,7 @@ class DaggerTrainer:
         )
         simulator = SystemFactory.create(config["system"], config)
         starts = EpisodeStarts.from_specs(simulator, self.cfg.initial_states, self.cfg.goal_states)
-        queries = np.array(
-            [self._start_features(simulator, starts.begin(simulator, index, seed)) for index, seed in enumerate(seeds)]
-        )
+        queries = DatasetCoverage.start_queries(simulator, starts, seeds, self.cfg.history_length)
         result = coverage.measure(queries)
         print(
             f"Coverage of the evaluation starts: median distance {result.median:.2f}, "
@@ -348,12 +317,6 @@ class DaggerTrainer:
         )
         self.timing.coverage = time.perf_counter() - started
         return result
-
-    def _start_features(self, simulator: SystemSimulator, initial_state: np.ndarray) -> np.ndarray:
-        history = PositionHistory(simulator.n, self.cfg.history_length)
-        history.reset(initial_state)
-        observed = simulator.policy_observation(simulator.observe(initial_state), history.flat)
-        return np.concatenate([observed["observation.environment_state"], observed["observation.history"]])
 
     def save_round_summary(
         self,
@@ -405,6 +368,26 @@ class DaggerTrainer:
         latest_checkpoint, iteration_checkpoint = self._checkpoints.save(training_round, data)
         print(f"Saved checkpoints: {latest_checkpoint} and {iteration_checkpoint}")
 
+    def _record_round(
+        self,
+        round_index: int,
+        train_loss: float | None,
+        eval_metrics: DaggerEvalMetrics | None,
+        coverage: CoverageMetrics | None,
+        aggregation_metrics: DaggerEvalMetrics | None = None,
+    ) -> None:
+        self.save_checkpoints(training_round=round_index)
+        self.save_round_summary(
+            round_index=round_index,
+            train_loss=train_loss,
+            eval_metrics=eval_metrics,
+            aggregation_metrics=aggregation_metrics,
+            latest_checkpoint=str(self._checkpoints.latest_path()),
+            iteration_checkpoint=str(self._checkpoints.iteration_path(round_index)),
+            timing=self._finish_round(),
+            coverage=coverage,
+        )
+
     def run(self) -> None:
         self.setup()
         assert self.simulator is not None and self.policy is not None
@@ -418,18 +401,7 @@ class DaggerTrainer:
                 self.cfg.target_epochs_per_round[0],
             )
             initial = self.evaluate_current_policy(f"Round 0 {self.cfg.policy_type} evaluation")
-            initial_coverage = self.measure_coverage()
-
-            self.save_checkpoints(0)
-            self.save_round_summary(
-                round_index=0,
-                train_loss=initial_loss,
-                eval_metrics=initial,
-                latest_checkpoint=str(self._checkpoints.latest_path()),
-                iteration_checkpoint=str(self._checkpoints.iteration_path(0)),
-                timing=self._finish_round(),
-                coverage=initial_coverage,
-            )
+            self._record_round(0, initial_loss, initial, self.measure_coverage())
             if self.cfg.dagger_iterations == 0:
                 print("No DAgger refinements requested (--dagger-iterations 0).")
                 return
@@ -453,87 +425,30 @@ class DaggerTrainer:
                 display = index
                 print(f"\n=== DAgger refinement {display}/{self.cfg.dagger_iterations}: aggregate ===")
 
-            mode = (
-                self.cfg.training_curriculum[schedule]
-                if self.cfg.training_curriculum is not None
-                else ("config" if self.cfg.initial_states or self.cfg.goal_states else "random")
-            )
-            round_initial_states = self.cfg.initial_states if mode == "config" else None
-            round_goal_states = self.cfg.goal_states if mode == "config" else None
-            round_initial_state_seed = (
-                self.cfg.round_seeds[schedule]
-                if self.cfg.round_seeds is not None
-                else self.initial_state_seed
-            )
             collection_config = apply_config_overrides(
                 self._apply_runtime_config_overrides(copy.deepcopy(dict(self.seeded_config))), {"randomize_goal": True}
             )
-            print(f"Aggregation goal source: {mode}")
-
             collection_started = time.perf_counter()
-            simulator = SystemFactory.create(collection_config["system"], collection_config)
-            planner = PlannerFactory.create(collection_config["expert"], simulator, collection_config)
-
-            round_beta = self.cfg.expert_beta_per_iteration[schedule]
-            print(f"Aggregation execution policy: expert_beta={round_beta:.3f}")
-
-            features = build_dataset_features(simulator, self.prediction_horizon, self.cfg.history_length)
-            writer = self._dataset_repo().open_writer(
-                fps=int(1 / simulator.dt),
-                features=features,
-                start_with_aggregation=self.cfg.start_with_aggregation,
+            assert self.rollout_policy is not None
+            self._sync_rollout_policy()
+            metrics = run_aggregation_round(
+                self.cfg,
+                collection_config,
+                self._dataset_repo(),
+                self.rollout_policy,
+                self._worker_spec(
+                    collection_config,
+                    need_expert=True,
+                    need_policy=self.cfg.expert_beta_per_iteration[schedule] < 1.0,
+                ),
+                ROLLOUT_DEVICE,
+                schedule=schedule,
+                display=display,
+                initial_state_seed=self.initial_state_seed,
+                action_noise_seed=self.action_noise_seed,
+                prediction_horizon=self.prediction_horizon,
             )
-
-            try:
-                assert self.rollout_policy is not None
-
-                def action_fn(obs: np.ndarray, history: np.ndarray) -> np.ndarray:
-                    return build_policy_actions(simulator, self.rollout_policy, obs, history, ROLLOUT_DEVICE)
-
-                self._sync_rollout_policy()
-                metrics = collect_dagger_rollouts(
-                    simulator=simulator,
-                    expert_planner=planner,
-                    dataset_writer=writer,
-                    trajectories_per_iteration=self.cfg.trajectories_per_iteration[schedule],
-                    steps_per_trajectory=self.cfg.steps_per_trajectory,
-                    action_noise_std=self.cfg.action_noise_std,
-                    action_noise_seed=self.action_noise_seed,
-                    initial_state_seed=round_initial_state_seed,
-                    initial_states=round_initial_states,
-                    goal_states=round_goal_states,
-                    expert_mixing_beta=round_beta,
-                    prediction_horizon=self.prediction_horizon,
-                    history_length=self.cfg.history_length,
-                    execution_horizon=self.cfg.execution_horizon,
-                    round_index=schedule,
-                    restart_initial_state_round=self.cfg.restart_round_seed,
-                    policy_action_fn=action_fn,
-                    policy_reset_fn=self.rollout_policy.reset,
-                    policy_external_step_fn=self.rollout_policy.notify_external_step,
-                    num_workers=self.cfg.num_workers,
-                    worker_spec=self._worker_spec(
-                        collection_config,
-                        need_expert=True,
-                        need_policy=round_beta < 1.0,
-                    ),
-                )
-                if metrics.num_episodes == 0:
-                    raise RuntimeError("DAgger aggregation produced no valid episodes; skipping retraining.")
-            finally:
-                writer.finalize()
-                del writer
-                gc.collect()
             self.timing.collection = time.perf_counter() - collection_started
-
-            print_rollout_metrics(
-                label=f"Round {display} aggregation"
-                if self.cfg.start_with_aggregation
-                else f"Refinement {display} aggregation",
-                prefix="aggregation",
-                metrics=metrics,
-            )
-            print(f"aggregation_goal_source: {mode}")
 
             train_loss = self.train_on_aggregate(
                 f"DAgger round {display}/{self.cfg.dagger_iterations}: retrain"
@@ -544,19 +459,7 @@ class DaggerTrainer:
             )
             stage = "Round" if self.cfg.start_with_aggregation else "Refinement"
             eval_metrics = self.evaluate_current_policy(f"{stage} {display} {self.cfg.policy_type} evaluation")
-            coverage = self.measure_coverage()
-
-            self.save_checkpoints(training_round=index)
-            self.save_round_summary(
-                round_index=index,
-                train_loss=train_loss,
-                eval_metrics=eval_metrics,
-                aggregation_metrics=metrics,
-                latest_checkpoint=str(self._checkpoints.latest_path()),
-                iteration_checkpoint=str(self._checkpoints.iteration_path(index)),
-                timing=self._finish_round(),
-                coverage=coverage,
-            )
+            self._record_round(index, train_loss, eval_metrics, self.measure_coverage(), aggregation_metrics=metrics)
 
 
 __all__ = [

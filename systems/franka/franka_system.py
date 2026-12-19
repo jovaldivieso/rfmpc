@@ -41,7 +41,7 @@ from .franka_config import (
 from .franka_kinematics import franka_kinematics
 from .franka_model import Q_READY, TCP_FRAME, build_model, build_robot
 from systems.dynamics.plant_limits import PlantLimits
-from systems.dynamics.triple_integrator_base import TripleIntegratorBase
+from systems.dynamics.triple_integrator_base import SerialChainSpec, TripleIntegratorBase
 from systems.manifolds.task_constraint_factory import TaskConstraintFactory
 from .surface_sampler import SurfaceSampler
 from .workspace_sampler import WorkspaceSampler, workspace_contains
@@ -91,6 +91,9 @@ class FrankaSystem(TripleIntegratorBase):
         self._data = model.createData()
         self.kinematics = kinematics
         self.tcp_id = model.getFrameId(TCP_FRAME)
+        self._serial_chain_spec = SerialChainSpec(
+            model=self.model, tcp_id=self.tcp_id, sphere_specs=tuple(self.kinematics.sphere_specs)
+        )
         if "surface" in fields:
             self.surface = TaskConstraintFactory.create(fields["surface"])
             self.sampler = SurfaceSampler(
@@ -115,6 +118,10 @@ class FrankaSystem(TripleIntegratorBase):
         self._cached_goal: np.ndarray | None = None  # the goal whose joint configuration is cached, and that configuration
         self._cached_q_goal: np.ndarray | None = None
         self._cached_goal_candidates: tuple[np.ndarray, list[np.ndarray]] | None = None
+
+    @property
+    def serial_chain_spec(self) -> SerialChainSpec:
+        return self._serial_chain_spec
 
     @property
     def environment_dim(self) -> int:
@@ -215,27 +222,6 @@ class FrankaSystem(TripleIntegratorBase):
         pin.forwardKinematics(self.model, self._data, q)
         pin.updateFramePlacements(self.model, self._data)
         return self._data.oMf[self.tcp_id].copy()
-
-    def compute_goal_task_error(self, q: np.ndarray, goal: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
-        """The pose error of the TCP to the goal as the logarithm ``xi = log(T^-1 T_goal)`` in se(3) (translation part
-        ``rho``, rotation vector ``phi``, in the TCP frame, like the policy observes the goal), its 6 x n Jacobian in ``q``
-        with ``xi(q + dq) = xi(q) - J dq`` to first order, and the distance [m] of the TCP to the goal position.
-
-        With the twist ``nu = J_b dq`` of the TCP in its own frame (the body Jacobian), ``T`` moves as ``T exp(nu)``, so
-        ``T^-1 T_goal`` moves as ``exp(-nu) T^-1 T_goal``, a left perturbation: ``d xi = -J_l(xi)^-1 nu`` (``J_l`` the left
-        Jacobian of SE(3)). ``rho`` is the translation of the screw that carries the TCP onto the goal, which couples to
-        the rotation; it equals the position error in the TCP frame when there is no rotation error.
-        """
-        q_arr = np.asarray(q, dtype=float)[: self.n]
-        return self.kinematics.compute_se3_error_and_jacobian(q_arr, self.decode_pose_vector(goal))
-
-    def compute_goal_task_errors_along(
-        self, q_trajectory: np.ndarray, goal: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Batched SE(3) goal errors, Jacobians, and distances along ``q_trajectory (H, n)``."""
-        return self.kinematics.compute_se3_errors_and_jacobians_along(
-            np.asarray(q_trajectory, dtype=float)[:, : self.n], self.decode_pose_vector(goal)
-        )
 
     def tcp_position(self, q: np.ndarray) -> np.ndarray:
         """The 3-D position of the TCP in configuration ``q`` (what the viewers draw)."""

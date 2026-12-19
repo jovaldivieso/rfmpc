@@ -7,7 +7,7 @@ from collections.abc import Callable
 import torch
 
 from learning.manifolds.manifold_tangent_projector import ManifoldTangentProjector
-from learning.manifolds.trajectory_metric import solve_with_cholesky
+from learning.manifolds.trajectory_metric import MetricFactor
 
 BFGS_CURVATURE_EPS = 1e-10  # cautious BFGS curvature threshold s^T u > eps ||s|| ||u||
 BFGS_NORM_FLOOR = 1e-36  # guards zero-norm curvature products in BFGS scaling
@@ -44,8 +44,7 @@ class RiemannianLbfgsMemory:
         g_a: torch.Tensor,
         j_a: torch.Tensor,
         held_a: torch.Tensor,
-        g_x: torch.Tensor,
-        g_x_chol: torch.Tensor,
+        metric_factor: MetricFactor,
         eye_m: torch.Tensor,
         tangent_projector: ManifoldTangentProjector,
         project_unheld: Callable[[torch.Tensor, torch.Tensor | None], tuple[torch.Tensor, torch.Tensor]] | None,
@@ -54,20 +53,20 @@ class RiemannianLbfgsMemory:
         hp = self.has_prev[idx]
         if bool(hp.any()):
             hp_idx = idx[hp]
-            g_xh = g_x[hp_idx]
+            factor_h = metric_factor.select(hp_idx)
             if project_unheld is not None:
                 s_k, _ = project_unheld(y_a[hp] - self.prev_y[hp_idx], hp)
                 pg_proj, _ = project_unheld(self.prev_g[hp_idx], hp)
             else:
                 s_k, _ = tangent_projector.project_free_tangent(
-                    j_a[hp], held_a[hp], y_a[hp] - self.prev_y[hp_idx], eye_m, g_mat=g_xh, g_chol=g_x_chol[hp_idx]
+                    j_a[hp], held_a[hp], y_a[hp] - self.prev_y[hp_idx], eye_m, metric_factor=factor_h
                 )
                 pg_proj, _ = tangent_projector.project_free_tangent(
-                    j_a[hp], held_a[hp], self.prev_g[hp_idx], eye_m, g_mat=g_xh, g_chol=g_x_chol[hp_idx]
+                    j_a[hp], held_a[hp], self.prev_g[hp_idx], eye_m, metric_factor=factor_h
                 )
             u_k = g_a[hp] - pg_proj
-            s_cov = torch.matmul(g_xh, s_k.unsqueeze(-1)).squeeze(-1)
-            u_cov = torch.matmul(g_xh, u_k.unsqueeze(-1)).squeeze(-1)
+            s_cov = factor_h.apply(s_k)
+            u_cov = factor_h.apply(u_k)
             su = (s_k * u_cov).sum(dim=-1)
             uu = (u_k * u_cov).sum(dim=-1)
             ss = (s_k * s_cov).sum(dim=-1)
@@ -100,14 +99,14 @@ class RiemannianLbfgsMemory:
         self.has_prev[idx] = True
 
     def compute_raw_step(
-        self, idx: torch.Tensor, g_a: torch.Tensor, g_xa: torch.Tensor, g_x_chol_a: torch.Tensor
+        self, idx: torch.Tensor, g_a: torch.Tensor, factor_a: MetricFactor
     ) -> torch.Tensor:
         """Compute unprojected two-loop L-BFGS descent direction ``-H_k g_a`` (Nocedal 1980)."""
         hl = self.hist_len[idx]
         max_h = int(hl.max().item())
         if max_h == 0:
             return -g_a
-        q_vec = torch.matmul(g_xa, g_a.unsqueeze(-1)).squeeze(-1)
+        q_vec = factor_a.apply(g_a)
         alphas: list[torch.Tensor] = [torch.empty(0, dtype=g_a.dtype, device=g_a.device)] * max_h
         for k in range(max_h - 1, -1, -1):
             s_k_h = self.s_hist[idx, k]
@@ -117,7 +116,7 @@ class RiemannianLbfgsMemory:
             a_k = rho_k_h * (s_k_h * q_vec).sum(dim=-1) * active_k
             q_vec = q_vec - a_k.unsqueeze(-1) * u_k_h
             alphas[k] = a_k
-        r_vec = self.init_gamma[idx].unsqueeze(-1) * solve_with_cholesky(g_x_chol_a, q_vec)
+        r_vec = self.init_gamma[idx].unsqueeze(-1) * factor_a.solve(q_vec)
         for k in range(max_h):
             s_k_h = self.s_hist[idx, k]
             u_k_h = self.u_cov_hist[idx, k]

@@ -17,7 +17,7 @@ from learning.manifolds.obstacle_clearance_model import (
     CLEARANCE_SLACK_PENALTY,
     ObstacleClearanceModel,
 )
-from learning.manifolds.trajectory_metric import TrajectoryMetric
+from learning.manifolds.trajectory_metric import MetricFactor, TrajectoryMetric
 
 OBSTACLE_CLEARANCE_TOL = 1e-4  # [m] acceptable residual penetration after retraction/projection
 SQP_ACTIVE_MARGIN = 0.02  # [m] clearance margin below which obstacle/body rows enter the SQP subproblem
@@ -53,12 +53,7 @@ class ObstacleSqpProjector:
         self, q_items: torch.Tensor, scale_64: torch.Tensor, coupled: bool
     ) -> list[np.ndarray | None]:
         """Compute per-item float64 metric matrices ``G(x)`` (``None`` when Euclidean)."""
-        if self._metric.is_euclidean:
-            return [None] * len(q_items)
-        metric_in = q_items.unsqueeze(-2) if (not coupled and self._metric.is_temporally_coupled) else q_items
-        g_t = self._metric.compute_metric_matrix(metric_in, scale_64)
-        g_np = g_t.detach().cpu().numpy().astype(np.float64)
-        return [g_np[idx] for idx in range(len(q_items))]
+        return self._metric.compute_item_metrics_numpy(q_items, scale_64, coupled=coupled)
 
     @staticmethod
     def _cap_step_by_config(dy: np.ndarray, scale_np: np.ndarray, n: int) -> np.ndarray:
@@ -397,8 +392,7 @@ class ObstacleSqpProjector:
         self,
         q_trial_sub: torch.Tensor,
         hit_bound_sub: torch.Tensor,
-        g_nodes_sub: torch.Tensor | None,
-        g_chol_sub: torch.Tensor | None,
+        node_factor_sub: MetricFactor,
         anchor_np: np.ndarray,
         g_ref_np: np.ndarray,
         a_ref_np: np.ndarray,
@@ -418,16 +412,14 @@ class ObstacleSqpProjector:
         tail_shape = q_trial_sub.shape[2:]
         n = q_trial_sub.shape[-1]
         scale_np = scale_64.numpy()
-        g_mat_arg = None if g_nodes_sub is None else g_nodes_sub.reshape(-1, d_dim, d_dim)
-        g_chol_arg = None if g_chol_sub is None else g_chol_sub.reshape(-1, d_dim, d_dim)
+        flat_factor = node_factor_sub.flatten_knots()
         y_b, h_b, j_b = restore_fn(
             q_trial_sub.reshape(-1, *tail_shape),
             scale_64,
             lo,
             hi,
             held=hit_bound_sub.reshape(-1, *tail_shape),
-            fixed_g_mat=g_mat_arg,
-            fixed_g_chol=g_chol_arg,
+            fixed_factor=flat_factor,
         )
         y_np = y_b.view(np_sub, interior_k, *tail_shape).numpy()
         g_lin = g_ref_np + np.einsum(
@@ -439,13 +431,16 @@ class ObstacleSqpProjector:
 
         j_np = (assemble_block_jacobian(j_b) if coupled else j_b).view(np_sub, interior_k, m_eff, d_dim).numpy()
         h_np = h_b.view(np_sub, interior_k, m_eff).numpy()
-        gn_np = None if g_nodes_sub is None else g_nodes_sub.numpy()
-        gc_np = None if g_chol_sub is None else g_chol_sub.numpy()
         zero_d = np.zeros(d_dim, dtype=np.float64)
         lo_flat = np.tile(lo.numpy(), horizon) if coupled else lo.numpy()
         hi_flat = np.tile(hi.numpy(), horizon) if coupled else hi.numpy()
+        fix_coords = np.argwhere(need_fix)
+        flat_indices = fix_coords[:, 0] * interior_k + fix_coords[:, 1]
+        total_items = np_sub * interior_k
+        fix_metrics = flat_factor.slice_matrix_numpy(flat_indices, total_items)
+        fix_factors = flat_factor.slice_cholesky_numpy(flat_indices, total_items)
 
-        for bi, ki in np.argwhere(need_fix):
+        for fix_pos, (bi, ki) in enumerate(fix_coords):
             rows_c: list[np.ndarray] = []
             rhs_b: list[float] = []
             if coupled:
@@ -461,14 +456,14 @@ class ObstacleSqpProjector:
                     rhs_b.append(float(-g_lin[bi, ki, p_idx]))
             if rows_c:
                 dy = solve_metric_equality_inequality_qp(
-                    None if gn_np is None else gn_np[bi, ki],
+                    fix_metrics[fix_pos],
                     j_np[bi, ki],
                     h_np[bi, ki],
                     zero_d,
                     np.stack(rows_c),
                     np.asarray(rhs_b, dtype=np.float64),
                     CLEARANCE_SLACK_PENALTY,
-                    g_factor=None if gc_np is None else (gc_np[bi, ki], True),
+                    g_factor=fix_factors[fix_pos],
                 )
                 y_np[bi, ki] = np.clip(y_np[bi, ki].reshape(-1) + dy, lo_flat, hi_flat).reshape(tail_shape)
         return restore_fn(
@@ -476,6 +471,5 @@ class ObstacleSqpProjector:
             scale_64,
             lo,
             hi,
-            fixed_g_mat=g_mat_arg,
-            fixed_g_chol=g_chol_arg,
+            fixed_factor=flat_factor,
         )

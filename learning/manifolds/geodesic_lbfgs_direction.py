@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import torch
 
-from learning.manifolds.trajectory_metric import TrajectoryMetric, factorize_spd_cholesky, solve_with_cholesky
+from learning.manifolds.trajectory_metric import MetricFactor
 
 GEODESIC_GN_CG_ITERS = 8  # PCG iterations on the coupled block-tridiagonal tangent-space Gauss-Newton system
 GEODESIC_LBFGS_HISTORY = 6  # cautious vector-transported Riemannian L-BFGS history length across the curve
@@ -15,65 +15,6 @@ GEODESIC_CURVATURE_EPS = 1e-10  # cautious L-BFGS curvature threshold s^T u > ep
 GEODESIC_NORM_FLOOR = 1e-30  # guards zero-norm inner products in PCG and L-BFGS
 
 SubsetTangentProjectFn = Callable[[torch.Tensor, torch.Tensor | None], torch.Tensor]
-
-
-def compute_curve_energy(
-    full: torch.Tensor, metric: TrajectoryMetric, scale_64: torch.Tensor, segments: int
-) -> torch.Tensor:
-    if metric.is_euclidean:
-        diff = full[:, 1:] - full[:, :-1]
-        return 0.5 * float(segments) * (diff * diff).sum(dim=tuple(range(1, diff.ndim)))
-    return metric.compute_curve_energy(full, scale_64)
-
-
-def compute_work_metric(
-    q_work: torch.Tensor, metric: TrajectoryMetric, scale_64: torch.Tensor, coupled: bool
-) -> torch.Tensor:
-    if not coupled and metric.is_temporally_coupled:
-        return metric.compute_metric_matrix(q_work.unsqueeze(-2), scale_64)
-    return metric.compute_metric_matrix(q_work, scale_64)
-
-
-def compute_curve_metric_and_grad(
-    full: torch.Tensor,
-    x0_a: torch.Tensor,
-    q_a: torch.Tensor,
-    x1_a: torch.Tensor,
-    metric: TrajectoryMetric,
-    scale_64: torch.Tensor,
-    g_const: torch.Tensor | None,
-    chol_const: torch.Tensor | None,
-    *,
-    coupled: bool,
-    segments: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-    na, interior_k = q_a.shape[0], segments - 1
-    d_dim = q_a[0, 0].numel()
-    if metric.is_euclidean:
-        g_inv_grad = float(segments) * (2.0 * q_a - full[:, :-2] - full[:, 2:]).reshape(na, interior_k, d_dim)
-        return g_inv_grad, g_inv_grad, None, None, None
-    if metric.is_constant:
-        assert g_const is not None and chol_const is not None
-        g_inv_grad = float(segments) * (2.0 * q_a - full[:, :-2] - full[:, 2:]).reshape(na, interior_k, d_dim)
-        grad_cov = torch.matmul(g_const, g_inv_grad.unsqueeze(-1)).squeeze(-1)
-        return (
-            grad_cov,
-            g_inv_grad,
-            g_const.unsqueeze(1).expand(na, segments, d_dim, d_dim),
-            g_const.unsqueeze(1).expand(na, interior_k, d_dim, d_dim),
-            chol_const.unsqueeze(1).expand(na, interior_k, d_dim, d_dim),
-        )
-    with torch.enable_grad():
-        q_req = q_a.detach().requires_grad_(True)
-        e_vec = metric.compute_curve_energy(
-            torch.cat([x0_a.unsqueeze(1), q_req, x1_a.unsqueeze(1)], dim=1), scale_64
-        )
-        (grad_q,) = torch.autograd.grad(e_vec.sum(), q_req)
-    grad_cov = grad_q.detach().reshape(na, interior_k, d_dim)
-    g_mid = compute_work_metric(0.5 * (full[:, :-1] + full[:, 1:]), metric, scale_64, coupled)
-    g_nodes = 0.5 * (g_mid[:, :-1] + g_mid[:, 1:])
-    g_chol = factorize_spd_cholesky(g_nodes)
-    return grad_cov, solve_with_cholesky(g_chol, grad_cov), g_mid, g_nodes, g_chol
 
 
 @dataclass
@@ -115,34 +56,21 @@ class GeodesicLbfgsDirection:
     def _solve_gn_pcg(
         rhs_cov: torch.Tensor,
         proj_tan: SubsetTangentProjectFn,
-        g_chol: torch.Tensor | None,
-        g_mid: torch.Tensor | None,
-        g_const: torch.Tensor | None,
+        node_factor: MetricFactor,
+        mid_factor: MetricFactor,
         *,
-        is_euc: bool,
-        is_const: bool,
         segments: int,
     ) -> torch.Tensor:
         na, _, d_dim = rhs_cov.shape
 
         def apply_precond(r_cov: torch.Tensor) -> torch.Tensor:
-            if is_euc:
-                return proj_tan(r_cov, None) / (2.0 * float(segments))
-            assert g_chol is not None
-            return proj_tan(solve_with_cholesky(g_chol, r_cov), None) / (2.0 * float(segments))
+            return proj_tan(node_factor.solve(r_cov), None) / (2.0 * float(segments))
 
         def apply_hessian(v_tan: torch.Tensor) -> torch.Tensor:
             v_pad = torch.zeros((na, segments + 1, d_dim), dtype=torch.float64)
             v_pad[:, 1:segments] = v_tan
             dv = v_pad[:, 1:] - v_pad[:, :-1]
-            if is_euc:
-                gdv = dv
-            elif is_const:
-                assert g_const is not None
-                gdv = torch.matmul(g_const, dv.unsqueeze(-1)).squeeze(-1)
-            else:
-                assert g_mid is not None
-                gdv = torch.matmul(g_mid, dv.unsqueeze(-1)).squeeze(-1)
+            gdv = mid_factor.apply(dv)
             return float(segments) * (gdv[:, :-1] - gdv[:, 1:])
 
         z = apply_precond(rhs_cov)
@@ -173,13 +101,9 @@ class GeodesicLbfgsDirection:
         grad_cov: torch.Tensor,
         face_sig: torch.Tensor,
         proj_tan: SubsetTangentProjectFn,
-        g_nodes: torch.Tensor | None,
-        g_chol: torch.Tensor | None,
-        g_mid: torch.Tensor | None,
-        g_const: torch.Tensor | None,
+        node_factor: MetricFactor,
+        mid_factor: MetricFactor,
         *,
-        is_euc: bool,
-        is_const: bool,
         segments: int,
         out_shape: tuple[int, ...],
     ) -> torch.Tensor:
@@ -189,27 +113,17 @@ class GeodesicLbfgsDirection:
             cls.reset_indices(buf, idx[face_changed])
             buf.prev_face_sig[idx[face_changed]] = face_sig[face_changed]
 
-        if is_euc:
-            g_tan_cov = g_tan
-        else:
-            assert g_nodes is not None
-            g_tan_cov = torch.matmul(g_nodes, g_tan.unsqueeze(-1)).squeeze(-1)
+        g_tan_cov = node_factor.apply(g_tan)
 
         hp = buf.has_prev[idx]
         if bool(hp.any()):
             hp_idx = idx[hp]
+            node_hp = node_factor.select(hp)
             s_k = proj_tan(q_d[hp] - buf.prev_q[hp_idx], hp)
-            if is_euc:
-                prev_t = proj_tan(buf.prev_g_cov[hp_idx], hp)
-                u_k_cov = g_tan_cov[hp] - prev_t
-                s_cov_k = s_k
-                u_k = u_k_cov
-            else:
-                assert g_nodes is not None and g_chol is not None
-                prev_t = proj_tan(solve_with_cholesky(g_chol[hp], buf.prev_g_cov[hp_idx]), hp)
-                u_k_cov = g_tan_cov[hp] - torch.matmul(g_nodes[hp], prev_t.unsqueeze(-1)).squeeze(-1)
-                s_cov_k = torch.matmul(g_nodes[hp], s_k.unsqueeze(-1)).squeeze(-1)
-                u_k = solve_with_cholesky(g_chol[hp], u_k_cov)
+            prev_t = proj_tan(node_hp.solve(buf.prev_g_cov[hp_idx]), hp)
+            u_k_cov = g_tan_cov[hp] - node_hp.apply(prev_t)
+            s_cov_k = node_hp.apply(s_k)
+            u_k = node_hp.solve(u_k_cov)
             su = (s_k * u_k_cov).sum(dim=(1, 2))
             ss = (s_k * s_cov_k).sum(dim=(1, 2))
             uu = (u_k * u_k_cov).sum(dim=(1, 2))
@@ -242,9 +156,7 @@ class GeodesicLbfgsDirection:
             a_k = buf.rho_hist[idx, k] * (buf.s_hist[idx, k] * q_vec).sum(dim=(1, 2)) * active_k
             q_vec = q_vec - a_k.view(-1, 1, 1) * buf.u_cov_hist[idx, k]
             alphas[k] = a_k
-        r_vec = cls._solve_gn_pcg(
-            q_vec, proj_tan, g_chol, g_mid, g_const, is_euc=is_euc, is_const=is_const, segments=segments
-        )
+        r_vec = cls._solve_gn_pcg(q_vec, proj_tan, node_factor, mid_factor, segments=segments)
         for k in range(max_h):
             active_k = (hl > k).to(dtype=torch.float64)
             b_k = buf.rho_hist[idx, k] * (buf.u_cov_hist[idx, k] * r_vec).sum(dim=(1, 2)) * active_k

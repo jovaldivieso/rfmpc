@@ -2,16 +2,27 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable
+import gc
+from typing import Any
 
 import numpy as np
+import torch
 
+from learning.action_policy import ActionPolicy
+from learning.data_utils import build_dataset_features
 from planning.planner import Planner
+from planning.planner_factory import PlannerFactory
+from systems.system_factory import SystemFactory
 from systems.system_simulator import SystemSimulator
 
+from .dagger_config import DaggerConfig
 from .dagger_eval_metrics import DaggerEvalMetrics
+from .dataset_repository import DatasetRepository
 from .episode_starts import EpisodeStarts
+from .policy_action import build_policy_action_chunk
 from .rollout_collector import CollectionAttemptResult, CollectionSettings, RolloutCollector
 from .rollout_pool import RolloutPool, RolloutWorkerSpec
+from .utils import print_rollout_metrics
 
 
 class CollectionTally:
@@ -166,3 +177,79 @@ def collect_dagger_rollouts(
             f"executed_steps={tally.total_executed_steps}"
         )
     return tally.metrics()
+
+
+def run_aggregation_round(
+    cfg: DaggerConfig,
+    collection_config: dict[str, Any],
+    repo: DatasetRepository,
+    rollout_policy: ActionPolicy,
+    worker_spec: RolloutWorkerSpec,
+    rollout_device: torch.device,
+    *,
+    schedule: int,
+    display: int,
+    initial_state_seed: int,
+    action_noise_seed: int,
+    prediction_horizon: int,
+) -> DaggerEvalMetrics:
+    """Resolve one round's curriculum, collect labeled DAgger rollouts into ``repo``, and log metrics."""
+    mode = (
+        cfg.training_curriculum[schedule]
+        if cfg.training_curriculum is not None
+        else ("config" if cfg.initial_states or cfg.goal_states else "random")
+    )
+    round_initial_states = cfg.initial_states if mode == "config" else None
+    round_goal_states = cfg.goal_states if mode == "config" else None
+    round_initial_state_seed = cfg.round_seeds[schedule] if cfg.round_seeds is not None else initial_state_seed
+    round_beta = cfg.expert_beta_per_iteration[schedule]
+    print(f"Aggregation goal source: {mode}")
+
+    simulator = SystemFactory.create(collection_config["system"], collection_config)
+    planner = PlannerFactory.create(collection_config["expert"], simulator, collection_config)
+    print(f"Aggregation execution policy: expert_beta={round_beta:.3f}")
+
+    features = build_dataset_features(simulator, prediction_horizon, cfg.history_length)
+    writer = repo.open_writer(
+        fps=int(1 / simulator.dt),
+        features=features,
+        start_with_aggregation=cfg.start_with_aggregation,
+    )
+    try:
+        def action_fn(obs: np.ndarray, history: np.ndarray) -> np.ndarray:
+            return build_policy_action_chunk(simulator, rollout_policy, obs, history, rollout_device)
+
+        metrics = collect_dagger_rollouts(
+            simulator=simulator,
+            expert_planner=planner,
+            dataset_writer=writer,
+            trajectories_per_iteration=cfg.trajectories_per_iteration[schedule],
+            steps_per_trajectory=cfg.steps_per_trajectory,
+            action_noise_std=cfg.action_noise_std,
+            action_noise_seed=action_noise_seed,
+            initial_state_seed=round_initial_state_seed,
+            initial_states=round_initial_states,
+            goal_states=round_goal_states,
+            expert_mixing_beta=round_beta,
+            prediction_horizon=prediction_horizon,
+            history_length=cfg.history_length,
+            execution_horizon=cfg.execution_horizon,
+            round_index=schedule,
+            restart_initial_state_round=cfg.restart_round_seed,
+            policy_action_fn=action_fn,
+            policy_reset_fn=rollout_policy.reset,
+            policy_external_step_fn=rollout_policy.notify_external_step,
+            num_workers=cfg.num_workers,
+            worker_spec=worker_spec,
+        )
+        if metrics.num_episodes == 0:
+            raise RuntimeError("DAgger aggregation produced no valid episodes; skipping retraining.")
+    finally:
+        writer.finalize()
+        del writer
+        gc.collect()
+
+    label = f"Round {display} aggregation" if cfg.start_with_aggregation else f"Refinement {display} aggregation"
+    print_rollout_metrics(label=label, prefix="aggregation", metrics=metrics)
+    print(f"aggregation_goal_source: {mode}")
+    return metrics

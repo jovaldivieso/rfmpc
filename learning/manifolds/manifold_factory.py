@@ -4,17 +4,25 @@ from __future__ import annotations
 
 import numpy as np
 import pinocchio as pin
+import torch
 
+from learning.manifolds.closest_point_projector import ClosestPointProjector
+from learning.manifolds.discrete_geodesic_solver import DiscreteGeodesicSolver
 from learning.manifolds.embedded_manifold import EmbeddedManifold
 from learning.manifolds.euclidean_manifold import EuclideanManifold
 from learning.manifolds.euclidean_metric import EuclideanMetric
-from learning.manifolds.geodesic_interpolator import DEFAULT_GEODESIC_INTERPOLATION
+from learning.manifolds.geodesic_interpolator import DEFAULT_GEODESIC_INTERPOLATION, create_geodesic_interpolator
+from learning.manifolds.manifold_restorer import ManifoldRestorer
 from learning.manifolds.manifold_tangent_projector import ManifoldTangentProjector
 from learning.manifolds.mass_matrix_metric import MassMatrixMetric
+from learning.manifolds.metric_closest_point_projector import MetricClosestPointProjector
 from learning.manifolds.obstacle_surface_manifold import ObstacleSurfaceManifold
 from learning.manifolds.sobolev_mass_metric import SobolevMassMetric
 from learning.manifolds.sobolev_metric import SobolevMetric
-from learning.manifolds.surface_constraint_manifold import SurfaceConstraintManifold
+from learning.manifolds.surface_constraint_manifold import (
+    SurfaceConstraintManifold,
+    evaluate_surface_constraint_and_jacobian,
+)
 from learning.manifolds.torch_serial_chain_inertia import TorchSerialChainInertia
 from learning.manifolds.torch_serial_chain_kinematics import TorchSerialChainKinematics
 from learning.manifolds.trajectory_metric import DEFAULT_SOBOLEV_ALPHA, METRIC_NAMES, TrajectoryMetric
@@ -55,16 +63,48 @@ class ManifoldFactory:
         sobolev_alpha: float = DEFAULT_SOBOLEV_ALPHA,
         geodesic_interpolation: str = DEFAULT_GEODESIC_INTERPOLATION,
     ) -> SurfaceConstraintManifold:
-        """Build a ``SurfaceConstraintManifold`` with injected kinematics, tangent projector, and metric."""
-        metric = ManifoldFactory.create_metric(model, trajectory_metric=trajectory_metric, sobolev_alpha=sobolev_alpha)
+        """Build a ``SurfaceConstraintManifold`` with injected kinematics, tangent projector, metric, and solvers."""
+        name = trajectory_metric.strip().lower()
+        metric = ManifoldFactory.create_metric(model, trajectory_metric=name, sobolev_alpha=sobolev_alpha)
+        kinematics = TorchSerialChainKinematics(model, frame_id)
+        tangent_projector = ManifoldTangentProjector(surface.constraint_dim)
+        lower_f64 = np.asarray(lower, dtype=np.float64).copy()
+        upper_f64 = np.asarray(upper, dtype=np.float64).copy()
+        bounds_cache: dict[tuple[torch.dtype, torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
+
+        def bounds_fn(dtype: torch.dtype, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+            key = (dtype, device)
+            cached = bounds_cache.get(key)
+            if cached is None:
+                with torch.inference_mode(False):
+                    cached = (
+                        torch.as_tensor(lower_f64, dtype=dtype, device=device),
+                        torch.as_tensor(upper_f64, dtype=dtype, device=device),
+                    )
+                bounds_cache[key] = cached
+            return cached
+
+        def constraint_fn(q_phys: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            return evaluate_surface_constraint_and_jacobian(kinematics, surface, q_phys)
+
+        restorer = ManifoldRestorer(constraint_fn, surface.constraint_dim, metric)
+        projector_cls = ClosestPointProjector if name == "euclidean" else MetricClosestPointProjector
+        closest_point_projector = projector_cls(
+            constraint_fn, tangent_projector, bounds_fn, surface.constraint_dim, metric, restorer
+        )
+        interpolator = create_geodesic_interpolator(geodesic_interpolation)
+        geodesic_solver = DiscreteGeodesicSolver(
+            constraint_fn, tangent_projector, closest_point_projector, bounds_fn, metric, interpolator=interpolator
+        )
         return SurfaceConstraintManifold(
-            kinematics=TorchSerialChainKinematics(model, frame_id),
+            kinematics=kinematics,
             surface=surface,
             lower=lower,
             upper=upper,
-            tangent_projector=ManifoldTangentProjector(surface.constraint_dim),
+            tangent_projector=tangent_projector,
+            closest_point_projector=closest_point_projector,
+            geodesic_solver=geodesic_solver,
             metric=metric,
-            geodesic_interpolation=geodesic_interpolation,
         )
 
     @staticmethod

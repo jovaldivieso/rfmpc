@@ -284,7 +284,7 @@ class SimulatorContractTests(unittest.TestCase):
         self.assertFalse(_build_simulator(goal=list(pose_goal(self.simulator, Q_READY))).randomize_goal)
 
     def test_solve_box_qp_satisfies_kkt_conditions_on_active_bounds(self) -> None:
-        from systems.franka.franka_kinematics import _solve_box_qp
+        from systems.franka.box_qp import solve_box_qp
 
         rng = np.random.default_rng(7)
         for _ in range(30):
@@ -293,7 +293,7 @@ class SimulatorContractTests(unittest.TestCase):
             g = rng.normal(scale=2.0, size=7)
             lo = rng.uniform(-0.8, -0.05, size=7)
             hi = rng.uniform(0.05, 0.8, size=7)
-            x = _solve_box_qp(H, g, lo, hi)
+            x = solve_box_qp(H, g, lo, hi)
             self.assertTrue(np.all(x >= lo - 1e-10))
             self.assertTrue(np.all(x <= hi + 1e-10))
             grad = H @ x + g
@@ -445,20 +445,6 @@ class DynamicsModelTests(unittest.TestCase):
             position_error, rotation_error = simulator.compute_goal_errors(displaced)
             self.assertAlmostEqual(simulator.goal_ratio(displaced), max(position_error / simulator.pos_tol, rotation_error / simulator.rot_tol))
             self.assertEqual(simulator.goal_ratio(displaced) < 1.0, simulator.at_goal_pose(displaced))
-
-    def test_the_goal_step_closes_the_pose_error_in_the_row_space_of_the_jacobian(self) -> None:
-        simulator = _build_simulator()
-        state = _rest_state(simulator)
-        simulator.set_goal(pose_goal(simulator, state[: simulator.n]))
-        q = state[: simulator.n] + 0.02 * np.random.default_rng(0).standard_normal(simulator.n)
-        error, jacobian, _ = simulator.compute_goal_task_error(q, simulator.goal)
-
-        step = simulator.compute_goal_step(error, jacobian)
-
-        self.assertLess(np.linalg.norm(simulator.compute_goal_task_error(q + step, simulator.goal)[0]), 0.1 * np.linalg.norm(error))
-        self.assertLess(abs(np.linalg.svd(jacobian)[2][-1] @ step), 1e-9)
-        batched = simulator.compute_goal_step(np.stack([error, 2 * error]), np.stack([jacobian, jacobian]))
-        np.testing.assert_allclose(batched, np.stack([step, 2 * step]), atol=1e-9)
 
 
 class CollisionModelTests(unittest.TestCase):

@@ -82,7 +82,9 @@ def _tracked_policy(simulator: PointMassSystem, **overrides) -> FlowPolicy:
 
 
 def _unguided(proposal):
-    return proposal
+    from learning.flow.flow_policy import CorrectionResult
+
+    return CorrectionResult(positions=proposal)
 
 
 def _fake_observation(batch_size: int) -> dict[str, torch.Tensor]:

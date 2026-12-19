@@ -38,7 +38,7 @@ from planning.planner_factory import PlannerFactory
 from planning.planner_solve_error import PlannerSolveError
 from planning.planners.ompl_path_generator import initialize_ompl
 
-from .evaluate_policy import checkpoint_policy_type, load_policy
+from learning.checkpoint_loader import checkpoint_policy_type, load_policy
 from .meshcat_utils import action_tcp_points, draw_collision_spheres, draw_frame, draw_obstacles, draw_plan, draw_surface, draw_workspace_box, load_robot, move_collision_spheres
 
 POLICY_COLOR = 0x00D0FF

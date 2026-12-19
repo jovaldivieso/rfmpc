@@ -1,4 +1,4 @@
-"""Contract tests for ObstacleSurfaceManifold, SurfaceTrajectoryProjector, DynamicsTrajectoryProjector, and SCP geodesics."""
+"""Contract tests for ObstacleSurfaceManifold, SurfaceTrajectoryProjector, TrajectoryProjector, and SCP geodesics."""
 
 from __future__ import annotations
 
@@ -20,22 +20,22 @@ from unittest.mock import MagicMock
 from learning.dagger.utils import sample_initial_state
 from learning.flow.flow_policy import FlowPolicy
 from learning.flow.safe_flow_mpc_policy import SafeFlowMPCPolicy
+from learning.flow.safe_path_strategy import RiemannianGeodesicPathStrategy
 from learning.flow.safe_source import SafeSource, build_safe_source_metadata
-from learning.manifolds.embedded_manifold import EmbeddedManifold
+from learning.manifolds.embedded_manifold import EmbeddedManifold, GeodesicTargetBatch
 from learning.manifolds.geodesic_interpolator import TangentHermiteGeodesicInterpolator
-from learning.manifolds.geodesic_lbfgs_direction import compute_curve_energy
 from learning.manifolds.manifold_factory import ManifoldFactory
+from learning.manifolds.manifold_tangent_projector import ManifoldTangentProjector
 from learning.manifolds.metric_qp_solver import solve_metric_equality_inequality_qp
 from learning.manifolds.obstacle_sqp_projector import OBSTACLE_CLEARANCE_TOL
 from learning.manifolds.obstacle_surface_manifold import ObstacleSurfaceManifold
 from learning.policy_factory import PolicyFactory
 from learning.policy_spec import PolicySpec
 from planning.config import validate_system_config
-from planning.projector.dynamics_trajectory_projector import DynamicsTrajectoryProjector
 from planning.projector.projection_config import ProjectionConfig
 from planning.projector.surface_trajectory_projector import SurfaceTrajectoryProjector
 from planning.projector.trajectory_projector import TrajectoryProjector
-from scripts.evaluate_policy import load_policy
+from learning.checkpoint_loader import load_policy
 from systems.franka.franka_system import FrankaSystem
 
 SINK_CONFIG_PATH = Path(PROJECT_ROOT) / "scripts" / "config" / "franka_sink_wipe_config.yaml"
@@ -198,7 +198,8 @@ class ExtremeAblationsTests(unittest.TestCase):
         g_int, _ = self.obs_manifold.compute_clearance_and_jacobian((knots[:, 1:-1] * self.scale).numpy())
         self.assertGreaterEqual(float(g_int.min()), -OBSTACLE_CLEARANCE_TOL - 1e-5)
 
-        x_t, u_t, _ = self.obs_manifold.evaluate_geodesic(knots, torch.tensor([0.45], dtype=torch.float64), self.scale)
+        tgt = self.obs_manifold.evaluate_geodesic_target(knots, torch.tensor([0.45], dtype=torch.float64), self.scale)
+        x_t, u_t = tgt.x_t, tgt.target_velocity
         h_t, j_t = self.obs_manifold.compute_constraint_and_jacobian(x_t * self.scale)
         self.assertLess(float(h_t.abs().max()), 1e-4)
         self.assertLess(float(torch.einsum("bhmn,bhn->bhm", j_t * self.scale, u_t).abs().max()), 1e-4)
@@ -209,7 +210,9 @@ class ExtremeAblationsTests(unittest.TestCase):
         surf_sf = PolicyFactory.create(_policy_spec(self.sim, "surfacesafeflow"), self.sim, self.config)
         assert isinstance(surf_sf, SafeFlowMPCPolicy)
         self.assertIsInstance(surf_sf.projector, SurfaceTrajectoryProjector)
-        self.assertTrue(surf_sf.inner_policy.manifold.simulation_free)
+        from learning.manifolds.euclidean_manifold import EuclideanManifold
+
+        self.assertIsInstance(surf_sf.inner_policy.manifold, EuclideanManifold)
 
         obs_mf = PolicyFactory.create(
             _policy_spec(self.sim, "obstaclemaniflow", trajectory_metric="sobolev_mass"),
@@ -217,7 +220,8 @@ class ExtremeAblationsTests(unittest.TestCase):
             self.config,
         )
         assert isinstance(obs_mf, SafeFlowMPCPolicy)
-        self.assertIsInstance(obs_mf.projector, DynamicsTrajectoryProjector)
+        self.assertIsInstance(obs_mf.projector, TrajectoryProjector)
+        self.assertNotIsInstance(obs_mf.projector, SurfaceTrajectoryProjector)
         self.assertIsInstance(obs_mf.inner_policy.manifold, ObstacleSurfaceManifold)
         self.assertTrue(obs_mf.inner_policy.manifold.includes_obstacles)
         action_obs_mf = obs_mf.select_action(obs_dict)
@@ -255,9 +259,6 @@ class ExtremeAblationsTests(unittest.TestCase):
         proj_cfg = ProjectionConfig.from_mapping(self.config)
         base_proj = TrajectoryProjector(self.sim, proj_cfg, horizon=HORIZON)
         surf_proj = SurfaceTrajectoryProjector(self.sim, proj_cfg, horizon=HORIZON)
-        dyn_proj = DynamicsTrajectoryProjector(self.sim, proj_cfg, horizon=HORIZON)
-        self.assertGreater(dyn_proj.config.terminal_velocity_weight, 0.0)
-        self.assertTrue(dyn_proj.safe)
 
         # Lift TCP 5 cm above surface via ready-like joint perturbation (obstacle-free, off-surface)
         off_surf_q = self.q0.copy()
@@ -268,16 +269,13 @@ class ExtremeAblationsTests(unittest.TestCase):
         ):
             self.assertTrue(base_proj.is_trajectory_feasible(off_surf_chunk))
             self.assertFalse(surf_proj.is_trajectory_feasible(off_surf_chunk))
-        self.assertTrue(dyn_proj.is_trajectory_feasible(off_surf_chunk))
-        self.assertTrue(dyn_proj.project(self.state0, off_surf_chunk).positions.shape == (HORIZON, self.sim.n))
+        self.assertTrue(base_proj.project(self.state0, off_surf_chunk).positions.shape == (HORIZON, self.sim.n))
 
         self.assertTrue(surf_proj.is_trajectory_feasible(np.tile(self.q0, (HORIZON, 1))))
         meta_plain = build_safe_source_metadata(0, 0.25, 0.25)
         meta_surf = build_safe_source_metadata(0, 0.25, 0.25, use_surface_projector=True)
-        meta_dyn = build_safe_source_metadata(0, 0.25, 0.25, use_dynamics_only_projector=True)
         self.assertNotIn("projector", meta_plain)
         self.assertEqual(meta_surf["projector"], "surface")
-        self.assertEqual(meta_dyn["projector"], "dynamics_only")
 
     def test_obstacle_geodesic_around_midpoint_obstacle_after_inference_mode_rollout(self) -> None:
         q_start = self.obs_manifold.base_manifold.project(
@@ -328,35 +326,50 @@ class ExtremeAblationsTests(unittest.TestCase):
             knots.shape[1] - 1,
             (HORIZON, self.sim.n),
         )
-        e_init = float(compute_curve_energy(knots_init, fresh_man.base_manifold.metric, self.scale, knots.shape[1] - 1))
-        e_opt = float(compute_curve_energy(knots.to(torch.float64), fresh_man.base_manifold.metric, self.scale, knots.shape[1] - 1))
+        e_init = float(fresh_man.base_manifold.metric.compute_curve_energy(knots_init, self.scale))
+        e_opt = float(fresh_man.base_manifold.metric.compute_curve_energy(knots.to(torch.float64), self.scale))
         self.assertLessEqual(e_opt, e_init + 1e-8)
 
-        x_mid, u_mid, proj_mid = fresh_man.evaluate_geodesic(knots, torch.tensor([0.5], dtype=torch.float64), self.scale)
+        tgt_mid = fresh_man.evaluate_geodesic_target(knots, torch.tensor([0.5], dtype=torch.float64), self.scale)
+        x_mid, u_mid = tgt_mid.x_t, tgt_mid.target_velocity
         h_mid, j_mid = fresh_man.compute_constraint_and_jacobian(x_mid * self.scale)
         self.assertLess(float(h_mid.abs().max()), 1e-4)
         self.assertLess(float(torch.einsum("bhmn,bhn->bhm", j_mid * self.scale, u_mid).abs().max()), 1e-4)
         self.assertGreaterEqual(float(fresh_man.compute_clearance_and_jacobian((x_mid * self.scale).numpy())[0].min()), -OBSTACLE_CLEARANCE_TOL - 1e-3)
-        # Verify cached evaluate_geodesic_and_loss_fn (float32 training dtype) matches compute_velocity_loss and feasibility.
+        # Verify evaluate_geodesic_target + compute_loss_from_target (float32 dtype) match direct metric MSE and slopes.
         knots_f32 = knots.to(dtype=torch.float32)
         t_f32 = torch.tensor([0.4], dtype=torch.float32)
         s_f32 = self.scale.to(dtype=torch.float32)
-        x_f, u_f, p_f, lf_f = fresh_man.evaluate_geodesic_and_loss_fn(knots_f32, t_f32, s_f32)
+        tgt_f = fresh_man.evaluate_geodesic_target(knots_f32, t_f32, s_f32)
+        x_f, u_f = tgt_f.x_t, tgt_f.target_velocity
         self.assertTrue(bool(fresh_man.is_feasible(x_f, s_f32).all()))
-        v_pred = p_f(u_f + 0.02 * torch.sin(x_f))
-        self.assertAlmostEqual(float(lf_f(v_pred, u_f)), float(fresh_man.compute_velocity_loss(x_f, v_pred, u_f, s_f32)), places=6)
+        assert tgt_f.proj_jacobian is not None and tgt_f.proj_left_op is not None
+        v_pred = ManifoldTangentProjector.apply_projector_factors(
+            u_f + 0.02 * torch.sin(x_f), tgt_f.proj_jacobian, tgt_f.proj_left_op
+        )
+        direct_loss = (
+            fresh_man.base_manifold.metric.compute_squared_norm(x_f, v_pred - u_f, s_f32).mean()
+            / float(v_pred[0].numel())
+        )
+        self.assertAlmostEqual(
+            float(fresh_man.compute_loss_from_target(v_pred, tgt_f)),
+            float(direct_loss),
+            places=6,
+        )
         for man_chk, k_chk, t_chk, s_chk, tol_chk in (
             (fresh_man.base_manifold, knots_f32, t_f32, s_f32, 1e-5),
             (fresh_man, knots_f32, t_f32, s_f32, 1e-5),
             (fresh_man, knots.to(torch.float64), torch.tensor([0.4], dtype=torch.float64), self.scale, 1e-11),
         ):
             slopes_pre = man_chk.precompute_geodesic_slopes(k_chk, s_chk)
-            x_a, u_a, _, lf_a = man_chk.evaluate_geodesic_and_loss_fn(k_chk, t_chk, s_chk)
-            x_b, u_b, _, lf_b = man_chk.evaluate_geodesic_and_loss_fn(k_chk, t_chk, s_chk, knot_slopes=slopes_pre)
-            self.assertLess(float((x_a - x_b).abs().max()), tol_chk)
-            self.assertLess(float((u_a - u_b).abs().max()), tol_chk)
-            vp_chk = v_pred.to(u_a.dtype)
-            self.assertAlmostEqual(float(lf_a(vp_chk, u_a)), float(lf_b(vp_chk, u_b)), places=5 if tol_chk > 1e-8 else 10)
+            tgt_a = man_chk.evaluate_geodesic_target(k_chk, t_chk, s_chk)
+            tgt_b = man_chk.evaluate_geodesic_target(k_chk, t_chk, s_chk, knot_slopes=slopes_pre)
+            self.assertLess(float((tgt_a.x_t - tgt_b.x_t).abs().max()), tol_chk)
+            self.assertLess(float((tgt_a.target_velocity - tgt_b.target_velocity).abs().max()), tol_chk)
+            vp_chk = v_pred.to(tgt_a.target_velocity.dtype)
+            loss_a = float(man_chk.compute_loss_from_target(vp_chk, tgt_a))
+            loss_b = float(man_chk.compute_loss_from_target(vp_chk, tgt_b))
+            self.assertAlmostEqual(loss_a, loss_b, places=5 if tol_chk > 1e-8 else 10)
 
     def test_tangent_hermite_interpolator_matches_scipy_pchip_and_fd_derivative(self) -> None:
         from scipy.interpolate import PchipInterpolator
@@ -403,24 +416,26 @@ class ExtremeAblationsTests(unittest.TestCase):
         self.assertTrue(bool(obs_man.are_clearances_feasible(obs_man.project(q_on, self.scale), self.scale).item()))
 
         class _StubManifold(EmbeddedManifold):
-            simulation_free = False
-            def __init__(self, check_offset: bool) -> None: self.check_offset, self.proj_calls = check_offset, 0
-            def build_tangent_projector(self, q_norm, position_scale): return lambda v: v
+            def __init__(self, bad_interior: bool) -> None: self.bad_interior, self.proj_calls = bad_interior, 0
             def project_tangent(self, q_norm, v_norm, position_scale): return v_norm
             def project(self, q_norm, position_scale, *, tol=None):
                 self.proj_calls += 1
                 out = q_norm.clone()
                 if self.proj_calls == 1: out[0] = 9.0
                 return out
-            def are_clearances_feasible(self, q_norm, position_scale):
-                return (q_norm[:, 0, 0] < 5.0) if self.check_offset else torch.ones(q_norm.shape[0], dtype=torch.bool, device=q_norm.device)
+            def are_clearances_feasible(self, q_norm, position_scale): return q_norm[:, 0, 0] < 5.0
             def is_feasible(self, q_norm, position_scale): return (q_norm[:, 0, 0] < 5.0) & self.are_clearances_feasible(q_norm, position_scale)
             def sample_base(self, anchor_norm, position_scale, noise_std=0.05): return anchor_norm
             def compute_geodesic_knots(self, x_0, x_1, position_scale):
                 s = torch.linspace(0.0, 1.0, 9).view(1, 9, 1, 1)
                 bump = torch.zeros_like(x_0.unsqueeze(1) * s); bump[..., 1] = 1.0 * (s.squeeze(-1) * (1.0 - s.squeeze(-1)) > 0)
-                return (1.0 - s) * x_0.unsqueeze(1) + s * x_1.unsqueeze(1) + bump
-            def evaluate_geodesic(self, knots, t, position_scale, *, knot_slopes=None): return knots[:, 0], knots[:, 0], lambda v: v
+                knots = (1.0 - s) * x_0.unsqueeze(1) + s * x_1.unsqueeze(1) + bump
+                if self.bad_interior:
+                    knots[:, 4, 0, 0] = 9.0
+                return knots
+            def evaluate_geodesic_target(self, knots, t, position_scale, *, knot_slopes=None):
+                del t, position_scale, knot_slopes
+                return GeodesicTargetBatch(x_t=knots[:, 0], target_velocity=knots[:, 0])
 
         proj = MagicMock()
         proj.is_trajectory_feasible.return_value = True
@@ -428,19 +443,16 @@ class ExtremeAblationsTests(unittest.TestCase):
         states = np.repeat(self.state0[None, :], 2, axis=0)
         labels = np.broadcast_to(self.q0, (2, HORIZON, self.sim.n)).copy()
         stub_ok = _StubManifold(False)
-        paths_retry = SafeSource(self.sim, proj, HORIZON, seed=3, source_action_scale=0.25, source_retry_scale=0.25, manifold=stub_ok).build_safe_paths(states, labels, 0)
+        paths_retry = SafeSource(self.sim, proj, HORIZON, seed=3, source_action_scale=0.25, source_retry_scale=0.25, path_strategy=RiemannianGeodesicPathStrategy(stub_ok)).build_safe_paths(states, labels, 0)
         self.assertEqual(stub_ok.proj_calls, 3)
         self.assertTrue(bool(np.isfinite(paths_retry[0]).all() and np.isfinite(paths_retry[1]).all()))
-        # Dynamics projector pulls unreachable interior knot into an obstacle (> 5.0 norm) -> frame must be rejected.
-        bad_calls = [0]
-        def _bad_proj(st, ref):
-            bad_calls[0] += 1
-            return SimpleNamespace(is_fallback=False, positions=np.asarray(ref, float) + (15.0 if bad_calls[0] > 3 else 0.0))
+        # Infeasible interior geodesic knot triggers retry and rejects frame when retry geodesic also fails is_feasible.
         proj_bad = MagicMock()
         proj_bad.is_trajectory_feasible.return_value = True
-        proj_bad.project.side_effect = _bad_proj
-        paths_bad_clr = SafeSource(self.sim, proj_bad, HORIZON, seed=3, source_action_scale=0.25, source_retry_scale=0.25, manifold=_StubManifold(True)).build_safe_paths(states[:1], labels[:1], 0)
+        proj_bad.project.side_effect = lambda st, ref: SimpleNamespace(is_fallback=False, positions=np.asarray(ref, float))
+        paths_bad_clr = SafeSource(self.sim, proj_bad, HORIZON, seed=3, source_action_scale=0.25, source_retry_scale=0.25, path_strategy=RiemannianGeodesicPathStrategy(_StubManifold(True))).build_safe_paths(states[:1], labels[:1], 0)
         self.assertTrue(bool(np.isnan(paths_bad_clr).all()))
+        self.assertLessEqual(proj_bad.project.call_count, 3)
 
 
 if __name__ == "__main__":

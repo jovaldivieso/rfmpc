@@ -5,7 +5,9 @@ from __future__ import annotations
 import numpy as np
 
 from planning.projector.acados_kinematic_graph import SLACK_TOLERANCE, AcadosKinematicGraph
+from planning.projector.linearization_strategy import LinearizationStrategy
 from planning.projector.projection_config import ProjectionConfig
+from planning.projector.refinement_criterion import RefinementCriterion
 from planning.projector.surface_acados_kinematic_graph import SurfaceAcadosKinematicGraph
 from planning.projector.surface_constraints import TILT_CONSTRAINT_SCALE
 from planning.projector.tracking_cost import TrackingCost
@@ -44,10 +46,20 @@ class SurfaceTrajectoryProjector(TrajectoryProjector):
         horizon: int,
         safe: bool = True,
         tick_steps: int = 1,
+        linearization_strategy: LinearizationStrategy | None = None,
+        refinement_criterion: RefinementCriterion | None = None,
     ) -> None:
         if simulator.surface is None:
             raise ValueError("SurfaceTrajectoryProjector requires a system with an attached 'surface' model.")
-        super().__init__(simulator, config, horizon=horizon, safe=safe, tick_steps=tick_steps)
+        super().__init__(
+            simulator,
+            config,
+            horizon=horizon,
+            safe=safe,
+            tick_steps=tick_steps,
+            linearization_strategy=linearization_strategy,
+            refinement_criterion=refinement_criterion,
+        )
 
     def _problem(self) -> AcadosKinematicGraph:
         config = self.config
@@ -57,7 +69,9 @@ class SurfaceTrajectoryProjector(TrajectoryProjector):
             config.jerk_weight,
             config.terminal_velocity_weight if self.safe else 0.0,
         )
-        return SurfaceAcadosKinematicGraph(self.sim, self.N, cost, with_obstacles=self.safe)
+        return SurfaceAcadosKinematicGraph(
+            self.sim, self.N, cost, with_obstacles=self.safe, refinement_criterion=self.refinement_criterion
+        )
 
     def is_trajectory_feasible(self, q_trajectory: np.ndarray) -> bool:
         """True if ``q_trajectory`` (H, n) clears obstacles, surface body, and TCP surface tolerances."""

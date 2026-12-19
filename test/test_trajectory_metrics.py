@@ -25,7 +25,7 @@ from learning.flow.safe_source import SURFACE_FALLBACK_ACTION_SCALE, SURFACE_SOU
 from learning.manifolds.discrete_geodesic_solver import GEODESIC_CHORD_FLOOR, GEODESIC_SEGMENTS, GEODESIC_TOL
 from learning.manifolds.embedded_manifold import INFERENCE_PROJECTION_TOL, RETRACTION_TOL
 from learning.manifolds.manifold_factory import ManifoldFactory
-from learning.manifolds.manifold_tangent_projector import assemble_block_jacobian
+from learning.manifolds.manifold_tangent_projector import ManifoldTangentProjector, assemble_block_jacobian
 from learning.manifolds.torch_serial_chain_inertia import TorchSerialChainInertia
 from learning.manifolds.trajectory_metric import METRIC_NAMES
 from learning.policy_factory import PolicyFactory
@@ -136,9 +136,8 @@ class TrajectoryMetricPropertyTests(unittest.TestCase):
         v = torch.randn_like(self.chunk_on)
         projs = {}
         for name, manifold in self.manifolds.items():
-            proj = manifold.build_tangent_projector(self.chunk_on, self.scale)
-            pv = proj(v)
-            ppv = proj(pv)
+            pv = manifold.project_tangent(self.chunk_on, v, self.scale)
+            ppv = manifold.project_tangent(self.chunk_on, pv, self.scale)
             self.assertLess(float((ppv - pv).abs().max()), 1e-10, msg=name)
 
             _, j_h = manifold.compute_constraint_and_jacobian(self.chunk_on * self.scale)
@@ -185,15 +184,17 @@ class TrajectoryMetricPropertyTests(unittest.TestCase):
                 j_eff = assemble_block_jacobian(j_tilde_eff)
             else:
                 j_eff = j_tilde_eff
-            g_mat = metric.compute_metric_matrix(q_bound, self.scale)
-            u = manifold.tangent_projector.project_tangent_cone(q_bound, j_eff, v, lo_test, self.hi_norm, g_mat=g_mat)
+            metric_factor = metric.evaluate_factor(q_bound, self.scale)
+            u = manifold.tangent_projector.project_tangent_cone(
+                q_bound, j_eff, v, lo_test, self.hi_norm, metric_factor=metric_factor
+            )
             # Feasibility in equality & cone
             j_u = torch.einsum("bhmn,bhn->bhm", j_tilde_eff, u)
             self.assertLess(float(j_u.abs().max()), 1e-9, msg=name)
             self.assertGreaterEqual(float(u[0, 1, 4]), -1e-10, msg=name)
             # Objective optimality: ||u - v||_G <= ||0 - v||_G and <= ||P_free(v) - v||_G for any feasible tangent vector
             w_other = manifold.tangent_projector.project_tangent_cone(
-                q_bound, j_eff, v * 0.5, lo_test, self.hi_norm, g_mat=g_mat
+                q_bound, j_eff, v * 0.5, lo_test, self.hi_norm, metric_factor=metric_factor
             )
             dist_u = metric.compute_squared_norm(q_bound, u - v, self.scale)
             dist_w = metric.compute_squared_norm(q_bound, w_other - v, self.scale)
@@ -210,15 +211,12 @@ class TrajectoryMetricPropertyTests(unittest.TestCase):
             self.assertLess(float(h_val.abs().max()), 1e-8, msg=name)
             self.assertTrue(bool((y >= self.lo_norm - 1e-9).all() and (y <= self.hi_norm + 1e-9).all()), msg=name)
             # First-order KKT for min_y 0.5 ||y - x||^2_{G(x)}: tangent-cone projection of -(y - x) in G(x) vanishes
-            if manifold.metric.is_euclidean:
-                proj_grad = manifold.project_tangent_cone(y, -(y - x_pert), self.scale)
-            else:
-                j_t = j_h * self.scale
-                j_eff = assemble_block_jacobian(j_t) if manifold.metric.is_temporally_coupled else j_t
-                g_x = manifold.metric.compute_metric_matrix(x_pert, self.scale)
-                proj_grad = manifold.tangent_projector.project_tangent_cone(
-                    y, j_eff, -(y - x_pert), self.lo_norm, self.hi_norm, g_mat=g_x
-                )
+            j_t = j_h * self.scale
+            j_eff = assemble_block_jacobian(j_t) if manifold.metric.is_temporally_coupled else j_t
+            metric_factor = manifold.metric.evaluate_factor(x_pert, self.scale)
+            proj_grad = manifold.tangent_projector.project_tangent_cone(
+                y, j_eff, -(y - x_pert), self.lo_norm, self.hi_norm, metric_factor=metric_factor
+            )
             self.assertLess(float(proj_grad.abs().max()), 1e-6, msg=name)
 
     def test_metric_discrete_geodesic_decreases_energy_and_maintains_feasibility(self) -> None:
@@ -253,7 +251,8 @@ class TrajectoryMetricPropertyTests(unittest.TestCase):
             self.assertLessEqual(e_geo, e_init + 1e-9, msg=name)
 
             t_eval = torch.tensor([0.37], dtype=torch.float64)
-            x_t, u_t, _ = manifold.evaluate_geodesic(knots, t_eval, self.scale)
+            target_eval = manifold.evaluate_geodesic_target(knots, t_eval, self.scale)
+            x_t, u_t = target_eval.x_t, target_eval.target_velocity
             h_t, j_t = manifold.compute_constraint_and_jacobian(x_t * self.scale)
             self.assertLess(float(h_t.abs().max()), 1e-6, msg=name)
             j_u = torch.einsum("bhmn,bhn->bhm", j_t * self.scale, u_t)
@@ -369,19 +368,21 @@ class TrajectoryMetricPropertyTests(unittest.TestCase):
             scale_f32 = self.scale.to(torch.float32)
             knots_f32 = knots.to(torch.float32)
             t_eval = torch.tensor([0.23, 0.71], dtype=torch.float32)
-            x_ref, u_ref, proj_ref = manifold.evaluate_geodesic(knots_f32, t_eval, scale_f32)
-            x_opt, u_opt, proj_opt, loss_fn = manifold.evaluate_geodesic_and_loss_fn(knots_f32, t_eval, scale_f32)
-            self.assertLess(float((x_opt - x_ref).abs().max()), 1e-6, msg=name)
-            self.assertLess(float((u_opt - u_ref).abs().max()), 1e-6, msg=name)
+            target_opt = manifold.evaluate_geodesic_target(knots_f32, t_eval, scale_f32)
+            x_ref, u_ref = target_opt.x_t, target_opt.target_velocity
             pred_v = torch.randn(x_ref.shape, generator=rng, dtype=torch.float32)
-            p_ref = proj_ref(pred_v)
-            p_opt = proj_opt(pred_v)
-            self.assertLess(float((p_opt - p_ref).abs().max()), 1e-6, msg=name)
-            loss_ref = manifold.compute_velocity_loss(x_ref, p_ref, u_ref, scale_f32)
-            loss_opt = loss_fn(p_opt, u_opt)
+            assert target_opt.proj_jacobian is not None and target_opt.proj_left_op is not None
+            p_opt = ManifoldTangentProjector.apply_projector_factors(
+                pred_v, target_opt.proj_jacobian, target_opt.proj_left_op
+            )
+            per_elem_dim = float(p_opt[0].numel())
+            loss_ref = manifold.metric.compute_squared_norm(x_ref, p_opt - u_ref, scale_f32).mean() / per_elem_dim
+            loss_opt = manifold.compute_loss_from_target(pred_v, target_opt)
             self.assertLess(float((loss_opt - loss_ref).abs().max()), 1e-6, msg=name)
 
     def test_batched_safe_source_matches_single_frame_on_sobolev_mass(self) -> None:
+        from learning.flow.safe_path_strategy import RiemannianGeodesicPathStrategy
+
         planner = build_surface_planner(self.sim, self.planner_config)
         horizon = 16
         projector = TrajectoryProjector(self.sim, ProjectionConfig.from_mapping(self.planner_config), horizon=horizon)
@@ -394,7 +395,7 @@ class TrajectoryMetricPropertyTests(unittest.TestCase):
             reuse_safe_targets=True,
             source_action_scale=SURFACE_SOURCE_ACTION_SCALE,
             source_retry_scale=SURFACE_FALLBACK_ACTION_SCALE,
-            manifold=manifold,
+            path_strategy=RiemannianGeodesicPathStrategy(manifold),
         )
         state_list, label_list = [], []
         seed = 1
@@ -463,15 +464,12 @@ class TrajectoryMetricPropertyTests(unittest.TestCase):
             self.assertTrue(
                 bool((y_mixed >= self.lo_norm - 1e-9).all() and (y_mixed <= self.hi_norm + 1e-9).all()), msg=name
             )
-            if manifold.metric.is_euclidean:
-                proj_grad = manifold.project_tangent_cone(y_mixed, -(y_mixed - x_mixed), self.scale)
-            else:
-                j_t = j_h * self.scale
-                j_eff = assemble_block_jacobian(j_t) if manifold.metric.is_temporally_coupled else j_t
-                g_x = manifold.metric.compute_metric_matrix(x_mixed, self.scale)
-                proj_grad = manifold.tangent_projector.project_tangent_cone(
-                    y_mixed, j_eff, -(y_mixed - x_mixed), self.lo_norm, self.hi_norm, g_mat=g_x
-                )
+            j_t = j_h * self.scale
+            j_eff = assemble_block_jacobian(j_t) if manifold.metric.is_temporally_coupled else j_t
+            metric_factor = manifold.metric.evaluate_factor(x_mixed, self.scale)
+            proj_grad = manifold.tangent_projector.project_tangent_cone(
+                y_mixed, j_eff, -(y_mixed - x_mixed), self.lo_norm, self.hi_norm, metric_factor=metric_factor
+            )
             self.assertLess(float(proj_grad.abs().max()), 1e-8, msg=name)
 
     def test_sink_surface_closest_point_newton_converges_to_kkt_accuracy(self) -> None:
@@ -495,8 +493,6 @@ class TrajectoryMetricPropertyTests(unittest.TestCase):
     def test_geodesic_gn_lbfgs_converges_to_tight_kkt_optimality_across_metrics(self) -> None:
         import math
 
-        from learning.manifolds.trajectory_metric import factorize_spd_cholesky, solve_with_cholesky
-
         x_0 = self.chunk_on[:1]
         shift = torch.tensor([0.12, -0.08, 0.10, -0.06, 0.16, -0.14, 0.11], dtype=torch.float64)
         for name, manifold in self.manifolds.items():
@@ -515,14 +511,11 @@ class TrajectoryMetricPropertyTests(unittest.TestCase):
                     torch.cat([x0_e.unsqueeze(1), q_req, x1_e.unsqueeze(1)], dim=1), self.scale
                 )
                 (grad_q,) = torch.autograd.grad(e_vec.sum(), q_req)
-                g_nodes = manifold.metric.compute_metric_matrix(q_int, self.scale)
-                g_chol = factorize_spd_cholesky(g_nodes)
-                g_inv_grad = solve_with_cholesky(
-                    g_chol, grad_q.reshape(1, GEODESIC_SEGMENTS - 1, -1)
-                ).view_as(q_int)
+                node_factor = manifold.metric.evaluate_factor(q_int, self.scale)
+                g_inv_grad = node_factor.solve(grad_q.reshape(1, GEODESIC_SEGMENTS - 1, -1)).view_as(q_int)
                 j_eff = assemble_block_jacobian(j_int)
                 step_dir = manifold.tangent_projector.project_tangent_cone(
-                    q_int, j_eff, -g_inv_grad / float(GEODESIC_SEGMENTS), self.lo_norm, self.hi_norm, g_mat=g_nodes, g_chol=g_chol
+                    q_int, j_eff, -g_inv_grad / float(GEODESIC_SEGMENTS), self.lo_norm, self.hi_norm, metric_factor=node_factor
                 )
                 chord = torch.linalg.norm((x1_e - x0_e).reshape(1, -1), dim=-1).clamp(min=GEODESIC_CHORD_FLOOR)
                 rel_grad = float(step_dir.abs().amax() / (chord[0] / math.sqrt(float(knots.shape[2]))))
@@ -534,21 +527,13 @@ class TrajectoryMetricPropertyTests(unittest.TestCase):
                 j_int_f = j_int_h * self.scale
                 q_req = q_int_f.detach().clone().requires_grad_(True)
                 full_f = torch.cat([flat_knots[:, :1], q_req, flat_knots[:, -1:]], dim=1)
-                if manifold.metric.is_euclidean:
-                    diff = full_f[:, 1:] - full_f[:, :-1]
-                    e_vec = 0.5 * float(GEODESIC_SEGMENTS) * (diff * diff).sum(dim=(1, 2))
-                    (grad_q,) = torch.autograd.grad(e_vec.sum(), q_req)
-                    step_dir = manifold.tangent_projector.project_tangent_cone(
-                        q_int_f, j_int_f, -grad_q / float(GEODESIC_SEGMENTS), self.lo_norm, self.hi_norm
-                    )
-                else:
-                    e_vec = manifold.metric.compute_curve_energy(full_f, self.scale)
-                    (grad_q,) = torch.autograd.grad(e_vec.sum(), q_req)
-                    g_nodes = manifold.metric.compute_metric_matrix(q_int_f, self.scale)
-                    g_inv_grad = solve_with_cholesky(factorize_spd_cholesky(g_nodes), grad_q)
-                    step_dir = manifold.tangent_projector.project_tangent_cone(
-                        q_int_f, j_int_f, -g_inv_grad / float(GEODESIC_SEGMENTS), self.lo_norm, self.hi_norm, g_mat=g_nodes
-                    )
+                e_vec = manifold.metric.compute_curve_energy(full_f, self.scale)
+                (grad_q,) = torch.autograd.grad(e_vec.sum(), q_req)
+                node_factor = manifold.metric.evaluate_factor(q_int_f, self.scale)
+                g_inv_grad = node_factor.solve(grad_q)
+                step_dir = manifold.tangent_projector.project_tangent_cone(
+                    q_int_f, j_int_f, -g_inv_grad / float(GEODESIC_SEGMENTS), self.lo_norm, self.hi_norm, metric_factor=node_factor
+                )
                 chord = torch.linalg.norm(flat_knots[:, -1] - flat_knots[:, 0], dim=-1).clamp(min=GEODESIC_CHORD_FLOOR)
                 rel_grad = float((step_dir.abs().amax(dim=(1, 2)) / chord).max())
             self.assertLess(rel_grad, GEODESIC_TOL, msg=name)
@@ -572,7 +557,7 @@ class TrajectoryMetricPropertyTests(unittest.TestCase):
                 h_single, j_single = manifold.compute_constraint_and_jacobian(proj_single * self.scale)
                 self.assertLess(float(h_single.abs().max()), 1e-8, msg=name)
 
-                tan_v = manifold.build_tangent_projector(proj_single, self.scale)(vec)
+                tan_v = manifold.project_tangent(proj_single, vec, self.scale)
                 self.assertEqual(tan_v.shape, (batch, 1, n), msg=name)
                 self.assertTrue(bool(torch.isfinite(tan_v).all()), msg=name)
                 j_tan = torch.einsum("bhmn,bhn->bhm", j_single * self.scale, tan_v)
@@ -594,10 +579,13 @@ class TrajectoryMetricPropertyTests(unittest.TestCase):
             self.assertEqual(knots_s.shape, (2, GEODESIC_SEGMENTS + 1, 1, n), msg=name)
             self.assertTrue(bool(torch.isfinite(knots_s).all()), msg=name)
             t = torch.tensor([0.25, 0.75], dtype=torch.float64)
-            x_t, v_t, proj_t = manifold.evaluate_geodesic(knots_s, t, self.scale)
+            target_t = manifold.evaluate_geodesic_target(knots_s, t, self.scale)
+            x_t, v_t = target_t.x_t, target_t.target_velocity
+            assert target_t.proj_jacobian is not None and target_t.proj_left_op is not None
+            proj_v_t = ManifoldTangentProjector.apply_projector_factors(v_t, target_t.proj_jacobian, target_t.proj_left_op)
             self.assertEqual(x_t.shape, (2, 1, n), msg=name)
             self.assertEqual(v_t.shape, (2, 1, n), msg=name)
-            self.assertEqual(proj_t(v_t).shape, (2, 1, n), msg=name)
+            self.assertEqual(proj_v_t.shape, (2, 1, n), msg=name)
             self.assertTrue(bool(torch.isfinite(x_t).all() and torch.isfinite(v_t).all()), msg=name)
 
         phys_states = np.zeros((2, self.sim.nx), dtype=np.float32)

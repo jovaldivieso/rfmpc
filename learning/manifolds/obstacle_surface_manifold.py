@@ -7,7 +7,6 @@ from typing import Any
 
 import numpy as np
 import torch
-from torch.nn import functional as F
 
 from learning.manifolds.discrete_geodesic_solver import GEODESIC_SEGMENTS
 from learning.manifolds.embedded_manifold import (
@@ -15,6 +14,7 @@ from learning.manifolds.embedded_manifold import (
     RETRACTION_TOL,
     RFM_BASE_NOISE_STD,
     EmbeddedManifold,
+    GeodesicTargetBatch,
 )
 from learning.manifolds.manifold_restorer import PROJECTION_TOL
 from learning.manifolds.manifold_tangent_projector import (
@@ -32,7 +32,7 @@ from learning.manifolds.obstacle_sqp_projector import (
     ObstacleSqpProjector,
 )
 from learning.manifolds.surface_constraint_manifold import SurfaceConstraintManifold
-from learning.manifolds.trajectory_metric import factorize_spd_cholesky
+from learning.manifolds.trajectory_metric import MetricFactor
 from systems.collision.sphere_collision_model import COLLISION_BUFFER
 from systems.dynamics.triple_integrator_base import TripleIntegratorBase
 
@@ -88,18 +88,23 @@ class ObstacleSurfaceManifold(EmbeddedManifold):
                 self.clearance_model,
                 self.sqp_projector,
                 self.project_tangent_cone,
-                self.build_tangent_projector,
                 refine_obstacle_cone_fn=self.refine_obstacle_tangent_cone,
             )
         )
 
     @property
-    def simulation_free(self) -> bool:
-        return False
-
-    @property
     def includes_obstacles(self) -> bool:
         return True
+
+    def prepare_path_knots_and_slopes(
+        self,
+        paths: torch.Tensor,
+        path_slopes: torch.Tensor | None,
+        scale: torch.Tensor,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        return self.base_manifold.prepare_path_knots_and_slopes(paths, path_slopes, scale, device, dtype)
 
     def bounds_tensors(self, dtype: torch.dtype, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
         """Forward normalized joint position bounds ``(lower, upper)`` in physical radians."""
@@ -124,20 +129,6 @@ class ObstacleSurfaceManifold(EmbeddedManifold):
     def metric_config(self) -> dict[str, Any]:
         return self.base_manifold.metric_config()
 
-    def compute_velocity_loss(
-        self,
-        x_t: torch.Tensor,
-        pred_velocity: torch.Tensor,
-        target_velocity: torch.Tensor,
-        position_scale: torch.Tensor,
-    ) -> torch.Tensor:
-        return self.base_manifold.compute_velocity_loss(x_t, pred_velocity, target_velocity, position_scale)
-
-    def build_tangent_projector(
-        self, q_norm: torch.Tensor, position_scale: torch.Tensor
-    ) -> Callable[[torch.Tensor], torch.Tensor]:
-        return self.base_manifold.build_tangent_projector(q_norm, position_scale)
-
     def project_tangent(
         self, q_norm: torch.Tensor, v_norm: torch.Tensor, position_scale: torch.Tensor
     ) -> torch.Tensor:
@@ -152,8 +143,7 @@ class ObstacleSurfaceManifold(EmbeddedManifold):
         *,
         g_screen: np.ndarray | None = None,
         j_tilde: torch.Tensor | None = None,
-        g_mat: torch.Tensor | None = None,
-        g_chol: torch.Tensor | None = None,
+        metric_factor: MetricFactor | None = None,
         tol_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
         """Enforce active obstacle/arm-body tangent-cone rows onto ``v_base`` only where inward slopes violate."""
@@ -209,14 +199,9 @@ class ObstacleSurfaceManifold(EmbeddedManifold):
                 j_v_tilde = j_v_phys * scale_64
             j_v_eff = assemble_block_jacobian(j_v_tilde) if coupled else j_v_tilde
 
-            if g_mat is not None and not self.base_manifold.metric.is_euclidean:
-                g_v_mat = to_cpu_float64(g_mat).reshape(len(q_items), *g_mat.shape[-2:])[viol_global].numpy()
-                metrics = [g_v_mat[row_i] for row_i in range(len(viol_global))]
-                if g_chol is not None and g_chol.dtype == torch.float64:
-                    g_v_chol = to_cpu_float64(g_chol).reshape(len(q_items), *g_chol.shape[-2:])[viol_global].numpy()
-                    g_factors: list[tuple[np.ndarray, bool] | None] = [(g_v_chol[row_i], True) for row_i in range(len(viol_global))]
-                else:
-                    g_factors = [None] * len(viol_global)
+            if metric_factor is not None:
+                metrics = metric_factor.slice_matrix_numpy(viol_global, len(q_items))
+                g_factors = metric_factor.slice_cholesky_numpy(viol_global, len(q_items))
             else:
                 metrics = self.sqp_projector.compute_item_metrics(q_viol, scale_64, coupled)
                 g_factors = [None] * len(viol_global)
@@ -342,18 +327,13 @@ class ObstacleSurfaceManifold(EmbeddedManifold):
                     g_clr_cached = g_screen
 
                 metric = self.base_manifold.metric
-                if metric.is_euclidean:
-                    j_eff, g_mat, g_chol = j_tilde_64, None, None
-                else:
-                    coupled = metric.is_temporally_coupled and y_64.ndim >= 2 and y_64.shape[-2] > 1
-                    j_eff = assemble_block_jacobian(j_tilde_64) if coupled else j_tilde_64
-                    metric_in = y_64.unsqueeze(-2) if (not coupled and metric.is_temporally_coupled) else y_64
-                    g_mat = metric.compute_metric_matrix(metric_in, scale_64)
-                    g_chol = factorize_spd_cholesky(g_mat)
+                coupled = metric.is_temporally_coupled and y_64.ndim >= 2 and y_64.shape[-2] > 1
+                j_eff = assemble_block_jacobian(j_tilde_64) if coupled else j_tilde_64
+                metric_factor = metric.evaluate_work_factor(y_64, scale_64, coupled=coupled)
 
                 lo_phys, hi_phys = self.bounds_tensors(torch.float64, scale_64.device)
                 v_base_64 = self.base_manifold.tangent_projector.project_tangent_cone(
-                    y_64, j_eff, v_64, lo_phys / scale_64, hi_phys / scale_64, g_mat=g_mat, g_chol=g_chol
+                    y_64, j_eff, v_64, lo_phys / scale_64, hi_phys / scale_64, metric_factor=metric_factor
                 )
                 v_out_64 = self.refine_obstacle_tangent_cone(
                     y_64,
@@ -362,8 +342,7 @@ class ObstacleSurfaceManifold(EmbeddedManifold):
                     scale_64,
                     g_screen=g_clr_cached,
                     j_tilde=j_tilde_64,
-                    g_mat=g_mat,
-                    g_chol=g_chol,
+                    metric_factor=metric_factor,
                     tol_dtype=q_norm.dtype,
                 )
                 return v_out_64.to(dtype=v_norm.dtype, device=v_norm.device)
@@ -395,43 +374,20 @@ class ObstacleSurfaceManifold(EmbeddedManifold):
     def precompute_geodesic_slopes(self, knots: torch.Tensor, position_scale: torch.Tensor) -> torch.Tensor | None:
         return self.geodesic_solver.precompute_geodesic_slopes(knots, position_scale)
 
-    def evaluate_geodesic(
+    def evaluate_geodesic_target(
         self,
         knots: torch.Tensor,
         t: torch.Tensor,
         position_scale: torch.Tensor,
         *,
         knot_slopes: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, Callable[[torch.Tensor], torch.Tensor]]:
+    ) -> GeodesicTargetBatch:
         with torch.no_grad():
-            return self.geodesic_solver.evaluate_geodesic(knots, t, position_scale, knot_slopes=knot_slopes)
+            return self.geodesic_solver.evaluate_geodesic_target(knots, t, position_scale, knot_slopes=knot_slopes)
 
-    def evaluate_geodesic_and_loss_fn(
+    def compute_loss_from_target(
         self,
-        knots: torch.Tensor,
-        t: torch.Tensor,
-        position_scale: torch.Tensor,
-        *,
-        knot_slopes: torch.Tensor | None = None,
-    ) -> tuple[
-        torch.Tensor,
-        torch.Tensor,
-        Callable[[torch.Tensor], torch.Tensor],
-        Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
-    ]:
-        with torch.no_grad():
-            x_t, target_velocity, projector, g_mat = self.geodesic_solver.evaluate_geodesic_with_metric(
-                knots, t, position_scale, knot_slopes=knot_slopes
-            )
-        metric = self.base_manifold.metric
-        if metric.is_euclidean or g_mat is None:
-            return x_t, target_velocity, projector, F.mse_loss
-        if metric.is_constant:
-            def constant_loss_fn(pred_velocity: torch.Tensor, tgt_velocity: torch.Tensor) -> torch.Tensor:
-                per_elem_dim = float(pred_velocity[0].numel())
-                return metric.compute_squared_norm(x_t, pred_velocity - tgt_velocity, position_scale).mean() / per_elem_dim
-            return x_t, target_velocity, projector, constant_loss_fn
-        def cached_loss_fn(pred_velocity: torch.Tensor, tgt_velocity: torch.Tensor) -> torch.Tensor:
-            per_elem_dim = float(pred_velocity[0].numel())
-            return metric.compute_squared_norm_with_matrix(g_mat, pred_velocity - tgt_velocity).mean() / per_elem_dim
-        return x_t, target_velocity, projector, cached_loss_fn
+        pred_velocity: torch.Tensor,
+        target: GeodesicTargetBatch,
+    ) -> torch.Tensor:
+        return self.base_manifold.compute_loss_from_target(pred_velocity, target)

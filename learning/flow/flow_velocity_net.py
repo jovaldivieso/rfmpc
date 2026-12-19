@@ -5,7 +5,7 @@ from collections.abc import Sequence
 import torch
 from torch import nn
 
-from learning.manifolds.embedded_manifold import EmbeddedManifold
+from learning.manifolds.embedded_manifold import EmbeddedManifold, GeodesicTargetBatch
 from learning.manifolds.euclidean_manifold import EuclideanManifold
 from learning.flow.temporal_unet import TemporalUnet
 
@@ -110,6 +110,22 @@ class FlowVelocityNet(nn.Module):
     ) -> torch.Tensor:
         return self.predict_velocity(positions_flat, obs_cond, timesteps)
 
+    def compute_loss_from_target(
+        self,
+        obs_cond: torch.Tensor,
+        t: torch.Tensor,
+        target: GeodesicTargetBatch,
+        *,
+        manifold: EmbeddedManifold | None = None,
+    ) -> torch.Tensor:
+        """Forward velocity network on MPS/GPU and evaluate manifold-projected MSE against ``target``."""
+        active_manifold: EmbeddedManifold = EuclideanManifold() if manifold is None else manifold
+        device, dtype = obs_cond.device, obs_cond.dtype
+        t_dev = t.to(device=device, dtype=dtype)
+        tgt_dev = target.to(device=device, dtype=dtype)
+        pred_velocity = self.predict_velocity(tgt_dev.x_t.flatten(1), obs_cond, t_dev).view_as(tgt_dev.x_t)
+        return active_manifold.compute_loss_from_target(pred_velocity, tgt_dev)
+
     def compute_loss(
         self,
         obs_cond: torch.Tensor,
@@ -121,6 +137,8 @@ class FlowVelocityNet(nn.Module):
         conditional_knots: torch.Tensor | None = None,
         path_slopes: torch.Tensor | None = None,
         conditional_slopes: torch.Tensor | None = None,
+        precomputed_t: torch.Tensor | None = None,
+        precomputed_target: GeodesicTargetBatch | None = None,
     ) -> torch.Tensor:
         """Conditional flow-matching MSE loss along discrete geodesics on ``manifold`` (Chen & Lipman, Eq. 9-10).
 
@@ -129,8 +147,14 @@ class FlowVelocityNet(nn.Module):
         ``anchor_q`` toward ``positions``. At flow time ``t ~ 1 - Beta(1.5, 1)``, evaluates the path on
         ``manifold`` (retracting off-manifold safety projections back onto ``M`` when needed), projects the predicted
         velocity onto ``T_{x_t} M``, and regresses against the conditional tangent velocity in ``T_{x_t}^{cone} M``.
+        When ``precomputed_t`` and ``precomputed_target`` are passed from a ``DataLoader`` worker, skips target
+        construction on the main thread.
         """
         active_manifold: EmbeddedManifold = EuclideanManifold() if manifold is None else manifold
+        if precomputed_t is not None and precomputed_target is not None:
+            return self.compute_loss_from_target(
+                obs_cond, precomputed_t, precomputed_target, manifold=active_manifold
+            )
         scale = self.position_scale.to(device=positions.device, dtype=positions.dtype)
         t = self.sample_training_time(positions.shape[0], positions.device, positions.dtype)
         knot_slopes: torch.Tensor | None = None
@@ -141,27 +165,16 @@ class FlowVelocityNet(nn.Module):
                     conditional_slopes.to(device=positions.device) if positions.device.type != "mps" else conditional_slopes
                 )
         elif paths is not None:
-            if positions.device.type == "mps" and not active_manifold.simulation_free:
-                knots = paths.to(dtype=positions.dtype) / scale.detach().cpu()
-            else:
-                knots = paths.to(device=positions.device, dtype=positions.dtype) / scale
-            if path_slopes is not None:
-                knot_slopes = (
-                    path_slopes.to(dtype=positions.dtype)
-                    if (positions.device.type == "mps" and not active_manifold.simulation_free)
-                    else path_slopes.to(device=positions.device, dtype=positions.dtype)
-                )
+            knots, knot_slopes = active_manifold.prepare_path_knots_and_slopes(
+                paths, path_slopes, scale, positions.device, positions.dtype
+            )
         else:
             q_anchor = positions[:, 0, :] if anchor_q is None else anchor_q
             x_0 = active_manifold.sample_base((q_anchor / scale).unsqueeze(1).expand_as(positions), scale)
             x_1 = active_manifold.project(positions / scale, scale)
             knots = active_manifold.compute_geodesic_knots(x_0, x_1, scale)
-        x_t, target_velocity, projector, loss_fn = active_manifold.evaluate_geodesic_and_loss_fn(
-            knots, t, scale, knot_slopes=knot_slopes
-        )
-        pred_velocity = self.predict_velocity(x_t.flatten(1), obs_cond, t)
-        pred_velocity = projector(pred_velocity.view_as(x_t))
-        return loss_fn(pred_velocity, target_velocity)
+        target = active_manifold.evaluate_geodesic_target(knots, t, scale, knot_slopes=knot_slopes)
+        return self.compute_loss_from_target(obs_cond, t, target, manifold=active_manifold)
 
     @staticmethod
     def require_one_system(obs_cond: torch.Tensor) -> None:

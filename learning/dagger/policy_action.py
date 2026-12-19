@@ -8,19 +8,24 @@ import torch
 from systems.system_simulator import SystemSimulator
 
 
-def build_policy_actions(
+def build_policy_action_chunk(
     simulator: SystemSimulator,
     policy,
     observation: np.ndarray,
     history: np.ndarray,
     device: torch.device,
+    *,
+    planner_state: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Query the policy once and return the actions to execute: the first ``execution_horizon`` jerks of the chunk it selects.
+    """Query the policy once and return its full action chunk ``(horizon, nu)``.
 
-    The policy selects a chunk of actions (batch, horizon, nu), row k the action at step k; ``history`` is the history of
-    positions of the rollout (``PositionHistory.flat``).
+    ``history`` is the history of positions of the rollout (``PositionHistory.flat``). When ``planner_state`` is
+    given (SafeFlowMPC Eq. 10 & Eq. 12), it replaces ``observation.state`` for the safety filter while keeping
+    ``observation.environment_state`` and ``observation.history`` from the measured plant state.
     """
     policy_observation = simulator.policy_observation(observation, history)
+    if planner_state is not None:
+        policy_observation["observation.state"] = np.asarray(planner_state, dtype=np.float32)
     policy_input = {
         name: torch.as_tensor(
             np.expand_dims(policy_observation[name], axis=0),
@@ -34,7 +39,7 @@ def build_policy_actions(
 
     if chunk.ndim != 3 or chunk.shape[1] < policy.execution_horizon:
         raise ValueError("Policy must return an action chunk shaped (batch, horizon >= execution_horizon, nu).")
-    return chunk[0, : policy.execution_horizon].detach().cpu().numpy().astype(float)
+    return chunk[0].detach().cpu().numpy().astype(float)
 
 
 def apply_execution_noise(
@@ -50,6 +55,18 @@ def apply_execution_noise(
     return action + noise
 
 
-def make_policy_action_fn(simulator: SystemSimulator, policy) -> Callable[[np.ndarray, np.ndarray], np.ndarray]:
-    """Bind ``build_policy_actions`` on CPU for a worker simulator and policy."""
-    return lambda observation, history: build_policy_actions(simulator, policy, observation, history, torch.device("cpu"))
+def make_policy_action_chunk_fn(
+    simulator: SystemSimulator,
+    policy,
+    *,
+    planner_state_fn: Callable[[], np.ndarray | None] | None = None,
+) -> Callable[[np.ndarray, np.ndarray], np.ndarray]:
+    """Bind ``build_policy_action_chunk`` on CPU for a worker simulator and policy."""
+    return lambda observation, history: build_policy_action_chunk(
+        simulator,
+        policy,
+        observation,
+        history,
+        torch.device("cpu"),
+        planner_state=None if planner_state_fn is None else planner_state_fn(),
+    )

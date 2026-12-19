@@ -9,7 +9,10 @@ import torch
 
 from learning.manifolds.trajectory_metric import (
     DEFAULT_SOBOLEV_ALPHA,
+    CholeskyMetricFactor,
+    MetricFactor,
     TrajectoryMetric,
+    factorize_spd_cholesky,
     temporal_difference_matrix,
 )
 
@@ -29,6 +32,7 @@ class SobolevMetric(TrajectoryMetric):
             raise ValueError(f"'sobolev_alpha' must be positive and finite, got {sobolev_alpha}.")
         self.sobolev_alpha = alpha
         self._cache: dict[tuple[int, int, torch.device, torch.dtype], torch.Tensor] = {}
+        self._factor_cache: dict[tuple[int, int, torch.device, torch.dtype], CholeskyMetricFactor] = {}
 
     @property
     def name(self) -> str:
@@ -36,10 +40,6 @@ class SobolevMetric(TrajectoryMetric):
 
     @property
     def is_temporally_coupled(self) -> bool:
-        return True
-
-    @property
-    def is_constant(self) -> bool:
         return True
 
     def _chunk_trace_factor(self, horizon: int) -> float:
@@ -53,24 +53,72 @@ class SobolevMetric(TrajectoryMetric):
     def cache_metadata(self) -> dict[str, Any]:
         return {"trajectory_metric": self.name, "sobolev_alpha": self.sobolev_alpha}
 
+    def _base_matrix(self, horizon: int, n: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        key = (horizon, n, device, dtype)
+        g_base = self._cache.get(key)
+        if g_base is None:
+            hn = horizon * n
+            eye_hn = torch.eye(hn, dtype=dtype, device=device)
+            if horizon > 1:
+                d1 = temporal_difference_matrix(horizon, n, device, dtype)
+                g_base = self._chunk_trace_factor(horizon) * (eye_hn + self.sobolev_alpha * torch.matmul(d1.T, d1))
+            else:
+                g_base = eye_hn
+            self._cache[key] = g_base
+        return g_base
+
     def compute_metric_matrix(self, q_norm: torch.Tensor, position_scale: torch.Tensor) -> torch.Tensor:
         del position_scale
         if q_norm.ndim < 2:
             n = q_norm.shape[-1]
             return torch.eye(n, dtype=q_norm.dtype, device=q_norm.device)
         horizon, n = q_norm.shape[-2], q_norm.shape[-1]
-        key = (horizon, n, q_norm.device, q_norm.dtype)
-        g_base = self._cache.get(key)
-        if g_base is None:
-            hn = horizon * n
-            eye_hn = torch.eye(hn, dtype=q_norm.dtype, device=q_norm.device)
-            if horizon > 1:
-                d1 = temporal_difference_matrix(horizon, n, q_norm.device, q_norm.dtype)
-                g_base = self._chunk_trace_factor(horizon) * (eye_hn + self.sobolev_alpha * torch.matmul(d1.T, d1))
-            else:
-                g_base = eye_hn
-            self._cache[key] = g_base
+        g_base = self._base_matrix(horizon, n, q_norm.device, q_norm.dtype)
         return g_base.expand(*q_norm.shape[:-2], horizon * n, horizon * n)
+
+    def evaluate_factor(self, q_norm: torch.Tensor, position_scale: torch.Tensor) -> MetricFactor:
+        del position_scale
+        horizon = 1 if q_norm.ndim < 2 else q_norm.shape[-2]
+        n = q_norm.shape[-1]
+        key = (horizon, n, q_norm.device, q_norm.dtype)
+        factor = self._factor_cache.get(key)
+        if factor is None:
+            with torch.inference_mode(False):
+                g_base = self._base_matrix(horizon, n, q_norm.device, q_norm.dtype).unsqueeze(0)
+                chol = factorize_spd_cholesky(g_base)
+            factor = CholeskyMetricFactor(g_base, cholesky=chol, shared=True)
+            self._factor_cache[key] = factor
+        return factor
+
+    def evaluate_curve_metric_and_grad(
+        self,
+        full: torch.Tensor,
+        x0_a: torch.Tensor,
+        q_a: torch.Tensor,
+        x1_a: torch.Tensor,
+        scale_64: torch.Tensor,
+        *,
+        coupled: bool,
+        segments: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, MetricFactor, MetricFactor]:
+        del x0_a, x1_a
+        na, interior_k = q_a.shape[0], segments - 1
+        d_dim = q_a[0, 0].numel()
+        const_factor = self.evaluate_work_factor(q_a[:1, :1], scale_64, coupled=coupled)
+        g_inv_grad = float(segments) * (2.0 * q_a - full[:, :-2] - full[:, 2:]).reshape(na, interior_k, d_dim)
+        grad_cov = const_factor.apply(g_inv_grad)
+        return grad_cov, g_inv_grad, const_factor, const_factor
+
+    def pack_metric_for_loss(self, g_mat: torch.Tensor, horizon: int, position_dim: int) -> torch.Tensor:
+        del horizon, position_dim
+        return g_mat[:1]
+
+    def compute_metric_blocks_for_loss(
+        self, metric_factor: MetricFactor, horizon: int, position_dim: int
+    ) -> torch.Tensor | None:
+        del horizon, position_dim
+        g_mat = metric_factor.raw_matrix()
+        return None if g_mat is None else g_mat[:1]
 
     def compute_squared_norm(
         self, q_norm: torch.Tensor, v_norm: torch.Tensor, position_scale: torch.Tensor
