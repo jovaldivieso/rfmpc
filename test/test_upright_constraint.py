@@ -326,6 +326,64 @@ class UprightManifoldProjectorPlannerTests(unittest.TestCase):
         wp_b = free_gen.generate_waypoints(free_obs, free_state, free_sim.goal)
         np.testing.assert_allclose(wp_a, wp_b, atol=1e-10)
 
+    def test_constrained_ompl_rejects_post_projection_collision_before_rrt(self) -> None:
+        from planning.planner_solve_error import PlannerSolveError
+
+        expert_cfg = ExpertConfig.from_mapping(self.config)
+        free_cfg = {**self.config, "obstacles": []}
+        free_sim = FrankaSystem(free_cfg)
+        free_gen = ConstrainedOmplPathGenerator(free_sim, expert_cfg)
+        lower, upper = free_sim.path_lower, free_sim.path_upper
+
+        q_up = sample_initial_state(free_sim, 0)[: free_sim.n]
+        q_raw = q_up.copy()
+        q_raw[5] = float(np.clip(q_raw[5] - 0.55, lower[5], upper[5]))
+        self.assertTrue(free_sim.in_workspace(q_raw))
+        pos_raw, rot_raw, _, _ = free_sim.tcp_kinematics_along(q_raw[None])
+        h_raw = free_sim.surface.compute_equality_constraint(pos_raw, rot_raw)[0]
+        self.assertGreater(float(np.linalg.norm(h_raw)), 0.05)
+
+        q_proj = free_gen._prepare_endpoint(q_raw, lower, upper)
+        centers_raw, radii = free_sim.collision.centers_along(q_raw[None])
+        centers_proj, _ = free_sim.collision.centers_along(q_proj[None])
+        obs_radius = 0.01
+        obs_center = None
+        best_raw_clearance = -np.inf
+        for sphere_idx in range(len(radii)):
+            delta = centers_proj[0, sphere_idx] - centers_raw[0, sphere_idx]
+            dist = float(np.linalg.norm(delta))
+            if dist <= 0.015:
+                continue
+            cand = centers_proj[0, sphere_idx] + (delta / dist) * (float(radii[sphere_idx]) + obs_radius - 0.005)
+            raw_clr = float(np.min(np.linalg.norm(centers_raw[0] - cand, axis=-1) - radii - obs_radius))
+            proj_clr = float(np.min(np.linalg.norm(centers_proj[0] - cand, axis=-1) - radii - obs_radius))
+            if raw_clr > 0.0 and proj_clr < 0.0 and raw_clr > best_raw_clearance:
+                best_raw_clearance = raw_clr
+                obs_center = cand
+        self.assertIsNotNone(obs_center)
+        coll_cfg = {**self.config, "obstacles": [{"position": obs_center.tolist(), "radius": obs_radius}]}
+        coll_sim = FrankaSystem(coll_cfg)
+        self.assertTrue(coll_sim.collision.is_collision_free(q_raw))
+        self.assertFalse(coll_sim.collision.is_collision_free(q_proj))
+
+        coll_gen = ConstrainedOmplPathGenerator(coll_sim, expert_cfg)
+        state_raw = np.zeros(coll_sim.nx, dtype=float)
+        state_raw[: coll_sim.n] = q_raw
+        obs_raw = coll_sim.observe(state_raw)
+        with self.assertRaises(PlannerSolveError) as ctx:
+            coll_gen.path(obs_raw, coll_sim.goal)
+        self.assertIn("projected start", str(ctx.exception))
+        self.assertIn("hitting an obstacle", str(ctx.exception))
+        self.assertNotIn("RRT-Connect found no manifold path", str(ctx.exception))
+
+        # Tight bounds trapping q_raw off the manifold must fail before entering OMPL.
+        tight_lower = np.minimum(q_raw, q_up)
+        tight_lower[5] = q_raw[5] - 0.01
+        tight_upper = q_raw + 0.01
+        with self.assertRaises(PlannerSolveError) as proj_ctx:
+            free_gen._prepare_endpoint(q_raw, tight_lower, tight_upper)
+        self.assertIn("could not be projected onto the task manifold", str(proj_ctx.exception))
+
     def test_constrained_ompl_generator_and_closed_loop_rollout(self) -> None:
         expert_cfg = ExpertConfig.from_mapping(self.config)
         generator = ConstrainedOmplPathGenerator(self.sim, expert_cfg)

@@ -47,6 +47,12 @@ class SphereCollisionModel:
         centers, _, radii = self.spheres(np.asarray(q, dtype=float)[: self.n])
         return not self._penetrates(centers[None], radii)
 
+    def is_buffer_clear(self, q: np.ndarray) -> bool:
+        """True if every bounding sphere at ``q`` clears every obstacle by at least ``COLLISION_BUFFER``."""
+        if not self.obstacles:
+            return True
+        return self.max_buffered_violation(np.asarray(q, dtype=float)[None, : self.n]) <= 0.0
+
     def trajectory_is_collision_free(self, q_trajectory: np.ndarray) -> bool:
         """True if no bounding sphere penetrates any obstacle at any row of ``q_trajectory`` (H, n)."""
         q_traj = np.asarray(q_trajectory, dtype=float)

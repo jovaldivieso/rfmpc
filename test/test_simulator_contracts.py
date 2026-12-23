@@ -814,6 +814,38 @@ class WorkspaceSamplingTests(unittest.TestCase):
             np.testing.assert_array_equal(state[simulator.n :], 0.0)
             self.assertTrue(_in_region(simulator.tcp_position(state[: simulator.n]), WORKSPACE_BOX))
             self.assertTrue(simulator.collision.is_collision_free(state[: simulator.n]))
+            self.assertTrue(simulator.collision.is_buffer_clear(state[: simulator.n]))
+
+    def test_sampled_starts_clear_collision_buffer_on_point_mass_and_franka(self) -> None:
+        from systems.collision.sphere_collision_model import COLLISION_BUFFER
+        from systems.dynamics.point_mass_system import PointMassSystem
+        from planning.config import load_and_validate_system_config
+        from learning.dagger.episode_starts import EpisodeStarts
+        from learning.dagger.utils import with_seeded_initial_state_config
+
+        pm_sim = PointMassSystem(
+            {
+                "dimension": 2,
+                "workspace_bounds": [-0.5, 0.5],
+                "obstacles": [{"position": [0.0, 0.0], "radius": 0.1}],
+            }
+        )
+        inside_buffer = np.array([0.1 + 0.5 * COLLISION_BUFFER, 0.0])
+        self.assertTrue(pm_sim.collision.is_collision_free(inside_buffer))
+        self.assertFalse(pm_sim.collision.is_buffer_clear(inside_buffer))
+        pm_rng = np.random.default_rng(7)
+        for _ in range(20):
+            q = pm_sim.random_initial_state(pm_rng)[: pm_sim.n]
+            self.assertTrue(pm_sim.collision.is_buffer_clear(q))
+
+        exp_cfg = load_and_validate_system_config("scripts/config/franka_upright_transport_config.yaml")
+        seeded = with_seeded_initial_state_config(exp_cfg, 99)
+        franka_sim = FrankaSystem(seeded)
+        starts = EpisodeStarts.from_specs(franka_sim, None, None)
+        for seed in (10028, 10033, 10044, 10055):
+            state = starts.begin(franka_sim, 0, seed)
+            self.assertTrue(franka_sim.collision.is_buffer_clear(state[: franka_sim.n]))
+            self.assertEqual(franka_sim.collision.max_buffered_violation(state[: franka_sim.n][None]), 0.0)
 
     def test_goals_are_in_the_workspace_and_reached_without_a_collision(self) -> None:
         simulator = self.simulator

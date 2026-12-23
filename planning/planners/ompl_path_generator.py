@@ -92,36 +92,54 @@ class OmplPathGenerator(PathGenerator):
 
     # --- shared OMPL helpers ---------------------------------------------------
 
+    def _validate_configuration(
+        self, q: np.ndarray, lower: np.ndarray, upper: np.ndarray, role: str
+    ) -> str | None:
+        prefix = self._error_prefix
+        if np.any(q < lower) or np.any(q > upper):
+            return f"{prefix}: the {role} configuration is out of bounds."
+        if not self.sim.in_workspace(q):
+            return f"{prefix}: the {role} configuration is outside the workspace."
+        if not self._is_clear(q):
+            return f"{prefix}: the {role} configuration is {self._clear_error_detail()}."
+        return None
+
     def _validate_start_and_goals(
         self, q_start: np.ndarray, goal: np.ndarray, lower: np.ndarray, upper: np.ndarray
     ) -> tuple[np.ndarray, list[np.ndarray]]:
         prefix = self._error_prefix
-        clear_detail = self._clear_error_detail()
-        if np.any(q_start < lower) or np.any(q_start > upper):
-            raise PlannerSolveError(f"{prefix}: the start configuration is out of bounds.")
-        if not self.sim.in_workspace(q_start):
-            raise PlannerSolveError(f"{prefix}: the start configuration is outside the workspace.")
-        if not self._is_clear(q_start):
-            raise PlannerSolveError(f"{prefix}: the start configuration is {clear_detail}.")
+        start_error = self._validate_configuration(q_start, lower, upper, "start")
+        if start_error is not None:
+            raise PlannerSolveError(start_error)
+        q_start_plan = self._prepare_endpoint(q_start, lower, upper)
+        if not np.array_equal(q_start_plan, q_start):
+            projected_start_error = self._validate_configuration(q_start_plan, lower, upper, "projected start")
+            if projected_start_error is not None:
+                raise PlannerSolveError(projected_start_error)
 
         raw_goals = goal_configurations(self.sim, goal, q_start)
         valid_goals: list[np.ndarray] = []
         rejection: str | None = None
         for q_goal in raw_goals:
-            if np.any(q_goal < lower) or np.any(q_goal > upper):
-                rejection = rejection or f"{prefix}: the goal configuration is out of bounds."
+            goal_error = self._validate_configuration(q_goal, lower, upper, "goal")
+            if goal_error is not None:
+                rejection = rejection or goal_error
                 continue
-            if not self.sim.in_workspace(q_goal):
-                rejection = rejection or f"{prefix}: the goal configuration is outside the workspace."
+            try:
+                q_goal_plan = self._prepare_endpoint(q_goal, lower, upper)
+            except PlannerSolveError as exc:
+                rejection = rejection or str(exc)
                 continue
-            if not self._is_clear(q_goal):
-                rejection = rejection or f"{prefix}: the goal configuration is {clear_detail}."
-                continue
-            valid_goals.append(self._prepare_endpoint(q_goal, lower, upper))
+            if not np.array_equal(q_goal_plan, q_goal):
+                projected_goal_error = self._validate_configuration(q_goal_plan, lower, upper, "projected goal")
+                if projected_goal_error is not None:
+                    rejection = rejection or projected_goal_error
+                    continue
+            valid_goals.append(q_goal_plan)
         if not valid_goals:
             raise PlannerSolveError(rejection or f"{prefix}: no valid goal configuration found.")
         valid_goals.sort(key=self._goal_sort_key(q_start))
-        return self._prepare_endpoint(q_start, lower, upper), valid_goals
+        return q_start_plan, valid_goals
 
     def _build_bounded_space(self, lower: np.ndarray, upper: np.ndarray) -> ob.RealVectorStateSpace:
         space = ob.RealVectorStateSpace(self.n_joints)

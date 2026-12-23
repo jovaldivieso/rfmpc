@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 
+from learning.manifolds.nonnegative_quadratic_program import solve_nonnegative_quadratic_program
 from learning.manifolds.trajectory_metric import (
     IDENTITY_METRIC_FACTOR,
     MetricFactor,
@@ -13,6 +14,7 @@ from learning.manifolds.trajectory_metric import (
 )
 
 MANIFOLD_DAMPING = 1e-6
+CLOSED_FORM_GRAM_DIM = 3  # _solve_3x3_spd avoids batched LAPACK Cholesky overhead (~4x faster on large 3x3 batches)
 CHOLESKY_DIAG_FLOOR = 1e-12
 PROJECTION_BOUND_EPS = 1e-12  # normalized margin for detecting a joint sitting on an active bound
 FLOAT32_BOUND_EPS = 1e-5  # normalized margin for detecting active bounds in float32 tangent-cone projection
@@ -92,7 +94,7 @@ def solve_damped_gram(
 ) -> torch.Tensor:
     """Solve ``J G^{-1} J^T x = b`` given ``J G^{-1} J^T + MANIFOLD_DAMPING I`` with one iterative refinement step
     cutting damping bias from ``O(damping)`` to ``O(damping^2)``."""
-    if gram_chol is None and damped_gram.shape[-1] == 3 and b.ndim == damped_gram.ndim - 1:
+    if gram_chol is None and damped_gram.shape[-1] == CLOSED_FORM_GRAM_DIM and b.ndim == damped_gram.ndim - 1:
         x = _solve_3x3_spd(damped_gram, b)
         return x + _solve_3x3_spd(damped_gram, MANIFOLD_DAMPING * x)
     chol = factorize_spd_cholesky(damped_gram) if gram_chol is None else gram_chol
@@ -175,9 +177,21 @@ class ManifoldTangentProjector:
         metric_factor: MetricFactor = IDENTITY_METRIC_FACTOR,
     ) -> torch.Tensor:
         """``G``-orthogonal projection onto the tangent cone ``T_q^{cone} M``:
-        ``P^G_{T_q^{cone} M}(v) = argmin_u ||u - v||_G^2  s.t.  J u = 0,  u_i >= 0 if q_i = lo_i,  u_i <= 0 if q_i = hi_i``
-        (Chen & Lipman, ICLR 2024, App. G.2 boundary tangency; metric-KKT active-set solver, own derivation),
-        stopping in at most ``d + 1`` active-set updates once active bounds stabilize."""
+        ``P^G_{T_q^{cone} M}(v) = argmin_w ||w - v||_G^2  s.t.  J w = 0,  E^T w >= 0``
+        where ``E = [s_i e_i] in R^{d x k}`` collects the ``k`` active-bound unit vectors with ``s_i = +1`` at lower
+        bounds and ``s_i = -1`` at upper bounds (Chen & Lipman, ICLR 2024, App. G.2; dual nonnegative QP reduction,
+        own derivation; Lawson & Hanson, SIAM, 1995, Ch. 23).
+
+        Eliminating the equality multiplier ``lambda`` from the KKT system ``G(w - v) + J^T lambda - E mu = 0`` via
+        ``Pi = I - G^{-1} J^T (J G^{-1} J^T + delta I)^{-1} J`` yields ``w(mu) = Pi (v + G^{-1} E mu)`` and
+        ``E^T w = a + S mu``, reducing the problem to the ``k``-dimensional strictly convex nonnegative QP:
+        ``mu* = argmin_{mu >= 0} 0.5 * mu^T S mu + a^T mu``, ``S = E^T Pi G^{-1} E``, ``a = E^T Pi v``.
+
+        Inputs are in normalized coordinates, supporting both per-step ``(..., n)`` and coupled ``(..., H, n)``
+        layouts (flattened internally to ``d = H n``). ``solve_nonnegative_quadratic_program`` terminates finitely;
+        the final ``project_free_tangent`` call on the binding set ``B = {i : mu*_i > 0}`` ensures ``w_i == 0``
+        exactly on ``B`` and ``J w = 0``.
+        """
         orig_shape = v_norm.shape
         m_eff, d_dim = j_tilde.shape[-2], j_tilde.shape[-1]
         is_coupled = q_norm.ndim >= 2 and q_norm.shape[-1] != d_dim and q_norm.shape[-2] * q_norm.shape[-1] == d_dim
@@ -189,28 +203,72 @@ class ManifoldTangentProjector:
             lo_w = lo.view(*([1] * len(batch_prefix)), 1, n).expand(*batch_prefix, horizon, n).reshape(*batch_prefix, d_dim)
             hi_w = hi.view(*([1] * len(batch_prefix)), 1, n).expand(*batch_prefix, horizon, n).reshape(*batch_prefix, d_dim)
         else:
+            batch_prefix = q_norm.shape[:-1]
             q_w, v_w, lo_w, hi_w = q_norm, v_norm, lo, hi
 
         eye_m = torch.eye(m_eff, dtype=q_norm.dtype, device=q_norm.device)
         bound_eps = PROJECTION_BOUND_EPS if q_norm.dtype == torch.float64 else FLOAT32_BOUND_EPS
         at_lo = q_w <= lo_w + bound_eps
-        at_hi = q_w >= hi_w - bound_eps
-        if not bool((at_lo | at_hi).any()):
-            u, _ = self.project_free_tangent(j_tilde, at_lo, v_w, eye_m, metric_factor=metric_factor)
-            return u.view(orig_shape)
+        at_hi = (q_w >= hi_w - bound_eps) & (~at_lo)
 
-        held_lo = torch.zeros_like(at_lo)
-        held_hi = torch.zeros_like(at_hi)
-        u = v_w
-        for _ in range(d_dim + 1):
-            held = held_lo | held_hi
-            u, lam = self.project_free_tangent(j_tilde, held, v_w, eye_m, metric_factor=metric_factor)
-            # KKT multiplier for G(u - v) + J^T lam - nu_lo + nu_hi = 0
-            mult = metric_factor.apply(u - v_w) + torch.einsum("...mn,...m->...n", j_tilde, lam)
-            release = (held_lo & (mult < 0)) | (held_hi & (mult > 0))
-            new_lo = (held_lo & ~release) | ((~held) & at_lo & (u < 0))
-            new_hi = (held_hi & ~release) | ((~held) & at_hi & (u > 0))
-            if torch.equal(new_lo, held_lo) and torch.equal(new_hi, held_hi):
-                break
-            held_lo, held_hi = new_lo, new_hi
-        return u.view(orig_shape)
+        factor_work = metric_factor.expand_batch(batch_prefix)
+        j_work = j_tilde if j_tilde.shape[:-2] == batch_prefix else j_tilde.expand(*batch_prefix, m_eff, d_dim)
+        ginv_jt = factor_work.solve_matrix(j_work.transpose(-1, -2))
+        gram = torch.matmul(j_work, ginv_jt) + MANIFOLD_DAMPING * eye_m
+        gram_chol = factorize_spd_cholesky(gram) if m_eff != CLOSED_FORM_GRAM_DIM else None
+        lam_0 = solve_damped_gram(gram, torch.einsum("...mn,...n->...m", j_work, v_w), gram_chol=gram_chol)
+        u_0 = v_w - torch.matmul(ginv_jt, lam_0.unsqueeze(-1)).squeeze(-1)
+
+        if not bool((at_lo | at_hi).any()):
+            return u_0.view(orig_shape)
+
+        viol = ((at_lo & (u_0 < 0.0)) | (at_hi & (u_0 > 0.0))).any(dim=-1)
+        if not bool(viol.any()):
+            return u_0.view(orig_shape)
+
+        j_sub = j_work[viol]
+        v_sub = v_w[viol]
+        u0_sub = u_0[viol]
+        ginv_jt_sub = ginv_jt[viol]
+        gram_sub = gram[viol]
+        gram_chol_sub = None if gram_chol is None else gram_chol[viol]
+        at_lo_sub = at_lo[viol]
+        at_hi_sub = at_hi[viol]
+        n_viol = j_sub.shape[0]
+        factor_sub = factor_work.select(viol)
+
+        cand_mask = at_lo_sub | at_hi_sub
+        k_max = int(cand_mask.sum(dim=-1).max().item())
+        row_nz, col_nz = cand_mask.nonzero(as_tuple=True)
+        ranks = (torch.cumsum(cand_mask.to(torch.long), dim=-1) - 1)[row_nz, col_nz]
+
+        cand_idx = torch.zeros((n_viol, k_max), dtype=torch.long, device=q_w.device)
+        valid_mask = torch.zeros((n_viol, k_max), dtype=torch.bool, device=q_w.device)
+        cand_sign = torch.zeros((n_viol, k_max), dtype=q_w.dtype, device=q_w.device)
+        cand_idx[row_nz, ranks] = col_nz
+        valid_mask[row_nz, ranks] = True
+        cand_sign[row_nz, ranks] = torch.where(at_lo_sub[row_nz, col_nz], 1.0, -1.0).to(q_w.dtype)
+
+        e_mat = torch.zeros((n_viol, d_dim, k_max), dtype=q_w.dtype, device=q_w.device)
+        e_mat.scatter_(1, cand_idx.unsqueeze(1), cand_sign.unsqueeze(1))
+
+        a_vec = torch.einsum("bdk,bd->bk", e_mat, u0_sub)
+        g_inv_e = factor_sub.solve_matrix(e_mat)
+        j_g_inv_e = torch.matmul(j_sub, g_inv_e)
+        y_mat = solve_damped_gram(gram_sub, j_g_inv_e, gram_chol=gram_chol_sub)
+        pi_g_inv_e = g_inv_e - torch.matmul(ginv_jt_sub, y_mat)
+        s_mat = torch.matmul(e_mat.transpose(-1, -2), pi_g_inv_e)
+        s_mat = 0.5 * (s_mat + s_mat.transpose(-1, -2))
+
+        mu = solve_nonnegative_quadratic_program(s_mat, a_vec, valid_mask=valid_mask)
+        binding_k = valid_mask & (mu > 0.0)
+        held_sub = torch.zeros((n_viol, d_dim), dtype=torch.bool, device=q_w.device)
+        b_rows, k_cols = binding_k.nonzero(as_tuple=True)
+        held_sub[b_rows, cand_idx[b_rows, k_cols]] = True
+
+        u_sub, _ = self.project_free_tangent(j_sub, held_sub, v_sub, eye_m, metric_factor=factor_sub)
+        if len(batch_prefix) == 0:
+            return u_sub.view(orig_shape)
+        u_out = u_0.clone()
+        u_out[viol] = u_sub
+        return u_out.view(orig_shape)

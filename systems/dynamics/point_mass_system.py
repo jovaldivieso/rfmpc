@@ -151,10 +151,10 @@ class PointMassSystem(TripleIntegratorBase):
         return [f"{name}.{kind}" for kind in ("pos", "vel", "acc") for name in self.coordinate_names]
 
     def _sample_configuration(self, rng: np.random.Generator) -> np.ndarray:
-        """Sample a random collision-free position inside the workspace."""
+        """Sample a random configuration inside the workspace clearing obstacles by at least ``COLLISION_BUFFER``."""
         for _ in range(SAMPLING_ATTEMPTS):
             q = rng.uniform(*self.workspace_bounds, size=self.n)
-            if self.collision.is_collision_free(q):
+            if self.collision.is_buffer_clear(q):
                 return q
         raise RuntimeError(f"Unable to sample a collision-free configuration in {SAMPLING_ATTEMPTS} attempts.")
 

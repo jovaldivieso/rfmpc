@@ -365,13 +365,14 @@ class FrankaSystem(TripleIntegratorBase):
 
     def _is_valid(self, q: np.ndarray) -> bool:
         """Inside the joint margins, the TCP in the workspace, every joint frame at least ``FLOOR_CLEARANCE`` above the
-        floor, no obstacle touched, and within any attached surface manifold."""
+        floor, every bounding sphere clear of obstacles by at least ``COLLISION_BUFFER``, and within any attached
+        surface manifold."""
         margin = JOINT_SAMPLING_MARGIN * (self.model.upperPositionLimit - self.model.lowerPositionLimit)
         if np.any(q < self.model.lowerPositionLimit + margin) or np.any(q > self.model.upperPositionLimit - margin):
             return False
         if not self.in_workspace(q):
             return False
         pin.forwardKinematics(self.model, self._data, q)
-        if not (all(joint.translation[2] >= FLOOR_CLEARANCE for joint in self._data.oMi[1:]) and self.collision.is_collision_free(q)):
+        if not (all(joint.translation[2] >= FLOOR_CLEARANCE for joint in self._data.oMi[1:]) and self.collision.is_buffer_clear(q)):
             return False
         return self.surface is None or not self.surface_violated(q[None])

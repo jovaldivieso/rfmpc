@@ -8,6 +8,7 @@ import numpy as np
 import pinocchio as pin
 from ompl import base as ob
 
+from planning.planner_solve_error import PlannerSolveError
 from planning.planners.expert_config import ExpertConfig
 from planning.planners.kinetic_geodesic_smoother import KineticGeodesicSmoother
 from planning.planners.ompl_path_generator import OmplPathGenerator
@@ -153,15 +154,24 @@ class ConstrainedOmplPathGenerator(OmplPathGenerator):
         assert self.sim.surface is not None
         q_cur = np.clip(np.asarray(q, dtype=float), lower, upper)
         eye_m = START_PROJECT_DAMPING * np.eye(self.sim.surface.constraint_dim, dtype=float)
+        converged = False
         for _ in range(START_PROJECT_MAX_ITERS):
             pos, rot, j_pos, j_z = self.sim.tcp_kinematics_along(q_cur[None])
             h, j_h = self.sim.surface.compute_equality_constraint_and_jacobian(pos, rot, j_pos, j_z)
             r = h[0]
             if float(np.linalg.norm(r)) <= START_PROJECT_TOL:
+                converged = True
                 break
             jac = j_h[0]
             dq = jac.T @ np.linalg.solve(jac @ jac.T + eye_m, -r)
             q_cur = np.clip(q_cur + dq, lower, upper)
+        if not converged:
+            pos, rot, _, _ = self.sim.tcp_kinematics_along(q_cur[None])
+            residual_norm = float(np.linalg.norm(self.sim.surface.compute_equality_constraint(pos, rot)[0]))
+            if residual_norm > CONSTRAINT_TOLERANCE:
+                raise PlannerSolveError(
+                    f"{self._error_prefix}: endpoint could not be projected onto the task manifold."
+                )
         return q_cur
 
     def _goal_sort_key(self, q_start: np.ndarray) -> Callable[[np.ndarray], float]:

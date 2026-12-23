@@ -121,6 +121,10 @@ class MetricFactor(ABC):
         """Solve ``G_eff @ x = rhs`` restricted to unmasked coordinates ``free`` (holding ``1 - free``)."""
 
     @abstractmethod
+    def expand_batch(self, batch_shape: tuple[int, ...]) -> MetricFactor:
+        """Return a factor whose leading batch shape equals ``batch_shape`` (or shared), raising ``ValueError`` if incompatible."""
+
+    @abstractmethod
     def select(self, indices: torch.Tensor) -> MetricFactor:
         """Select leading batch items by ``indices`` (no-op for shared factors)."""
 
@@ -172,6 +176,10 @@ class IdentityMetricFactor(MetricFactor):
             return rhs
         mask = free.unsqueeze(-1) if rhs.ndim == free.ndim + 1 else free
         return rhs * mask
+
+    def expand_batch(self, batch_shape: tuple[int, ...]) -> MetricFactor:
+        del batch_shape
+        return self
 
     def select(self, indices: torch.Tensor) -> MetricFactor:
         del indices
@@ -252,6 +260,20 @@ class CholeskyMetricFactor(MetricFactor):
             mat = mat.expand(*target_batch, d_dim, d_dim)
         g_eff = mat * (free.unsqueeze(-1) * free.unsqueeze(-2)) + torch.diag_embed(1.0 - free) * HELD_DIAG_PENALTY
         return solve_spd_system(g_eff, rhs, is_matrix_rhs=rhs_is_matrix)
+
+    def expand_batch(self, batch_shape: tuple[int, ...]) -> MetricFactor:
+        if self._shared or self.matrix.shape[:-2] == batch_shape:
+            return self
+        d_dim = self.matrix.shape[-1]
+        target = (*batch_shape, d_dim, d_dim)
+        try:
+            mat_exp = self.matrix.expand(target)
+            chol_exp = self.cholesky.expand(target)
+        except RuntimeError as exc:
+            raise ValueError(
+                f"Cannot expand metric factor with batch shape {tuple(self.matrix.shape[:-2])} to {batch_shape}"
+            ) from exc
+        return CholeskyMetricFactor(mat_exp, chol_exp, shared=False)
 
     def select(self, indices: torch.Tensor) -> MetricFactor:
         if self._shared:
